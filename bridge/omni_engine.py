@@ -47,6 +47,13 @@ class OmniEngine:
         self.tools = json.loads((tools_path or default_tools).read_text(encoding="utf-8"))
         self._model = None
         self._processor = None
+        self._mlx_engine = None
+
+    def interrupt(self) -> int:
+        """Signal immediate barge-in cancellation to active streaming inference."""
+        if self._mlx_engine is not None:
+            return self._mlx_engine.interrupt()
+        return 0
 
     async def _build_node_context_prompt(self) -> str:
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -122,7 +129,44 @@ class OmniEngine:
             return await self._run_mock_turn(audio_arr, hint_text=hint_text, confirmed=confirmed)
         if self.cfg.backend == "vllm":
             return await self._run_vllm_turn(audio_arr, hint_text=hint_text, confirmed=confirmed, history=history)
+        if self.cfg.backend == "mlx":
+            return await self._run_mlx_turn(audio_arr, hint_text=hint_text, confirmed=confirmed, history=history)
         return await self._run_transformers_turn(audio_arr, hint_text=hint_text, confirmed=confirmed, history=history)
+
+    async def _run_mlx_turn(
+        self,
+        audio_arr: np.ndarray,
+        *,
+        hint_text: str | None,
+        confirmed: bool,
+        history: list[dict[str, Any]] | None,
+    ) -> TurnResult:
+        from bridge.mlx_omni_engine import MlxOmniEngine, MlxOptimizationFlags
+
+        if self._mlx_engine is None:
+            flags = MlxOptimizationFlags.for_step(self.cfg.mlx_step)
+            flags.talker_quant_bits = self.cfg.mlx_talker_bits
+            flags.first_chunk_frames = self.cfg.mlx_first_chunk_frames
+            flags.code2wav_sliding_window = self.cfg.mlx_code2wav_sliding_window
+            flags.idle_ack_enabled = self.cfg.mlx_idle_ack_enabled
+            flags.idle_ack_delay_ms = self.cfg.mlx_idle_ack_delay_ms
+            flags.concise_prompt = self.cfg.mlx_concise_prompt
+            flags.prewarm_kv_cache = self.cfg.mlx_prewarm_kv_cache
+            flags.streaming_aut = self.cfg.mlx_streaming_aut
+            self._mlx_engine = MlxOmniEngine(
+                self.cfg,
+                self.executor,
+                tools=self.tools,
+                flags=flags,
+            )
+        sys_prompt = await self._build_node_context_prompt()
+        return await self._mlx_engine.process_audio_turn(
+            audio_arr,
+            system_prompt=sys_prompt,
+            hint_text=hint_text,
+            confirmed=confirmed,
+            history=history,
+        )
 
     async def _run_mock_turn(self, audio_arr: np.ndarray, *, hint_text: str | None, confirmed: bool) -> TurnResult:
         prompt = (hint_text or "").strip().lower()

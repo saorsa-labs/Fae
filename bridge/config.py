@@ -52,6 +52,16 @@ class FaeConfig(BaseModel):
     model: str = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
     adapter_path: str | None = None
     quantized_model_path: str | None = None
+    mlx_model_path: str | None = None
+    mlx_step: int = Field(default=7, ge=1, le=7)
+    mlx_talker_bits: Literal[0, 4, 8] = 8
+    mlx_first_chunk_frames: int = Field(default=6, ge=4, le=300)
+    mlx_code2wav_sliding_window: int = Field(default=72, ge=16, le=512)
+    mlx_idle_ack_enabled: bool = True
+    mlx_idle_ack_delay_ms: float = 400.0
+    mlx_concise_prompt: bool = True
+    mlx_prewarm_kv_cache: bool = True
+    mlx_streaming_aut: bool = True
     vllm_base_url: str = "http://127.0.0.1:8910/v1"
     speaker: Literal["Chelsie", "Ethan", "Aiden"] = "Chelsie"
     sample_rate_in: int = 16000

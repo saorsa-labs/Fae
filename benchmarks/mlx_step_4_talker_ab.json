@@ -1,0 +1,71 @@
+{
+  "chosen_talker_bits": 8,
+  "8bit_ab": [
+    {
+      "snr_db": -2.75,
+      "lsd_db": 10.569,
+      "mel_cosine_sim": 0.6245,
+      "ltas_cosine_sim": 0.9943,
+      "rms_ratio": 0.957,
+      "duration_ref_s": 4.24,
+      "duration_cand_s": 4.4,
+      "passes_gate": false
+    },
+    {
+      "snr_db": -1.8,
+      "lsd_db": 10.619,
+      "mel_cosine_sim": 0.514,
+      "ltas_cosine_sim": 0.9766,
+      "rms_ratio": 0.781,
+      "duration_ref_s": 32.0,
+      "duration_cand_s": 7.52,
+      "passes_gate": false
+    },
+    {
+      "snr_db": -3.41,
+      "lsd_db": 10.608,
+      "mel_cosine_sim": 0.5759,
+      "ltas_cosine_sim": 0.9876,
+      "rms_ratio": 1.129,
+      "duration_ref_s": 5.12,
+      "duration_cand_s": 5.04,
+      "passes_gate": false
+    }
+  ],
+  "4bit_ab": [
+    {
+      "snr_db": -1.28,
+      "lsd_db": 12.085,
+      "mel_cosine_sim": 0.477,
+      "ltas_cosine_sim": 0.9478,
+      "rms_ratio": 0.636,
+      "duration_ref_s": 4.24,
+      "duration_cand_s": 5.12,
+      "passes_gate": false
+    },
+    {
+      "snr_db": -0.31,
+      "lsd_db": 9.541,
+      "mel_cosine_sim": 0.2852,
+      "ltas_cosine_sim": 0.7955,
+      "rms_ratio": 0.28,
+      "duration_ref_s": 32.0,
+      "duration_cand_s": 32.0,
+      "passes_gate": false
+    },
+    {
+      "snr_db": -2.07,
+      "lsd_db": 12.036,
+      "mel_cosine_sim": 0.4299,
+      "ltas_cosine_sim": 0.9844,
+      "rms_ratio": 0.759,
+      "duration_ref_s": 5.12,
+      "duration_cand_s": 4.88,
+      "passes_gate": false
+    }
+  ],
+  "8bit_mean_mel_cos": 0.5715,
+  "4bit_mean_mel_cos": 0.3974,
+  "8bit_mean_lsd_db": 10.599,
+  "4bit_mean_lsd_db": 11.221
+}

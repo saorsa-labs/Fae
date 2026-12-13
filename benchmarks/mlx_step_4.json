@@ -1,0 +1,39 @@
+{
+  "step": 4,
+  "turns": 50,
+  "elapsed_s": 123.37,
+  "warmup_ms": 2427.99,
+  "warmup_info": {
+    "prefix_tokens": 6309,
+    "idle_acks_rendered": 0
+  },
+  "flags": {
+    "prewarm_kv_cache": true,
+    "concise_prompt": true,
+    "overlap_talker": true,
+    "first_chunk_frames": 6,
+    "stateful_code2wav": true,
+    "talker_quant_bits": 8,
+    "fused_metal_kernels": false,
+    "streaming_aut": false,
+    "idle_ack_enabled": false
+  },
+  "audio_encode_p50_ms": 44.55,
+  "audio_encode_p95_ms": 54.04,
+  "thinker_ttft_p50_ms": 123.13,
+  "thinker_ttft_p95_ms": 171.85,
+  "talker_first_chunk_p50_ms": 235.37,
+  "talker_first_chunk_p95_ms": 253.4,
+  "code2wav_first_chunk_p50_ms": 9.71,
+  "code2wav_first_chunk_p95_ms": 11.54,
+  "first_audio_p50_ms": 960.38,
+  "first_audio_p95_ms": 2491.0,
+  "rtf_p50": 0.523,
+  "rtf_p95": 1.024,
+  "tool_accuracy_pct": 82.0,
+  "tool_accuracy_delta_pts": 2.0,
+  "barge_in_p50_ms": 43.22,
+  "barge_in_p95_ms": 55.01,
+  "step7_ack_tool_triggered": 0,
+  "step7_ack_direct_triggered": 0
+}
