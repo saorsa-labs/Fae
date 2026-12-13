@@ -1,0 +1,9 @@
+# Apple Silicon MLX serving configuration for x0x-Fae
+model_path: artifacts/x0x-fae-qwen3-omni-4bit
+host: 127.0.0.1
+port: 8910
+quantization_bits: 4
+quantization_group_size: 64
+max_tokens: 512
+temperature: 0.2
+speaker: Chelsie

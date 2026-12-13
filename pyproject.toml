@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "x0x-fae"
+version = "0.1.0"
+description = "Local Speech-to-Speech personal assistant for x0x powered by Qwen3-Omni-30B-A3B-Instruct — solo it is your Fae; connected across x0x, they become the Fae."
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.11,<3.14"
+authors = [
+  { name = "Saorsa Labs Ltd", email = "david@saorsalabs.com" },
+]
+dependencies = [
+  "httpx>=0.27.0",
+  "pydantic>=2.7.0",
+  "tomli-w>=1.0.0",
+  "numpy>=1.26.0",
+  "soundfile>=0.12.1",
+]
+
+[project.optional-dependencies]
+bridge = [
+  "sounddevice>=0.5.0",
+  "webrtcvad-wheels>=2.0.14; platform_system != 'Windows'",
+  "pipecat-ai>=0.0.50",
+  "websockets>=13.0",
+]
+dataset = [
+  "datasets>=3.0.0",
+  "scipy>=1.13.0",
+  "librosa>=0.10.2",
+  "kokoro>=0.9.4",
+]
+train = [
+  "torch>=2.6.0",
+  "torchvision>=0.21.0",
+  "transformers>=5.5.0",
+  "peft>=0.15.0",
+  "accelerate>=1.5.0",
+  "datasets>=3.0.0",
+  "qwen-omni-utils>=0.0.8",
+  "safetensors>=0.5.0",
+]
+mlx = [
+  "mlx>=0.30.0",
+  "mlx-lm>=0.30.0",
+  "mlx-vlm>=0.4.0",
+]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+x0x-fae-daemon = "bridge.daemon:main"
+x0x-fae-cli = "bridge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bridge", "dataset", "training", "configs"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

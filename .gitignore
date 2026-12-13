@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+data/
+artifacts/
+*.wav
+*.safetensors
+*.gguf
+*.bin
+.DS_Store
+logs/
+wandb/
