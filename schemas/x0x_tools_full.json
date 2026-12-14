@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_health",
-      "description": "[status] GET /health: Health check",
+      "description": "[identity] GET /health: Health check",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -16,7 +16,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_status",
-      "description": "[status] GET /status: Runtime status with uptime",
+      "description": "[identity] GET /status: Runtime status with uptime",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -29,7 +29,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_stores_app_legacy_imports_source_id",
-      "description": "[stores] GET /groups/:id/stores/:app/legacy-imports/:source_id: Download the exact reviewed legacy Wiki/Web snapshot without changing it",
+      "description": "[KV] GET /groups/:id/stores/:app/legacy-imports/:source_id: Download the exact reviewed legacy Wiki/Web snapshot without changing it",
       "parameters": {
         "type": "object",
         "properties": {
@@ -63,7 +63,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_shutdown",
-      "description": "[status] POST /shutdown: Gracefully stop the daemon",
+      "description": "[identity] POST /shutdown: Gracefully stop the daemon",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -76,7 +76,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_report",
-      "description": "[status] POST /report: Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354, #2157); one per minute; with deliver_to (an owner device) or opt-in deliver_to_maintainer, also queue a sent copy without log lines or file names on the durable direct-send outbox",
+      "description": "[identity] POST /report: Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354, #2157); one per minute; with deliver_to (an owner device) or opt-in deliver_to_maintainer, also queue a sent copy without log lines or file names on the durable direct-send outbox",
       "parameters": {
         "type": "object",
         "properties": {
@@ -98,7 +98,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_reports",
-      "description": "[status] GET /reports: List verified problem reports received over direct messaging (#2157)",
+      "description": "[identity] GET /reports: List verified problem reports received over direct messaging (#2157)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -111,7 +111,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_reports_id",
-      "description": "[status] GET /reports/:id: Inspect a single received problem report by report_id (#2157)",
+      "description": "[identity] GET /reports/:id: Inspect a single received problem report by report_id (#2157)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -131,7 +131,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_auth_session",
-      "description": "[status] POST /auth/session: Exchange the durable API token for a short-lived browser session token",
+      "description": "[identity] POST /auth/session: Exchange the durable API token for a short-lived browser session token",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -144,7 +144,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_auth_session_refresh",
-      "description": "[status] POST /auth/session/refresh: Swap a session token, live or lapsed, for a fresh one; refused once the session is idle past its timeout",
+      "description": "[identity] POST /auth/session/refresh: Swap a session token, live or lapsed, for a fresh one; refused once the session is idle past its timeout",
       "parameters": {
         "type": "object",
         "properties": {
@@ -162,7 +162,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_auth_session_revoke",
-      "description": "[status] POST /auth/session/revoke: End the caller's own browser session (session token only)",
+      "description": "[identity] POST /auth/session/revoke: End the caller's own browser session (session token only)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -648,7 +648,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_home",
-      "description": "[groups] GET /home: ADR-0038 Home space: group id, primary agent, members, warnings",
+      "description": "[groups/named groups] GET /home: ADR-0038 Home space: group id, primary agent, members, warnings",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -661,7 +661,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_home_rename",
-      "description": "[groups] POST /home/rename: Rename the Home space (admin-gated, sealed)",
+      "description": "[groups/named groups] POST /home/rename: Rename the Home space (admin-gated, sealed)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -681,7 +681,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_home_seat",
-      "description": "[groups] POST /home/seat: Mint an addressed Home invite seating another of the owner's devices (#449)",
+      "description": "[groups/named groups] POST /home/seat: Mint an addressed Home invite seating another of the owner's devices (#449)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -701,7 +701,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_owner_agents",
-      "description": "[identity] GET /owner/agents: Roster of agents certified by this install's owner (journal-backed; survives restarts)",
+      "description": "[network/discovery] GET /owner/agents: Roster of agents certified by this install's owner (journal-backed; survives restarts)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -714,7 +714,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_owner_machines",
-      "description": "[identity] GET /owner/machines: M1 machine census over owner-sync: enrolled devices + last-sync status + local version/policy digest (#1383)",
+      "description": "[machines/exec] GET /owner/machines: M1 machine census over owner-sync: enrolled devices + last-sync status + local version/policy digest (#1383)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -811,7 +811,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_owner_riders",
-      "description": "[identity] POST /owner/riders: Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
+      "description": "[riders] POST /owner/riders: Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -852,7 +852,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_owner_riders",
-      "description": "[identity] GET /owner/riders: List rider-token records (no secrets; hashed identifiers only)",
+      "description": "[riders] GET /owner/riders: List rider-token records (no secrets; hashed identifiers only)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -865,7 +865,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_owner_riders_id",
-      "description": "[identity] DELETE /owner/riders/:id: Revoke a rider token family; all tokens in the family fail on the next request",
+      "description": "[riders] DELETE /owner/riders/:id: Revoke a rider token family; all tokens in the family fail on the next request",
       "parameters": {
         "type": "object",
         "properties": {
@@ -885,7 +885,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_owner_riders_id_vetoes",
-      "description": "[identity] DELETE /owner/riders/:id/vetoes: Clear advisory peer-agent refresh vetoes on a rider token family (durable owner only)",
+      "description": "[riders] DELETE /owner/riders/:id/vetoes: Clear advisory peer-agent refresh vetoes on a rider token family (durable owner only)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -905,7 +905,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_owner_harnesses",
-      "description": "[identity] GET /owner/harnesses: List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)",
+      "description": "[ACP/harnesses] GET /owner/harnesses: List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -918,7 +918,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_owner_harnesses",
-      "description": "[identity] POST /owner/harnesses: Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
+      "description": "[ACP/harnesses] POST /owner/harnesses: Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -985,7 +985,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_owner_harnesses_label",
-      "description": "[identity] DELETE /owner/harnesses/:label: Unregister a local harness from x0xd's bundled in-process wake supervisor (durable owner only)",
+      "description": "[ACP/harnesses] DELETE /owner/harnesses/:label: Unregister a local harness from x0xd's bundled in-process wake supervisor (durable owner only)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1005,7 +1005,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_rider_directory",
-      "description": "[identity] GET /rider/directory: Local and cross-machine same-owner harness directory for scoped riders (inbox:read)",
+      "description": "[riders] GET /rider/directory: Local and cross-machine same-owner harness directory for scoped riders (inbox:read)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1018,7 +1018,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_rider_inbox",
-      "description": "[identity] GET /rider/inbox: Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)",
+      "description": "[riders] GET /rider/inbox: Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1048,7 +1048,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_rider_inbox_ack",
-      "description": "[identity] POST /rider/inbox/ack: Monotonically acknowledge processed rider inbox rows (inbox:read)",
+      "description": "[riders] POST /rider/inbox/ack: Monotonically acknowledge processed rider inbox rows (inbox:read)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1070,7 +1070,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_rider_events",
-      "description": "[identity] GET /rider/events: Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
+      "description": "[riders] GET /rider/events: Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1088,7 +1088,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_rider_status",
-      "description": "[identity] POST /rider/status: Self-reported closed-enum adapter state for wake suppression (inbox:read)",
+      "description": "[riders] POST /rider/status: Self-reported closed-enum adapter state for wake suppression (inbox:read)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1108,7 +1108,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_rider_refresh",
-      "description": "[identity] POST /rider/refresh: ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
+      "description": "[riders] POST /rider/refresh: ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1140,7 +1140,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_rider_veto",
-      "description": "[identity] POST /rider/veto: Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family",
+      "description": "[riders] POST /rider/veto: Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1170,7 +1170,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_rider_dm_send",
-      "description": "[identity] POST /rider/dm/send: Attributed rider direct message with verified RiderProvenance (dm:send)",
+      "description": "[riders] POST /rider/dm/send: Attributed rider direct message with verified RiderProvenance (dm:send)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1200,7 +1200,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_owner_groups_id_recovery_mandate",
-      "description": "[identity] POST /owner/groups/:id/recovery-mandate: ADR 0110 \u00a74b(1): owner-sign an OwnerRecoveryMandateV1 promoting one certified member when every admin of an OwnerCertified group is revoked",
+      "description": "[groups/named groups] POST /owner/groups/:id/recovery-mandate: ADR 0110 \u00a74b(1): owner-sign an OwnerRecoveryMandateV1 promoting one certified member when every admin of an OwnerCertified group is revoked",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1280,7 +1280,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_peers",
-      "description": "[network] GET /peers: Connected gossip peers",
+      "description": "[network/discovery] GET /peers: Connected gossip peers",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1402,7 +1402,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_network_status",
-      "description": "[network] GET /network/status: Network connectivity details",
+      "description": "[network/discovery] GET /network/status: Network connectivity details",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1415,7 +1415,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_network_bootstrap_cache",
-      "description": "[network] GET /network/bootstrap-cache: Bootstrap peer cache stats",
+      "description": "[network/discovery] GET /network/bootstrap-cache: Bootstrap peer cache stats",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1428,7 +1428,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_connectivity",
-      "description": "[network] GET /diagnostics/connectivity: Connectivity snapshot (NodeStatus + transport_environment VPN/MTU assessment)",
+      "description": "[network/discovery] GET /diagnostics/connectivity: Connectivity snapshot (NodeStatus + transport_environment VPN/MTU assessment)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1441,7 +1441,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_ack",
-      "description": "[network] GET /diagnostics/ack: ACK-v2 per-stage latency buckets and outcome counters",
+      "description": "[network/discovery] GET /diagnostics/ack: ACK-v2 per-stage latency buckets and outcome counters",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1454,7 +1454,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_gossip",
-      "description": "[network] GET /diagnostics/gossip: PubSub drop-detection counters (publish/deliver deltas)",
+      "description": "[network/discovery] GET /diagnostics/gossip: PubSub drop-detection counters (publish/deliver deltas)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1467,7 +1467,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_transport",
-      "description": "[network] GET /diagnostics/transport: Transport connection accounting (zombie-connection hunt, #368)",
+      "description": "[network/discovery] GET /diagnostics/transport: Transport connection accounting (zombie-connection hunt, #368)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1480,7 +1480,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_upgrade",
-      "description": "[network] GET /diagnostics/upgrade: Local version, update policy and digest (#1383), plus channel, latest release-topic version, last check, pending update, upgrade plan, last attempt, backups and holds (#1381); local only, no wire change",
+      "description": "[upgrade] GET /diagnostics/upgrade: Local version, update policy and digest (#1383), plus channel, latest release-topic version, last check, pending update, upgrade plan, last attempt, backups and holds (#1381); local only, no wire change",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1493,7 +1493,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_relay",
-      "description": "[network] GET /diagnostics/relay: ADR-0035 relay-decentralization metering: advert census + inbound-dialer evidence",
+      "description": "[network/discovery] GET /diagnostics/relay: ADR-0035 relay-decentralization metering: advert census + inbound-dialer evidence",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1506,7 +1506,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_dm",
-      "description": "[network] GET /diagnostics/dm: Direct-message send/receive counters and per-peer health",
+      "description": "[DMs] GET /diagnostics/dm: Direct-message send/receive counters and per-peer health",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1524,7 +1524,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_groups",
-      "description": "[network] GET /diagnostics/groups: Per-group ingest counters, listener state, and drop buckets",
+      "description": "[groups/named groups] GET /diagnostics/groups: Per-group ingest counters, listener state, and drop buckets",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1537,7 +1537,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_history",
-      "description": "[network] GET /diagnostics/history: Durable-history writer/reaper counters (ADR-0023)",
+      "description": "[history] GET /diagnostics/history: Durable-history writer/reaper counters (ADR-0023)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1550,7 +1550,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_state_sync",
-      "description": "[network] GET /diagnostics/state-sync: Local state-sync counters for currently open KV stores",
+      "description": "[network/discovery] GET /diagnostics/state-sync: Local state-sync counters for currently open KV stores",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1757,7 +1757,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_exec",
-      "description": "[exec] GET /diagnostics/exec: Remote exec counters, warnings, active sessions, and ACL summary",
+      "description": "[machines/exec] GET /diagnostics/exec: Remote exec counters, warnings, active sessions, and ACL summary",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1770,7 +1770,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_connect",
-      "description": "[connect] GET /diagnostics/connect: Connect-ACL policy summary and stream allow/deny counters",
+      "description": "[machines/exec] GET /diagnostics/connect: Connect-ACL policy summary and stream allow/deny counters",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1783,7 +1783,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_ws",
-      "description": "[network] GET /diagnostics/ws: WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters",
+      "description": "[network/discovery] GET /diagnostics/ws: WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1796,7 +1796,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_sidecar_quarantine",
-      "description": "[network] GET /diagnostics/sidecar-quarantine: Read-only list of each quarantined sidecar copy (ADR 0108 \u00a75a) with its size (D148)",
+      "description": "[network/discovery] GET /diagnostics/sidecar-quarantine: Read-only list of each quarantined sidecar copy (ADR 0108 \u00a75a) with its size (D148)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1809,7 +1809,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_diagnostics_webhooks",
-      "description": "[network] GET /diagnostics/webhooks: Outbound webhook push status, secret presence flags, and delivery counters (durable owner only)",
+      "description": "[network/discovery] GET /diagnostics/webhooks: Outbound webhook push status, secret presence flags, and delivery counters (durable owner only)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1822,7 +1822,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_peers_peer_id_probe",
-      "description": "[network] POST /peers/:peer_id/probe: Active ant-quic probe_peer liveness + RTT (ant-quic 0.27.2 #173)",
+      "description": "[network/discovery] POST /peers/:peer_id/probe: Active ant-quic probe_peer liveness + RTT (ant-quic 0.27.2 #173)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1846,7 +1846,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_peers_peer_id_health",
-      "description": "[network] GET /peers/:peer_id/health: Connection health snapshot for a peer (ant-quic 0.27.1 #170)",
+      "description": "[network/discovery] GET /peers/:peer_id/health: Connection health snapshot for a peer (ant-quic 0.27.1 #170)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1866,7 +1866,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_peers_events",
-      "description": "[network] GET /peers/events: SSE stream of peer lifecycle events (ant-quic 0.27.1 #171)",
+      "description": "[network/discovery] GET /peers/events: SSE stream of peer lifecycle events (ant-quic 0.27.1 #171)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1879,7 +1879,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_publish",
-      "description": "[messaging] POST /publish: Publish message to topic",
+      "description": "[network/discovery] POST /publish: Publish message to topic",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1904,7 +1904,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_subscribe",
-      "description": "[messaging] POST /subscribe: Subscribe to topic",
+      "description": "[network/discovery] POST /subscribe: Subscribe to topic",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1924,7 +1924,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_subscribe_id",
-      "description": "[messaging] DELETE /subscribe/:id: Unsubscribe by ID",
+      "description": "[network/discovery] DELETE /subscribe/:id: Unsubscribe by ID",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1944,7 +1944,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_events",
-      "description": "[messaging] GET /events: SSE event stream",
+      "description": "[network/discovery] GET /events: SSE event stream",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -1957,7 +1957,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_agents_discovered",
-      "description": "[discovery] GET /agents/discovered: List discovered agents",
+      "description": "[network/discovery] GET /agents/discovered: List discovered agents",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1975,7 +1975,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_agents_discovered_agent_id",
-      "description": "[discovery] GET /agents/discovered/:agent_id: Get discovered agent details",
+      "description": "[network/discovery] GET /agents/discovered/:agent_id: Get discovered agent details",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1999,7 +1999,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_agents_agent_id_machine",
-      "description": "[discovery] GET /agents/:agent_id/machine: Resolve agent to current machine endpoint",
+      "description": "[network/discovery] GET /agents/:agent_id/machine: Resolve agent to current machine endpoint",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2019,7 +2019,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_machines_discovered",
-      "description": "[machines] GET /machines/discovered: List discovered machine endpoints",
+      "description": "[machines/exec] GET /machines/discovered: List discovered machine endpoints",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2037,7 +2037,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_machines_discovered_machine_id",
-      "description": "[machines] GET /machines/discovered/:machine_id: Get discovered machine endpoint details",
+      "description": "[machines/exec] GET /machines/discovered/:machine_id: Get discovered machine endpoint details",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2061,7 +2061,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_agents_find_agent_id",
-      "description": "[discovery] POST /agents/find/:agent_id: Find agent on network",
+      "description": "[network/discovery] POST /agents/find/:agent_id: Find agent on network",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2081,7 +2081,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_agents_reachability_agent_id",
-      "description": "[discovery] GET /agents/reachability/:agent_id: Agent reachability info",
+      "description": "[network/discovery] GET /agents/reachability/:agent_id: Agent reachability info",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2101,7 +2101,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_users_user_id_agents",
-      "description": "[discovery] GET /users/:user_id/agents: Agents by user ID",
+      "description": "[network/discovery] GET /users/:user_id/agents: Agents by user ID",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2121,7 +2121,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_users_user_id_machines",
-      "description": "[machines] GET /users/:user_id/machines: Machine endpoints by user ID",
+      "description": "[machines/exec] GET /users/:user_id/machines: Machine endpoints by user ID",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2141,7 +2141,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_contacts",
-      "description": "[contacts] GET /contacts: List contacts",
+      "description": "[contacts/trust] GET /contacts: List contacts",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -2154,7 +2154,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_contacts",
-      "description": "[contacts] POST /contacts: Add contact",
+      "description": "[contacts/trust] POST /contacts: Add contact",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2182,7 +2182,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_contacts_trust",
-      "description": "[contacts] POST /contacts/trust: Quick trust/block",
+      "description": "[contacts/trust] POST /contacts/trust: Quick trust/block",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2207,7 +2207,7 @@
     "type": "function",
     "function": {
       "name": "x0x_patch_contacts_agent_id",
-      "description": "[contacts] PATCH /contacts/:agent_id: Update contact trust",
+      "description": "[contacts/trust] PATCH /contacts/:agent_id: Update contact trust",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2235,7 +2235,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_contacts_agent_id",
-      "description": "[contacts] DELETE /contacts/:agent_id: Remove contact",
+      "description": "[contacts/trust] DELETE /contacts/:agent_id: Remove contact",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2255,7 +2255,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_contacts_agent_id_revoke",
-      "description": "[contacts] POST /contacts/:agent_id/revoke: Revoke contact",
+      "description": "[contacts/trust] POST /contacts/:agent_id/revoke: Revoke contact",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2280,7 +2280,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_contacts_agent_id_revocations",
-      "description": "[contacts] GET /contacts/:agent_id/revocations: List revocations",
+      "description": "[contacts/trust] GET /contacts/:agent_id/revocations: List revocations",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2300,7 +2300,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_contacts_agent_id_machines",
-      "description": "[machines] GET /contacts/:agent_id/machines: List machines for contact",
+      "description": "[machines/exec] GET /contacts/:agent_id/machines: List machines for contact",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2320,7 +2320,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_contacts_agent_id_machines",
-      "description": "[machines] POST /contacts/:agent_id/machines: Add machine record",
+      "description": "[machines/exec] POST /contacts/:agent_id/machines: Add machine record",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2353,7 +2353,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_contacts_agent_id_machines_machine_id",
-      "description": "[machines] DELETE /contacts/:agent_id/machines/:machine_id: Remove machine record",
+      "description": "[machines/exec] DELETE /contacts/:agent_id/machines/:machine_id: Remove machine record",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2378,7 +2378,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_contacts_agent_id_machines_machine_id_pin",
-      "description": "[machines] POST /contacts/:agent_id/machines/:machine_id/pin: Pin machine",
+      "description": "[machines/exec] POST /contacts/:agent_id/machines/:machine_id/pin: Pin machine",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2403,7 +2403,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_contacts_agent_id_machines_machine_id_pin",
-      "description": "[machines] DELETE /contacts/:agent_id/machines/:machine_id/pin: Unpin machine",
+      "description": "[machines/exec] DELETE /contacts/:agent_id/machines/:machine_id/pin: Unpin machine",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2428,7 +2428,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_trust_evaluate",
-      "description": "[trust] POST /trust/evaluate: Evaluate trust for agent+machine",
+      "description": "[contacts/trust] POST /trust/evaluate: Evaluate trust for agent+machine",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2453,7 +2453,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_agents_connect",
-      "description": "[direct] POST /agents/connect: Connect to agent",
+      "description": "[DMs] POST /agents/connect: Connect to agent",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2473,7 +2473,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_machines_connect",
-      "description": "[direct] POST /machines/connect: Connect to machine",
+      "description": "[DMs] POST /machines/connect: Connect to machine",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2493,7 +2493,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_direct_send",
-      "description": "[direct] POST /direct/send: Send direct message",
+      "description": "[DMs] POST /direct/send: Send direct message",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2540,6 +2540,10 @@
           "deliver_until_ms": {
             "type": "string",
             "description": "body parameter (default)"
+          },
+          "to_rider": {
+            "type": "string",
+            "description": "body parameter (--to-rider)"
           }
         },
         "required": [
@@ -2554,7 +2558,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_direct_connections",
-      "description": "[direct] GET /direct/connections: List direct connections",
+      "description": "[DMs] GET /direct/connections: List direct connections",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -2567,7 +2571,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_direct_receipts_logical_id",
-      "description": "[direct] GET /direct/receipts/:logical_id: Durable send outcome by logical_id (delivered, delivered_late, pending, unknown)",
+      "description": "[DMs] GET /direct/receipts/:logical_id: Durable send outcome by logical_id (delivered, delivered_late, pending, unknown)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2592,7 +2596,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_direct_receipts_logical_id",
-      "description": "[direct] DELETE /direct/receipts/:logical_id: Cancel a queued durable send by logical_id (#1109)",
+      "description": "[DMs] DELETE /direct/receipts/:logical_id: Cancel a queued durable send by logical_id (#1109)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2617,7 +2621,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_direct_events",
-      "description": "[direct] GET /direct/events: Stream direct messages",
+      "description": "[DMs] GET /direct/events: Stream direct messages",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2634,8 +2638,86 @@
   {
     "type": "function",
     "function": {
+      "name": "x0x_get_direct_requests",
+      "description": "[DMs] GET /direct/requests: List pending direct-message requests from verified non-trusted senders",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sender_agent_id": {
+            "type": "string",
+            "description": "query parameter (default)"
+          },
+          "sender_user_id": {
+            "type": "string",
+            "description": "query parameter (default)"
+          },
+          "limit": {
+            "type": "string",
+            "description": "query parameter (default)"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "x0x_post_direct_requests_id_accept",
+      "description": "[DMs] POST /direct/requests/:id/accept: Accept a pending direct-message request and replay it into DM history and events",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "path parameter (positional)"
+          },
+          "trust_sender": {
+            "type": "string",
+            "description": "body parameter (bool-value)"
+          },
+          "accept_all_from_sender": {
+            "type": "string",
+            "description": "body parameter (default)"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "x0x_delete_direct_requests_id",
+      "description": "[DMs] DELETE /direct/requests/:id: Drop a pending direct-message request without delivering it",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "path parameter (positional)"
+          },
+          "block_sender": {
+            "type": "string",
+            "description": "body parameter (default)"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "x0x_post_exec_run",
-      "description": "[exec] POST /exec/run: Run a strictly allowlisted non-interactive command on a remote daemon",
+      "description": "[machines/exec] POST /exec/run: Run a strictly allowlisted non-interactive command on a remote daemon",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2672,7 +2754,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_exec_cancel",
-      "description": "[exec] POST /exec/cancel: Cancel an in-flight remote exec request",
+      "description": "[machines/exec] POST /exec/cancel: Cancel an in-flight remote exec request",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2696,7 +2778,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_exec_sessions",
-      "description": "[exec] GET /exec/sessions: List local pending and remote active exec sessions",
+      "description": "[machines/exec] GET /exec/sessions: List local pending and remote active exec sessions",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -2709,7 +2791,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_calls",
-      "description": "[calls] POST /calls: Ring an agent (audio, optionally video); callee must pass trust and connect-ACL gates",
+      "description": "[calls/GUI] POST /calls: Ring an agent (audio, optionally video); callee must pass trust and connect-ACL gates",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2733,7 +2815,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_calls",
-      "description": "[calls] GET /calls: List calls with gate and lifecycle counters",
+      "description": "[calls/GUI] GET /calls: List calls with gate and lifecycle counters",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -2746,7 +2828,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_calls_id",
-      "description": "[calls] GET /calls/:id: Show one call's lifecycle state",
+      "description": "[calls/GUI] GET /calls/:id: Show one call's lifecycle state",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2766,7 +2848,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_calls_id_accept",
-      "description": "[calls] POST /calls/:id/accept: Answer a ringing incoming call",
+      "description": "[calls/GUI] POST /calls/:id/accept: Answer a ringing incoming call",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2786,7 +2868,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_calls_id_reject",
-      "description": "[calls] POST /calls/:id/reject: Decline a ringing incoming call",
+      "description": "[calls/GUI] POST /calls/:id/reject: Decline a ringing incoming call",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2806,7 +2888,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_calls_id_hangup",
-      "description": "[calls] POST /calls/:id/hangup: End or cancel a call",
+      "description": "[calls/GUI] POST /calls/:id/hangup: End or cancel a call",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2826,7 +2908,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_mls_groups",
-      "description": "[groups] POST /mls/groups: Create encrypted group",
+      "description": "[groups/named groups] POST /mls/groups: Create encrypted group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2844,7 +2926,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_mls_groups",
-      "description": "[groups] GET /mls/groups: List groups",
+      "description": "[groups/named groups] GET /mls/groups: List groups",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -2857,7 +2939,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_mls_groups_id",
-      "description": "[groups] GET /mls/groups/:id: Get group details",
+      "description": "[groups/named groups] GET /mls/groups/:id: Get group details",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2877,7 +2959,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_mls_groups_id_members",
-      "description": "[groups] POST /mls/groups/:id/members: Add member to group",
+      "description": "[groups/named groups] POST /mls/groups/:id/members: Add member to group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2902,7 +2984,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_mls_groups_id_members_agent_id",
-      "description": "[groups] DELETE /mls/groups/:id/members/:agent_id: Remove member",
+      "description": "[groups/named groups] DELETE /mls/groups/:id/members/:agent_id: Remove member",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2927,7 +3009,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_mls_groups_id_encrypt",
-      "description": "[groups] POST /mls/groups/:id/encrypt: Encrypt for group",
+      "description": "[groups/named groups] POST /mls/groups/:id/encrypt: Encrypt for group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2952,7 +3034,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_mls_groups_id_decrypt",
-      "description": "[groups] POST /mls/groups/:id/decrypt: Decrypt from group",
+      "description": "[groups/named groups] POST /mls/groups/:id/decrypt: Decrypt from group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2982,7 +3064,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_mls_groups_id_welcome",
-      "description": "[groups] POST /mls/groups/:id/welcome: Create welcome for member",
+      "description": "[groups/named groups] POST /mls/groups/:id/welcome: Create welcome for member",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3007,7 +3089,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups",
-      "description": "[named-groups] POST /groups: Create named group",
+      "description": "[groups/named groups] POST /groups: Create named group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3047,7 +3129,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups",
-      "description": "[named-groups] GET /groups: List groups",
+      "description": "[groups/named groups] GET /groups: List groups",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -3060,7 +3142,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id",
-      "description": "[named-groups] GET /groups/:id: Get group info",
+      "description": "[groups/named groups] GET /groups/:id: Get group info",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3080,7 +3162,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_members",
-      "description": "[named-groups] GET /groups/:id/members: List named-group members",
+      "description": "[groups/named groups] GET /groups/:id/members: List named-group members",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3100,7 +3182,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_members",
-      "description": "[named-groups] POST /groups/:id/members: Add named-group member",
+      "description": "[groups/named groups] POST /groups/:id/members: Add named-group member",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3133,7 +3215,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_groups_id_members_agent_id",
-      "description": "[named-groups] DELETE /groups/:id/members/:agent_id: Remove named-group member",
+      "description": "[groups/named groups] DELETE /groups/:id/members/:agent_id: Remove named-group member",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3158,7 +3240,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_send",
-      "description": "[named-groups] POST /groups/:id/send: Publish a signed message to a SignedPublic group",
+      "description": "[groups/named groups] POST /groups/:id/send: Publish a signed message to a SignedPublic group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3203,7 +3285,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_messages",
-      "description": "[named-groups] GET /groups/:id/messages: Retrieve cached public messages (non-members on Public read)",
+      "description": "[groups/named groups] GET /groups/:id/messages: Retrieve cached public messages (non-members on Public read)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3235,7 +3317,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_delegate",
-      "description": "[named-groups] POST /groups/:id/delegate: Issue a signed delegation (effective on durable history commit)",
+      "description": "[groups/named groups] POST /groups/:id/delegate: Issue a signed delegation (effective on durable history commit)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3282,7 +3364,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_delegations",
-      "description": "[named-groups] GET /groups/:id/delegations: List effective delegations re-derived from durable history",
+      "description": "[groups/named groups] GET /groups/:id/delegations: List effective delegations re-derived from durable history",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3302,7 +3384,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_invite",
-      "description": "[named-groups] POST /groups/:id/invite: Generate invite link",
+      "description": "[groups/named groups] POST /groups/:id/invite: Generate invite link",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3326,7 +3408,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_quarantine_clear",
-      "description": "[named-groups] POST /groups/:id/quarantine/clear: Manually clear the local fork-quarantine marker (owner-key node clear or --force with --reason)",
+      "description": "[groups/named groups] POST /groups/:id/quarantine/clear: Manually clear the local fork-quarantine marker (owner-key node clear or --force with --reason)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3354,7 +3436,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_join",
-      "description": "[named-groups] POST /groups/join: Join group via invite (mode=home with --home --owner pins the expected Home owner, #468/#469)",
+      "description": "[groups/named groups] POST /groups/join: Join group via invite (mode=home with --home --owner pins the expected Home owner, #468/#469)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3386,7 +3468,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_open_join",
-      "description": "[named-groups] POST /groups/:id/open-join: Request authority-committed membership in a discovered OpenJoin SignedPublic group",
+      "description": "[groups/named groups] POST /groups/:id/open-join: Request authority-committed membership in a discovered OpenJoin SignedPublic group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3410,7 +3492,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_join_status",
-      "description": "[named-groups] GET /groups/:id/join-status: Pending-join status with the typed terminal outcome (#477)",
+      "description": "[groups/named groups] GET /groups/:id/join-status: Pending-join status with the typed terminal outcome (#477)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3430,7 +3512,7 @@
     "type": "function",
     "function": {
       "name": "x0x_put_groups_id_display_name",
-      "description": "[named-groups] PUT /groups/:id/display-name: Set display name in group",
+      "description": "[groups/named groups] PUT /groups/:id/display-name: Set display name in group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3455,7 +3537,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_groups_id",
-      "description": "[named-groups] DELETE /groups/:id: Leave a group (sole-member leave deletes the group)",
+      "description": "[groups/named groups] DELETE /groups/:id: Leave a group (sole-member leave deletes the group)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3475,7 +3557,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_state",
-      "description": "[named-groups] GET /groups/:id/state: Inspect the signed state-commit chain for a group",
+      "description": "[groups/named groups] GET /groups/:id/state: Inspect the signed state-commit chain for a group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3495,7 +3577,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_state_commits",
-      "description": "[named-groups] GET /groups/:id/state/commits: Read retained state-commit history (members only, paged)",
+      "description": "[groups/named groups] GET /groups/:id/state/commits: Read retained state-commit history (members only, paged)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3523,7 +3605,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_state_seal",
-      "description": "[named-groups] POST /groups/:id/state/seal: Advance the state-commit chain and republish signed card",
+      "description": "[groups/named groups] POST /groups/:id/state/seal: Advance the state-commit chain and republish signed card",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3543,7 +3625,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_state_withdraw",
-      "description": "[named-groups] POST /groups/:id/state/withdraw: Delete a group with a terminal withdrawal commit",
+      "description": "[groups/named groups] POST /groups/:id/state/withdraw: Delete a group with a terminal withdrawal commit",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3563,7 +3645,7 @@
     "type": "function",
     "function": {
       "name": "x0x_patch_groups_id",
-      "description": "[named-groups] PATCH /groups/:id: Update group name/description (admin+)",
+      "description": "[groups/named groups] PATCH /groups/:id: Update group name/description (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3591,7 +3673,7 @@
     "type": "function",
     "function": {
       "name": "x0x_patch_groups_id_policy",
-      "description": "[named-groups] PATCH /groups/:id/policy: Update group policy (admin+)",
+      "description": "[groups/named groups] PATCH /groups/:id/policy: Update group policy (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3635,7 +3717,7 @@
     "type": "function",
     "function": {
       "name": "x0x_patch_groups_id_members_agent_id_role",
-      "description": "[named-groups] PATCH /groups/:id/members/:agent_id/role: Change a member's role (admin+)",
+      "description": "[groups/named groups] PATCH /groups/:id/members/:agent_id/role: Change a member's role (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3665,7 +3747,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_members_agent_id_reseat",
-      "description": "[named-groups] POST /groups/:id/members/:agent_id/reseat: Re-seat a forked or removed node by hand under a signed authorisation (admin+, ADR 0109 \u00a73)",
+      "description": "[groups/named groups] POST /groups/:id/members/:agent_id/reseat: Re-seat a forked or removed node by hand under a signed authorisation (admin+, ADR 0109 \u00a73)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3700,7 +3782,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_recovery",
-      "description": "[named-groups] GET /groups/:id/recovery: Show this node's ADR 0109 recovery state, and on an admin the pending requesters and issued re-seats",
+      "description": "[groups/named groups] GET /groups/:id/recovery: Show this node's ADR 0109 recovery state, and on an admin the pending requesters and issued re-seats",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3720,7 +3802,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_members_agent_id_certificate_rebind",
-      "description": "[named-groups] POST /groups/:id/members/:agent_id/certificate/rebind: Self-rebind this agent's renewed certificate into its seat before the cutoff (ADR 0110 \u00a74a)",
+      "description": "[groups/named groups] POST /groups/:id/members/:agent_id/certificate/rebind: Self-rebind this agent's renewed certificate into its seat before the cutoff (ADR 0110 \u00a74a)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3749,7 +3831,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_ban_agent_id",
-      "description": "[named-groups] POST /groups/:id/ban/:agent_id: Ban a member (admin+)",
+      "description": "[groups/named groups] POST /groups/:id/ban/:agent_id: Ban a member (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3774,7 +3856,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_groups_id_ban_agent_id",
-      "description": "[named-groups] DELETE /groups/:id/ban/:agent_id: Unban a member (admin+)",
+      "description": "[groups/named groups] DELETE /groups/:id/ban/:agent_id: Unban a member (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3799,7 +3881,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_requests",
-      "description": "[named-groups] GET /groups/:id/requests: List join requests (admin+)",
+      "description": "[groups/named groups] GET /groups/:id/requests: List join requests (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3819,7 +3901,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_requests",
-      "description": "[named-groups] POST /groups/:id/requests: Submit a join request",
+      "description": "[groups/named groups] POST /groups/:id/requests: Submit a join request",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3843,7 +3925,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_requests_request_id_approve",
-      "description": "[named-groups] POST /groups/:id/requests/:request_id/approve: Approve a join request (admin+)",
+      "description": "[groups/named groups] POST /groups/:id/requests/:request_id/approve: Approve a join request (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3868,7 +3950,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_requests_request_id_reject",
-      "description": "[named-groups] POST /groups/:id/requests/:request_id/reject: Reject a join request (admin+)",
+      "description": "[groups/named groups] POST /groups/:id/requests/:request_id/reject: Reject a join request (admin+)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3893,7 +3975,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_groups_id_requests_request_id",
-      "description": "[named-groups] DELETE /groups/:id/requests/:request_id: Cancel own pending join request",
+      "description": "[groups/named groups] DELETE /groups/:id/requests/:request_id: Cancel own pending join request",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3918,10 +4000,27 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_discover",
-      "description": "[named-groups] GET /groups/discover: List locally known discoverable groups",
+      "description": "[groups/named groups] GET /groups/discover: List locally known discoverable groups",
       "parameters": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "q": {
+            "type": "string",
+            "description": "query parameter (default)"
+          },
+          "tag": {
+            "type": "string",
+            "description": "query parameter (default)"
+          },
+          "limit": {
+            "type": "string",
+            "description": "query parameter (default)"
+          },
+          "after": {
+            "type": "string",
+            "description": "query parameter (default)"
+          }
+        },
         "required": [],
         "additionalProperties": false
       }
@@ -3931,7 +4030,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_discover_nearby",
-      "description": "[named-groups] GET /groups/discover/nearby: Presence-social browse of PublicDirectory groups",
+      "description": "[groups/named groups] GET /groups/discover/nearby: Presence-social browse of PublicDirectory groups",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -3944,7 +4043,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_discover_subscriptions",
-      "description": "[named-groups] GET /groups/discover/subscriptions: List active shard subscriptions",
+      "description": "[groups/named groups] GET /groups/discover/subscriptions: List active shard subscriptions",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -3957,7 +4056,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_discover_subscribe",
-      "description": "[named-groups] POST /groups/discover/subscribe: Subscribe to a tag/name/id directory shard",
+      "description": "[groups/named groups] POST /groups/discover/subscribe: Subscribe to a tag/name/id directory shard",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3985,7 +4084,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_groups_discover_subscribe_kind_shard",
-      "description": "[named-groups] DELETE /groups/discover/subscribe/:kind/:shard: Unsubscribe from a directory shard",
+      "description": "[groups/named groups] DELETE /groups/discover/subscribe/:kind/:shard: Unsubscribe from a directory shard",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4010,7 +4109,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_cards_id",
-      "description": "[named-groups] GET /groups/cards/:id: Fetch a single group card",
+      "description": "[groups/named groups] GET /groups/cards/:id: Fetch a single group card",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4030,7 +4129,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_cards_import",
-      "description": "[named-groups] POST /groups/cards/import: Import a group card into local cache",
+      "description": "[groups/named groups] POST /groups/cards/import: Import a group card into local cache",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4043,7 +4142,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_secure_encrypt",
-      "description": "[named-groups] POST /groups/:id/secure/encrypt: Encrypt content with the group's shared secret (member-only)",
+      "description": "[groups/named groups] POST /groups/:id/secure/encrypt: Encrypt content with the group's shared secret (member-only)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4068,7 +4167,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_secure_send",
-      "description": "[named-groups] POST /groups/:id/secure/send: Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group",
+      "description": "[groups/named groups] POST /groups/:id/secure/send: Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4097,7 +4196,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_secure_decrypt",
-      "description": "[named-groups] POST /groups/:id/secure/decrypt: Decrypt content with the group's shared secret (member-only, epoch must match)",
+      "description": "[groups/named groups] POST /groups/:id/secure/decrypt: Decrypt content with the group's shared secret (member-only, epoch must match)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4130,7 +4229,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_secure_reseal",
-      "description": "[named-groups] POST /groups/:id/secure/reseal: Re-seal the current group shared secret to a named recipient (produces a real SecureShareDelivered-format envelope)",
+      "description": "[groups/named groups] POST /groups/:id/secure/reseal: Re-seal the current group shared secret to a named recipient (produces a real SecureShareDelivered-format envelope)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4155,7 +4254,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_secure_open_envelope",
-      "description": "[named-groups] POST /groups/secure/open-envelope: Attempt to open a SecureShareDelivered envelope with this daemon's KEM key (adversarial test)",
+      "description": "[groups/named groups] POST /groups/secure/open-envelope: Attempt to open a SecureShareDelivered envelope with this daemon's KEM key (adversarial test)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4200,7 +4299,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_task_lists",
-      "description": "[tasks] GET /task-lists: List task lists",
+      "description": "[task lists] GET /task-lists: List task lists",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4213,7 +4312,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_task_lists",
-      "description": "[tasks] POST /task-lists: Create task list",
+      "description": "[task lists] POST /task-lists: Create task list",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4238,7 +4337,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_task_lists_id_tasks",
-      "description": "[tasks] GET /task-lists/:id/tasks: Show tasks in list",
+      "description": "[task lists] GET /task-lists/:id/tasks: Show tasks in list",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4258,7 +4357,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_task_lists_id_tasks",
-      "description": "[tasks] POST /task-lists/:id/tasks: Add task to list",
+      "description": "[task lists] POST /task-lists/:id/tasks: Add task to list",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4287,7 +4386,7 @@
     "type": "function",
     "function": {
       "name": "x0x_patch_task_lists_id_tasks_tid",
-      "description": "[tasks] PATCH /task-lists/:id/tasks/:tid: Claim or complete a task (action: claim|complete)",
+      "description": "[task lists] PATCH /task-lists/:id/tasks/:tid: Claim or complete a task (action: claim|complete)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4329,7 +4428,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_stores",
-      "description": "[stores] GET /stores: List key-value stores",
+      "description": "[KV] GET /stores: List key-value stores",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4342,7 +4441,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_stores",
-      "description": "[stores] POST /stores: Create key-value store",
+      "description": "[KV] POST /stores: Create key-value store",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4371,7 +4470,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_stores_id_join",
-      "description": "[stores] POST /stores/:id/join: Join existing store",
+      "description": "[KV] POST /stores/:id/join: Join existing store",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4399,7 +4498,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_stores",
-      "description": "[stores] POST /groups/:id/stores: Open a creator-anchored group store: signed plaintext for SignedPublic, encrypted for MlsEncrypted GSS; current group policy gates writes",
+      "description": "[KV] POST /groups/:id/stores: Open a creator-anchored group store: signed plaintext for SignedPublic, encrypted for MlsEncrypted GSS; current group policy gates writes",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4424,7 +4523,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_groups_id_stores_app_legacy_imports",
-      "description": "[stores] GET /groups/:id/stores/:app/legacy-imports: List local legacy Wiki/Web snapshots with durable import and local sync-publication status",
+      "description": "[KV] GET /groups/:id/stores/:app/legacy-imports: List local legacy Wiki/Web snapshots with durable import and local sync-publication status",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4449,7 +4548,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_groups_id_stores_app_legacy_imports_source_id",
-      "description": "[stores] POST /groups/:id/stores/:app/legacy-imports/:source_id: Import a reviewed local legacy Wiki/Web snapshot and offer its retained history for shared-space sync",
+      "description": "[KV] POST /groups/:id/stores/:app/legacy-imports/:source_id: Import a reviewed local legacy Wiki/Web snapshot and offer its retained history for shared-space sync",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4489,7 +4588,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_stores_id_keys",
-      "description": "[stores] GET /stores/:id/keys: List keys in store",
+      "description": "[KV] GET /stores/:id/keys: List keys in store",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4509,7 +4608,7 @@
     "type": "function",
     "function": {
       "name": "x0x_put_stores_id_key",
-      "description": "[stores] PUT /stores/:id/:key: Put value in store",
+      "description": "[KV] PUT /stores/:id/:key: Put value in store",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4543,7 +4642,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_stores_id_key",
-      "description": "[stores] GET /stores/:id/:key: Get value from store",
+      "description": "[KV] GET /stores/:id/:key: Get value from store",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4568,7 +4667,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_stores_id_key",
-      "description": "[stores] DELETE /stores/:id/:key: Remove key from store",
+      "description": "[KV] DELETE /stores/:id/:key: Remove key from store",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4687,7 +4786,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_constitution",
-      "description": "[status] GET /constitution: Display the x0x Constitution (Markdown)",
+      "description": "[identity] GET /constitution: Display the x0x Constitution (Markdown)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4700,7 +4799,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_constitution_json",
-      "description": "[status] GET /constitution/json: Constitution with version metadata (JSON)",
+      "description": "[identity] GET /constitution/json: Constitution with version metadata (JSON)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4828,7 +4927,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_gui",
-      "description": "[websocket] GET /gui: Open the embedded GUI",
+      "description": "[calls/GUI] GET /gui: Open the embedded GUI",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4841,7 +4940,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_gui_show",
-      "description": "[gui] POST /gui/show: Show a GUI view on this machine or, with --on, on an owner machine",
+      "description": "[calls/GUI] POST /gui/show: Show a GUI view on this machine or, with --on, on an owner machine",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4865,7 +4964,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_forwards",
-      "description": "[connect] POST /forwards: Add a local port forward to a peer's loopback service",
+      "description": "[machines/exec] POST /forwards: Add a local port forward to a peer's loopback service",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4904,7 +5003,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_forwards",
-      "description": "[connect] GET /forwards: List registered port forwards",
+      "description": "[machines/exec] GET /forwards: List registered port forwards",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4917,7 +5016,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_forwards_local_addr",
-      "description": "[connect] DELETE /forwards/:local_addr: Remove a port forward by its local bind address",
+      "description": "[machines/exec] DELETE /forwards/:local_addr: Remove a port forward by its local bind address",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4937,7 +5036,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_streams",
-      "description": "[connect] GET /streams: Active forward-stream count + connect-ACL counters",
+      "description": "[machines/exec] GET /streams: Active forward-stream count + connect-ACL counters",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4950,7 +5049,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_acl_connect",
-      "description": "[acl] GET /acl/connect: List connect ACL entries (TOML floor + API-managed) and reload status",
+      "description": "[config/ACL] GET /acl/connect: List connect ACL entries (TOML floor + API-managed) and reload status",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4963,7 +5062,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_acl_connect",
-      "description": "[acl] POST /acl/connect: Add an API-managed connect ACL entry (TOML entry schema as JSON)",
+      "description": "[config/ACL] POST /acl/connect: Add an API-managed connect ACL entry (TOML entry schema as JSON)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -4976,7 +5075,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_acl_connect_id",
-      "description": "[acl] DELETE /acl/connect/:id: Remove an API-managed connect ACL entry (floor entries: 409)",
+      "description": "[config/ACL] DELETE /acl/connect/:id: Remove an API-managed connect ACL entry (floor entries: 409)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -4996,7 +5095,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_acl_exec",
-      "description": "[acl] GET /acl/exec: List exec ACL entries (TOML floor + API-managed) and reload status",
+      "description": "[config/ACL] GET /acl/exec: List exec ACL entries (TOML floor + API-managed) and reload status",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -5009,7 +5108,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_acl_exec",
-      "description": "[acl] POST /acl/exec: Add an API-managed exec ACL entry (TOML entry schema as JSON)",
+      "description": "[config/ACL] POST /acl/exec: Add an API-managed exec ACL entry (TOML entry schema as JSON)",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -5022,7 +5121,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_acl_exec_id",
-      "description": "[acl] DELETE /acl/exec/:id: Remove an API-managed exec ACL entry (floor entries: 409)",
+      "description": "[config/ACL] DELETE /acl/exec/:id: Remove an API-managed exec ACL entry (floor entries: 409)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5042,7 +5141,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_acl_reload",
-      "description": "[acl] POST /acl/reload: Re-read the connect/exec ACL floors and overlays; rejects keep the last good ACL",
+      "description": "[config/ACL] POST /acl/reload: Re-read the connect/exec ACL floors and overlays; rejects keep the last good ACL",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -5055,7 +5154,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_grants",
-      "description": "[grants] GET /grants: List share grants this install's owner issued, with status",
+      "description": "[ShareGrants] GET /grants: List share grants this install's owner issued, with status",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -5068,7 +5167,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_grants",
-      "description": "[grants] POST /grants: Sign a share grant with the owner key, store it, and deliver it by durable DM",
+      "description": "[ShareGrants] POST /grants: Sign a share grant with the owner key, store it, and deliver it by durable DM",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5121,7 +5220,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_grants_id",
-      "description": "[grants] DELETE /grants/:id: Revoke a share grant (owner key; gossiped on x0x.revocation.v3 and pushed directly to capable recipients)",
+      "description": "[ShareGrants] DELETE /grants/:id: Revoke a share grant (owner key; gossiped on x0x.revocation.v3 and pushed directly to capable recipients)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5141,7 +5240,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_grants_id_renew",
-      "description": "[grants] POST /grants/:id/renew: Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), and deliver it",
+      "description": "[ShareGrants] POST /grants/:id/renew: Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), and deliver it",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5173,7 +5272,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_grants_received",
-      "description": "[grants] GET /grants/received: List share grants that name this install as grantee",
+      "description": "[ShareGrants] GET /grants/received: List share grants that name this install as grantee",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -5186,7 +5285,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_grants_data_agent_group_store",
-      "description": "[grants] GET /grants/data/:agent/:group/:store: List the keys of a store on a granted agent, read through a received ShareCap::Data grant (#1094)",
+      "description": "[ShareGrants] GET /grants/data/:agent/:group/:store: List the keys of a store on a granted agent, read through a received ShareCap::Data grant (#1094)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5216,7 +5315,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_grants_data_agent_group_store_key",
-      "description": "[grants] GET /grants/data/:agent/:group/:store/:key: Read one value of a store on a granted agent, through a received ShareCap::Data grant (#1094)",
+      "description": "[ShareGrants] GET /grants/data/:agent/:group/:store/:key: Read one value of a store on a granted agent, through a received ShareCap::Data grant (#1094)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5251,7 +5350,7 @@
     "type": "function",
     "function": {
       "name": "x0x_put_grants_data_agent_group_store_key",
-      "description": "[grants] PUT /grants/data/:agent/:group/:store/:key: Set one value of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
+      "description": "[ShareGrants] PUT /grants/data/:agent/:group/:store/:key: Set one value of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5295,7 +5394,7 @@
     "type": "function",
     "function": {
       "name": "x0x_delete_grants_data_agent_group_store_key",
-      "description": "[grants] DELETE /grants/data/:agent/:group/:store/:key: Remove one key of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
+      "description": "[ShareGrants] DELETE /grants/data/:agent/:group/:store/:key: Remove one key of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5506,7 +5605,7 @@
     "type": "function",
     "function": {
       "name": "x0x_get_v1_models",
-      "description": "[ai_gateway] GET /v1/models: List local AI models available through the OpenAI-compatible loopback gateway",
+      "description": "[AI gateway] GET /v1/models: List local AI models available through the OpenAI-compatible loopback gateway",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -5519,7 +5618,7 @@
     "type": "function",
     "function": {
       "name": "x0x_post_v1_chat_completions",
-      "description": "[ai_gateway] POST /v1/chat/completions: OpenAI-compatible chat completions routed to local AI sidecar",
+      "description": "[AI gateway] POST /v1/chat/completions: OpenAI-compatible chat completions routed to local AI sidecar",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5550,8 +5649,31 @@
   {
     "type": "function",
     "function": {
+      "name": "x0x_post_v1_embeddings",
+      "description": "[AI gateway] POST /v1/embeddings: OpenAI-compatible embeddings API routed to local AI sidecar",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "input": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "x0x_post_v1_messages",
-      "description": "[ai_gateway] POST /v1/messages: Anthropic-compatible messages API routed to local AI sidecar",
+      "description": "[AI gateway] POST /v1/messages: Anthropic-compatible messages API routed to local AI sidecar",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5586,21 +5708,151 @@
   {
     "type": "function",
     "function": {
-      "name": "x0x_post_v1_embeddings",
-      "description": "[ai_gateway] POST /v1/embeddings: OpenAI-compatible embeddings API routed to local AI sidecar",
+      "name": "mcp_x0x_who",
+      "description": "[MCP tools] x0x_who: Show this harness's rider identity and enrolled peer harnesses.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mcp_x0x_send",
+      "description": "[MCP tools] x0x_send: Send a message to a peer harness label, sub_agent_id, or 'all' in a granted group.",
       "parameters": {
         "type": "object",
         "properties": {
-          "model": {
-            "type": "string"
+          "target": {
+            "type": "string",
+            "description": "Recipient harness label, 'all', or 64-hex sub_agent_id"
           },
-          "input": {
-            "type": "string"
+          "message": {
+            "type": "string",
+            "description": "UTF-8 message text"
+          },
+          "group_id": {
+            "type": "string",
+            "description": "Optional granted group id (defaults to primary harness group)"
           }
         },
         "required": [
-          "model",
-          "input"
+          "target",
+          "message"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mcp_x0x_dm_send",
+      "description": "[MCP tools] x0x_dm_send: Send an attributed rider direct message to a target harness on a daemon.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "daemon_agent_id": {
+            "type": "string",
+            "description": "Destination daemon agent id (64-hex)"
+          },
+          "target_sub_agent_id": {
+            "type": "string",
+            "description": "Destination rider sub_agent_id (64-hex)"
+          },
+          "message": {
+            "type": "string",
+            "description": "UTF-8 message text"
+          }
+        },
+        "required": [
+          "daemon_agent_id",
+          "target_sub_agent_id",
+          "message"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mcp_x0x_inbox",
+      "description": "[MCP tools] x0x_inbox: Read unread messages from this harness's scoped rider inbox.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "peek": {
+            "type": "boolean",
+            "description": "When true, do not advance the durable inbox cursor"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mcp_x0x_ack",
+      "description": "[MCP tools] x0x_ack: Acknowledge processed inbox messages by high-water row id or message ids.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "up_to_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "msg_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "mcp_x0x_veto",
+      "description": "[MCP tools] x0x_veto: Record an advisory anomaly veto pausing auto-refresh for a peer rider token family.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_sub_agent_id": {
+            "type": "string"
+          },
+          "family_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "anomalous_behavior",
+              "unexpected_scope",
+              "loop_detected",
+              "other"
+            ]
+          }
+        },
+        "required": [
+          "target_sub_agent_id",
+          "family_id",
+          "reason"
         ],
         "additionalProperties": false
       }
@@ -5626,7 +5878,11 @@
               "constitution",
               "doctor",
               "instances",
-              "start"
+              "start",
+              "routes",
+              "tree",
+              "uninstall",
+              "purge"
             ]
           },
           "report_id": {
@@ -5643,6 +5899,9 @@
           },
           "foreground": {
             "type": "boolean"
+          },
+          "bundle_path": {
+            "type": "string"
           }
         },
         "required": [
@@ -5683,7 +5942,7 @@
     "type": "function",
     "function": {
       "name": "x0x_identity",
-      "description": "Inspect or manage agent/user identity, announcements, agent cards, introductions, onboarding, profile, signing, verification, and revocations.",
+      "description": "Inspect or manage agent/user identity, announcements, agent cards, A2A card, introductions, onboarding, profile, signing, verification, and revocations.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5696,6 +5955,7 @@
               "user_id_inspect",
               "announce",
               "card",
+              "a2a_card",
               "introduction",
               "onboard",
               "import_card",
@@ -5704,7 +5964,8 @@
               "profile_get",
               "profile_set",
               "revoke",
-              "revocations"
+              "revocations",
+              "rebuild_revocation_store"
             ]
           },
           "include_user_identity": {
@@ -5863,7 +6124,7 @@
     "type": "function",
     "function": {
       "name": "x0x_network_and_diagnostics",
-      "description": "Inspect peers, network status, bootstrap cache, probe peer health, or query any of the 15 diagnostics subsystems.",
+      "description": "Inspect peers, network status, bootstrap cache, probe peer health, event streams, or query any diagnostics subsystem.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5875,6 +6136,8 @@
               "bootstrap_cache",
               "peer_probe",
               "peer_health",
+              "peers_events",
+              "events",
               "diagnostics"
             ]
           },
@@ -5919,7 +6182,7 @@
     "type": "function",
     "function": {
       "name": "x0x_presence_and_discovery",
-      "description": "Discover online peers, FOAF random walks, 4-word speakable lookups, discovered agents/machines, and reachability.",
+      "description": "Discover online peers, FOAF random walks, 4-word speakable lookups, discovered agents/machines, presence events, and reachability.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -5931,6 +6194,7 @@
               "presence_foaf",
               "presence_find",
               "presence_status",
+              "presence_events",
               "agents_list",
               "agents_get",
               "agents_find",
@@ -6082,7 +6346,7 @@
     "type": "function",
     "function": {
       "name": "x0x_direct_messaging",
-      "description": "Connect to peers/machines and send encrypted direct messages or inspect direct connections and delivery receipts.",
+      "description": "Connect to peers/machines, send encrypted direct messages (including #2469 owner-to-rider DMs), inspect receipts/events, and manage pending DM requests.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -6092,15 +6356,23 @@
               "connect_agent",
               "connect_machine",
               "send",
+              "send_to_rider",
               "connections",
               "receipt",
-              "cancel"
+              "cancel",
+              "events",
+              "requests_list",
+              "requests_accept",
+              "requests_drop"
             ]
           },
           "agent_id": {
             "type": "string"
           },
           "machine_id": {
+            "type": "string"
+          },
+          "to_rider": {
             "type": "string"
           },
           "payload": {
@@ -6115,7 +6387,43 @@
           "prefer_raw_quic": {
             "type": "boolean"
           },
+          "raw_quic_receive_ack_ms": {
+            "type": "integer"
+          },
+          "stop_fallback_on_raw_error": {
+            "type": "boolean"
+          },
           "require_gossip": {
+            "type": "boolean"
+          },
+          "require_durable_app_ack": {
+            "type": "boolean"
+          },
+          "deliver_until_ms": {
+            "type": "integer"
+          },
+          "backfill": {
+            "type": "integer"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "sender_agent_id": {
+            "type": "string"
+          },
+          "sender_user_id": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "trust_sender": {
+            "type": "boolean"
+          },
+          "accept_all_from_sender": {
+            "type": "boolean"
+          },
+          "block_sender": {
             "type": "boolean"
           }
         },
@@ -6198,6 +6506,9 @@
           "until_ms": {
             "type": "integer"
           },
+          "before_id": {
+            "type": "integer"
+          },
           "max_rows": {
             "type": "integer"
           },
@@ -6262,11 +6573,13 @@
               "state_withdraw",
               "recovery",
               "reseat",
+              "rebind_certificate",
               "quarantine_clear",
               "secure_send",
               "secure_encrypt",
               "secure_decrypt",
               "secure_reseal",
+              "secure_open_envelope",
               "store_create"
             ]
           },
@@ -6303,11 +6616,29 @@
           "body": {
             "type": "string"
           },
+          "ciphertext": {
+            "type": "string"
+          },
+          "envelope": {
+            "type": "object"
+          },
           "thread_root": {
             "type": "string"
           },
           "limit": {
             "type": "integer"
+          },
+          "q": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "after": {
+            "type": "string"
           },
           "request_id": {
             "type": "string"
@@ -6499,6 +6830,9 @@
           },
           "source_id": {
             "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
           }
         },
         "required": [
@@ -6520,6 +6854,7 @@
             "type": "string",
             "enum": [
               "send",
+              "receive",
               "transfers",
               "status",
               "accept",
@@ -6527,6 +6862,9 @@
             ]
           },
           "agent_id": {
+            "type": "string"
+          },
+          "accept_from": {
             "type": "string"
           },
           "file_path": {
@@ -6656,6 +6994,9 @@
           "cwd": {
             "type": "string"
           },
+          "stdin_b64": {
+            "type": "string"
+          },
           "request_id": {
             "type": "string"
           },
@@ -6713,6 +7054,9 @@
           "grant_id": {
             "type": "string"
           },
+          "grantee_user": {
+            "type": "string"
+          },
           "agents": {
             "type": "array",
             "items": {
@@ -6758,7 +7102,7 @@
     "type": "function",
     "function": {
       "name": "x0x_harness_and_riders",
-      "description": "Manage local AI harnesses, scoped rider tokens, rider inbox/DMs/vetoes, and local AI models (x0x ai models).",
+      "description": "Manage local AI harnesses, scoped rider tokens, #2516 rider APIs (directory, inbox, ack, events, status, refresh, veto, dm), companion plugins/voice, and local AI models.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -6768,6 +7112,11 @@
               "harness_list",
               "harness_enrol",
               "harness_remove",
+              "harness_foreign_wake",
+              "harness_renew",
+              "harness_who",
+              "harness_send",
+              "harness_setup",
               "riders_list",
               "riders_issue",
               "riders_revoke",
@@ -6775,18 +7124,38 @@
               "rider_who",
               "rider_inbox",
               "rider_ack",
+              "rider_events",
+              "rider_status",
+              "rider_refresh",
               "rider_dm_send",
               "rider_veto",
               "ai_models_list",
               "ai_models_pull",
               "ai_models_rm",
-              "ai_models_verify"
+              "ai_models_verify",
+              "plugin_install",
+              "plugin_list",
+              "plugin_status",
+              "plugin_remove",
+              "voice_start",
+              "voice_stop",
+              "voice_status",
+              "fae_control"
             ]
           },
           "label": {
             "type": "string"
           },
+          "from_label": {
+            "type": "string"
+          },
           "sub_agent_id": {
+            "type": "string"
+          },
+          "target_sub_agent_id": {
+            "type": "string"
+          },
+          "daemon_agent_id": {
             "type": "string"
           },
           "group_id": {
@@ -6795,8 +7164,45 @@
           "bin": {
             "type": "string"
           },
+          "bin_path": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "auto_wake": {
+            "type": "boolean"
+          },
+          "allow_foreign_wake": {
+            "type": "boolean"
+          },
+          "foreign_wake_profile": {
+            "type": "string",
+            "enum": [
+              "off",
+              "text-only"
+            ]
+          },
+          "wake_delay_secs": {
+            "type": "integer"
+          },
+          "max_wakes_per_hour": {
+            "type": "integer"
+          },
+          "max_wakes_per_day": {
+            "type": "integer"
+          },
           "token_id": {
             "type": "string"
+          },
+          "family_id": {
+            "type": "integer"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "scopes": {
             "type": "array",
@@ -6804,10 +7210,57 @@
               "type": "string"
             }
           },
+          "ttl_secs": {
+            "type": "integer"
+          },
+          "ttl_days": {
+            "type": "integer"
+          },
+          "delegation": {
+            "type": "object"
+          },
+          "after_id": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "include_acked": {
+            "type": "boolean"
+          },
+          "up_to_id": {
+            "type": "integer"
+          },
+          "msg_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "busy",
+              "error"
+            ]
+          },
           "agent_id": {
             "type": "string"
           },
+          "target": {
+            "type": "string"
+          },
           "payload": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "message": {
             "type": "string"
           },
           "model_id": {
@@ -6818,6 +7271,179 @@
           },
           "reason": {
             "type": "string"
+          },
+          "plugin_name": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "from_path": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "push_to_talk",
+              "wake_word",
+              "always_listening"
+            ]
+          },
+          "subcommand": {
+            "type": "string",
+            "enum": [
+              "start",
+              "stop",
+              "status"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "x0x_websocket",
+      "description": "Inspect WebSocket endpoints (/ws, /ws/direct, /ws/sessions), active sessions, or frame specs.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "sessions",
+              "ws_info",
+              "ws_direct_info",
+              "protocol_spec"
+            ]
+          },
+          "backfill": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "x0x_ai_gateway",
+      "description": "Query or invoke the local OpenAI/Anthropic-compatible AI gateway (/v1/models, /v1/chat/completions, /v1/messages, /v1/embeddings).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "models",
+              "chat_completions",
+              "messages",
+              "embeddings"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "input": {},
+          "system": {
+            "type": "string"
+          },
+          "temperature": {
+            "type": "number"
+          },
+          "max_tokens": {
+            "type": "integer"
+          },
+          "stream": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "x0x_mcp",
+      "description": "Invoke or inspect bundled stdio MCP tools (x0x_who, x0x_send, x0x_dm_send, x0x_inbox, x0x_ack, x0x_veto) or launch `x0x mcp --as <label>`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "mcp_server_start",
+              "x0x_who",
+              "x0x_send",
+              "x0x_dm_send",
+              "x0x_inbox",
+              "x0x_ack",
+              "x0x_veto"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "daemon_agent_id": {
+            "type": "string"
+          },
+          "target_sub_agent_id": {
+            "type": "string"
+          },
+          "peek": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "up_to_id": {
+            "type": "integer"
+          },
+          "msg_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "family_id": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "anomalous_behavior",
+              "unexpected_scope",
+              "loop_detected",
+              "other"
+            ]
           }
         },
         "required": [
@@ -6850,6 +7476,12 @@
             "type": "boolean"
           },
           "version": {
+            "type": "string"
+          },
+          "manifest_file": {
+            "type": "string"
+          },
+          "signature_file": {
             "type": "string"
           },
           "remove": {

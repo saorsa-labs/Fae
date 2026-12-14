@@ -1,14 +1,117 @@
 {
-  "schema_version": "1.0.0",
-  "x0x_version": "0.62.1",
-  "rest_endpoint_count": 249,
+  "schema_version": "1.1.0",
+  "x0x_version": "0.63",
+  "cargo_version": "0.62.1",
+  "rest_endpoint_count": 252,
   "extra_mounted_route_count": 6,
+  "cli_subcommand_count": 287,
+  "daemonless_cli_command_count": 23,
+  "mcp_tool_count": 6,
+  "websocket_endpoint_count": 3,
+  "config_section_count": 19,
+  "plan_areas": [
+    "identity",
+    "contacts/trust",
+    "names",
+    "DMs",
+    "groups/named groups",
+    "presence",
+    "KV",
+    "task lists",
+    "files",
+    "calls/GUI",
+    "riders",
+    "ACP/harnesses",
+    "ShareGrants",
+    "machines/exec",
+    "network/discovery",
+    "config/ACL",
+    "upgrade",
+    "history",
+    "websocket",
+    "AI gateway",
+    "MCP tools",
+    "multi-step"
+  ],
+  "plan_area_counts": {
+    "identity": 92,
+    "contacts/trust": 17,
+    "names": 16,
+    "DMs": 22,
+    "groups/named groups": 121,
+    "presence": 12,
+    "KV": 20,
+    "task lists": 12,
+    "files": 11,
+    "calls/GUI": 18,
+    "riders": 23,
+    "ACP/harnesses": 19,
+    "ShareGrants": 18,
+    "machines/exec": 33,
+    "network/discovery": 60,
+    "config/ACL": 33,
+    "upgrade": 7,
+    "history": 17,
+    "websocket": 9,
+    "AI gateway": 8,
+    "MCP tools": 7,
+    "multi-step": 2
+  },
+  "router_sync": {
+    "router_route_count": 258,
+    "manifest_route_count": 252,
+    "router_only": [
+      "GET /.well-known/agent-card.json",
+      "GET /gui/",
+      "GET /v1/models",
+      "POST /v1/chat/completions",
+      "POST /v1/embeddings",
+      "POST /v1/messages"
+    ],
+    "manifest_only": []
+  },
+  "release_063_highlights": {
+    "owner_rider_dm_2469": {
+      "issue": "#2469",
+      "envelope_content_type": "application/x0x-owner-rider-dm+json",
+      "envelope_version": 1,
+      "rest_endpoint": [
+        "POST",
+        "/direct/send"
+      ],
+      "body_field": "to_rider",
+      "cli_command": "x0x direct send --to-rider",
+      "cli_signature": "x0x direct send --to-rider <rider> <daemon> <msg>",
+      "description": "Send an owner-to-rider direct message wrapped in application/x0x-owner-rider-dm+json v1 envelope to a target rider on a destination daemon.",
+      "plan_area": "DMs",
+      "native_in_repo": false
+    },
+    "rider_apis_2516": [
+      "POST /owner/riders",
+      "GET /owner/riders",
+      "DELETE /owner/riders/:id",
+      "DELETE /owner/riders/:id/vetoes",
+      "GET /rider/directory",
+      "GET /rider/inbox",
+      "POST /rider/inbox/ack",
+      "GET /rider/events",
+      "POST /rider/status",
+      "POST /rider/refresh",
+      "POST /rider/veto",
+      "POST /rider/dm/send"
+    ],
+    "direct_requests": [
+      "GET /direct/requests",
+      "POST /direct/requests/:id/accept",
+      "DELETE /direct/requests/:id"
+    ]
+  },
   "categories": {
     "acl": 7,
     "calls": 6,
     "connect": 5,
     "contacts": 7,
-    "direct": 7,
+    "direct": 10,
     "discovery": 6,
     "exec": 4,
     "files": 5,
@@ -34,6 +137,7 @@
     {
       "id": "get_health",
       "category": "status",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/health",
       "cli_name": "health",
@@ -56,6 +160,7 @@
     {
       "id": "get_status",
       "category": "status",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/status",
       "cli_name": "status",
@@ -81,6 +186,7 @@
     {
       "id": "get_groups_id_stores_app_legacy-imports_source_id",
       "category": "stores",
+      "plan_area": "KV",
       "method": "GET",
       "path": "/groups/:id/stores/:app/legacy-imports/:source_id",
       "cli_name": "group store legacy download",
@@ -135,6 +241,7 @@
     {
       "id": "post_shutdown",
       "category": "status",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/shutdown",
       "cli_name": "stop",
@@ -154,6 +261,7 @@
     {
       "id": "post_report",
       "category": "status",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/report",
       "cli_name": "report",
@@ -189,6 +297,7 @@
     {
       "id": "get_reports",
       "category": "status",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/reports",
       "cli_name": "report list",
@@ -208,6 +317,7 @@
     {
       "id": "get_reports_id",
       "category": "status",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/reports/:id",
       "cli_name": "report get",
@@ -238,6 +348,7 @@
     {
       "id": "post_auth_session",
       "category": "status",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/auth/session",
       "cli_name": "auth session",
@@ -257,6 +368,7 @@
     {
       "id": "post_auth_session_refresh",
       "category": "status",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/auth/session/refresh",
       "cli_name": "auth refresh",
@@ -285,6 +397,7 @@
     {
       "id": "post_auth_session_revoke",
       "category": "status",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/auth/session/revoke",
       "cli_name": "auth revoke",
@@ -304,6 +417,7 @@
     {
       "id": "get_agent",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/agent",
       "cli_name": "agent",
@@ -323,6 +437,7 @@
     {
       "id": "post_announce",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/announce",
       "cli_name": "announce",
@@ -365,6 +480,7 @@
     {
       "id": "get_agent_user-id",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/agent/user-id",
       "cli_name": "agent user-id",
@@ -384,6 +500,7 @@
     {
       "id": "get_agent_card",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/agent/card",
       "cli_name": "agent card",
@@ -426,6 +543,7 @@
     {
       "id": "get_introduction",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/introduction",
       "cli_name": "agent introduction",
@@ -454,6 +572,7 @@
     {
       "id": "get_onboard",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/onboard",
       "cli_name": "onboard",
@@ -489,6 +608,7 @@
     {
       "id": "post_agent_card_import",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/card/import",
       "cli_name": "agent import",
@@ -525,6 +645,7 @@
     {
       "id": "post_agent_sign",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/sign",
       "cli_name": "agent sign",
@@ -560,6 +681,7 @@
     {
       "id": "post_agent_verify",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/verify",
       "cli_name": "agent verify",
@@ -617,6 +739,7 @@
     {
       "id": "post_identity_revoke",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/identity/revoke",
       "cli_name": "identity revoke",
@@ -666,6 +789,7 @@
     {
       "id": "get_identity_revocations",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/identity/revocations",
       "cli_name": "identity revocations",
@@ -685,6 +809,7 @@
     {
       "id": "post_agent_move",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/move",
       "cli_name": "move authorize",
@@ -737,6 +862,7 @@
     {
       "id": "post_agent_move_export",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/move/export",
       "cli_name": "move export",
@@ -758,6 +884,7 @@
     {
       "id": "post_agent_move_import",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/move/import",
       "cli_name": "move import",
@@ -779,6 +906,7 @@
     {
       "id": "post_agent_move_activate",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/move/activate",
       "cli_name": "move activate",
@@ -816,6 +944,7 @@
     {
       "id": "post_agent_move_abort",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/move/abort",
       "cli_name": "move abort",
@@ -861,6 +990,7 @@
     {
       "id": "post_agent_move_retire",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/agent/move/retire",
       "cli_name": "move retire",
@@ -898,6 +1028,7 @@
     {
       "id": "get_agent_moves",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/agent/moves",
       "cli_name": "move list",
@@ -919,6 +1050,7 @@
     {
       "id": "get_owner_placement",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/owner/placement",
       "cli_name": "owner placement",
@@ -938,6 +1070,7 @@
     {
       "id": "get_owner_agents_id_placement",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/owner/agents/:id/placement",
       "cli_name": "owner agents placement",
@@ -968,6 +1101,7 @@
     {
       "id": "get_profile",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/profile",
       "cli_name": "profile",
@@ -987,6 +1121,7 @@
     {
       "id": "put_profile",
       "category": "identity",
+      "plan_area": "identity",
       "method": "PUT",
       "path": "/profile",
       "cli_name": "profile set",
@@ -1029,6 +1164,7 @@
     {
       "id": "get_home",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/home",
       "cli_name": "home",
@@ -1048,6 +1184,7 @@
     {
       "id": "post_home_rename",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/home/rename",
       "cli_name": "home rename",
@@ -1076,6 +1213,7 @@
     {
       "id": "post_home_seat",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/home/seat",
       "cli_name": "home seat",
@@ -1104,6 +1242,7 @@
     {
       "id": "get_owner_agents",
       "category": "identity",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/owner/agents",
       "cli_name": "owner agents",
@@ -1123,6 +1262,7 @@
     {
       "id": "get_owner_machines",
       "category": "identity",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/owner/machines",
       "cli_name": "owner machines",
@@ -1142,6 +1282,7 @@
     {
       "id": "post_owner_devices_machine_id_lose",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/owner/devices/:machine_id/lose",
       "cli_name": "owner lose-device",
@@ -1187,6 +1328,7 @@
     {
       "id": "post_owner_agents_issue",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/owner/agents/issue",
       "cli_name": "owner agents issue",
@@ -1237,6 +1379,7 @@
     {
       "id": "delete_owner_agents_id",
       "category": "identity",
+      "plan_area": "identity",
       "method": "DELETE",
       "path": "/owner/agents/:id",
       "cli_name": "owner agents revoke",
@@ -1278,6 +1421,7 @@
     {
       "id": "post_owner_riders",
       "category": "identity",
+      "plan_area": "riders",
       "method": "POST",
       "path": "/owner/riders",
       "cli_name": "owner riders issue",
@@ -1342,6 +1486,7 @@
     {
       "id": "get_owner_riders",
       "category": "identity",
+      "plan_area": "riders",
       "method": "GET",
       "path": "/owner/riders",
       "cli_name": "owner riders",
@@ -1361,6 +1506,7 @@
     {
       "id": "delete_owner_riders_id",
       "category": "identity",
+      "plan_area": "riders",
       "method": "DELETE",
       "path": "/owner/riders/:id",
       "cli_name": "owner riders revoke",
@@ -1394,6 +1540,7 @@
     {
       "id": "delete_owner_riders_id_vetoes",
       "category": "identity",
+      "plan_area": "riders",
       "method": "DELETE",
       "path": "/owner/riders/:id/vetoes",
       "cli_name": "owner riders clear-vetoes",
@@ -1427,6 +1574,7 @@
     {
       "id": "get_owner_harnesses",
       "category": "identity",
+      "plan_area": "ACP/harnesses",
       "method": "GET",
       "path": "/owner/harnesses",
       "cli_name": "harness list",
@@ -1446,6 +1594,7 @@
     {
       "id": "post_owner_harnesses",
       "category": "identity",
+      "plan_area": "ACP/harnesses",
       "method": "POST",
       "path": "/owner/harnesses",
       "cli_name": "harness enrol",
@@ -1552,6 +1701,7 @@
     {
       "id": "delete_owner_harnesses_label",
       "category": "identity",
+      "plan_area": "ACP/harnesses",
       "method": "DELETE",
       "path": "/owner/harnesses/:label",
       "cli_name": "harness remove",
@@ -1585,6 +1735,7 @@
     {
       "id": "get_rider_directory",
       "category": "identity",
+      "plan_area": "riders",
       "method": "GET",
       "path": "/rider/directory",
       "cli_name": "harness who",
@@ -1604,6 +1755,7 @@
     {
       "id": "get_rider_inbox",
       "category": "identity",
+      "plan_area": "riders",
       "method": "GET",
       "path": "/rider/inbox",
       "cli_name": "harness inbox",
@@ -1653,6 +1805,7 @@
     {
       "id": "post_rider_inbox_ack",
       "category": "identity",
+      "plan_area": "riders",
       "method": "POST",
       "path": "/rider/inbox/ack",
       "cli_name": "harness ack",
@@ -1688,6 +1841,7 @@
     {
       "id": "get_rider_events",
       "category": "identity",
+      "plan_area": "riders",
       "method": "GET",
       "path": "/rider/events",
       "cli_name": "harness events",
@@ -1716,6 +1870,7 @@
     {
       "id": "post_rider_status",
       "category": "identity",
+      "plan_area": "riders",
       "method": "POST",
       "path": "/rider/status",
       "cli_name": "harness status",
@@ -1744,6 +1899,7 @@
     {
       "id": "post_rider_refresh",
       "category": "identity",
+      "plan_area": "riders",
       "method": "POST",
       "path": "/rider/refresh",
       "cli_name": "harness refresh",
@@ -1794,6 +1950,7 @@
     {
       "id": "post_rider_veto",
       "category": "identity",
+      "plan_area": "riders",
       "method": "POST",
       "path": "/rider/veto",
       "cli_name": "harness veto",
@@ -1836,6 +1993,7 @@
     {
       "id": "post_rider_dm_send",
       "category": "identity",
+      "plan_area": "riders",
       "method": "POST",
       "path": "/rider/dm/send",
       "cli_name": "harness dm",
@@ -1878,6 +2036,7 @@
     {
       "id": "post_owner_groups_id_recovery-mandate",
       "category": "identity",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/owner/groups/:id/recovery-mandate",
       "cli_name": "owner groups recovery-mandate",
@@ -1915,6 +2074,7 @@
     {
       "id": "get_sync_devices",
       "category": "identity",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/sync/devices",
       "cli_name": "sync devices",
@@ -1934,6 +2094,7 @@
     {
       "id": "post_sync_devices_enroll",
       "category": "identity",
+      "plan_area": "identity",
       "method": "POST",
       "path": "/sync/devices/enroll",
       "cli_name": "sync enroll",
@@ -1969,6 +2130,7 @@
     {
       "id": "delete_sync_devices_machine_id",
       "category": "identity",
+      "plan_area": "identity",
       "method": "DELETE",
       "path": "/sync/devices/:machine_id",
       "cli_name": "sync revoke",
@@ -2002,6 +2164,7 @@
     {
       "id": "get_peers",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/peers",
       "cli_name": "peers",
@@ -2021,6 +2184,7 @@
     {
       "id": "get_presence",
       "category": "presence",
+      "plan_area": "presence",
       "method": "GET",
       "path": "/presence",
       "cli_name": "presence",
@@ -2040,6 +2204,7 @@
     {
       "id": "get_presence_online",
       "category": "presence",
+      "plan_area": "presence",
       "method": "GET",
       "path": "/presence/online",
       "cli_name": "presence online",
@@ -2059,6 +2224,7 @@
     {
       "id": "get_presence_foaf",
       "category": "presence",
+      "plan_area": "presence",
       "method": "GET",
       "path": "/presence/foaf",
       "cli_name": "presence foaf",
@@ -2094,6 +2260,7 @@
     {
       "id": "get_presence_find_id",
       "category": "presence",
+      "plan_area": "presence",
       "method": "GET",
       "path": "/presence/find/:id",
       "cli_name": "presence find",
@@ -2139,6 +2306,7 @@
     {
       "id": "get_presence_status_id",
       "category": "presence",
+      "plan_area": "presence",
       "method": "GET",
       "path": "/presence/status/:id",
       "cli_name": "presence status",
@@ -2169,6 +2337,7 @@
     {
       "id": "get_presence_events",
       "category": "presence",
+      "plan_area": "presence",
       "method": "GET",
       "path": "/presence/events",
       "cli_name": "presence events",
@@ -2188,6 +2357,7 @@
     {
       "id": "get_network_status",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/network/status",
       "cli_name": "network status",
@@ -2207,6 +2377,7 @@
     {
       "id": "get_network_bootstrap-cache",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/network/bootstrap-cache",
       "cli_name": "network cache",
@@ -2226,6 +2397,7 @@
     {
       "id": "get_diagnostics_connectivity",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/connectivity",
       "cli_name": "diagnostics connectivity",
@@ -2245,6 +2417,7 @@
     {
       "id": "get_diagnostics_ack",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/ack",
       "cli_name": "diagnostics ack",
@@ -2264,6 +2437,7 @@
     {
       "id": "get_diagnostics_gossip",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/gossip",
       "cli_name": "diagnostics gossip",
@@ -2283,6 +2457,7 @@
     {
       "id": "get_diagnostics_transport",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/transport",
       "cli_name": "diagnostics transport",
@@ -2302,6 +2477,7 @@
     {
       "id": "get_diagnostics_upgrade",
       "category": "network",
+      "plan_area": "upgrade",
       "method": "GET",
       "path": "/diagnostics/upgrade",
       "cli_name": "diagnostics upgrade",
@@ -2321,6 +2497,7 @@
     {
       "id": "get_diagnostics_relay",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/relay",
       "cli_name": "diagnostics relay",
@@ -2340,6 +2517,7 @@
     {
       "id": "get_diagnostics_dm",
       "category": "network",
+      "plan_area": "DMs",
       "method": "GET",
       "path": "/diagnostics/dm",
       "cli_name": "diagnostics dm",
@@ -2368,6 +2546,7 @@
     {
       "id": "get_diagnostics_groups",
       "category": "network",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/diagnostics/groups",
       "cli_name": "diagnostics groups",
@@ -2387,6 +2566,7 @@
     {
       "id": "get_diagnostics_history",
       "category": "network",
+      "plan_area": "history",
       "method": "GET",
       "path": "/diagnostics/history",
       "cli_name": "diagnostics history",
@@ -2406,6 +2586,7 @@
     {
       "id": "get_diagnostics_state-sync",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/state-sync",
       "cli_name": "diagnostics state-sync",
@@ -2425,6 +2606,7 @@
     {
       "id": "get_history",
       "category": "history",
+      "plan_area": "history",
       "method": "GET",
       "path": "/history",
       "cli_name": "history list",
@@ -2491,6 +2673,7 @@
     {
       "id": "get_history_message_msg_id",
       "category": "history",
+      "plan_area": "history",
       "method": "GET",
       "path": "/history/message/:msg_id",
       "cli_name": "history message",
@@ -2531,6 +2714,7 @@
     {
       "id": "get_history_scopes",
       "category": "history",
+      "plan_area": "history",
       "method": "GET",
       "path": "/history/scopes",
       "cli_name": "history scopes",
@@ -2568,6 +2752,7 @@
     {
       "id": "get_history_search",
       "category": "history",
+      "plan_area": "history",
       "method": "GET",
       "path": "/history/search",
       "cli_name": "history search",
@@ -2634,6 +2819,7 @@
     {
       "id": "get_history_stats",
       "category": "history",
+      "plan_area": "history",
       "method": "GET",
       "path": "/history/stats",
       "cli_name": "history stats",
@@ -2655,6 +2841,7 @@
     {
       "id": "get_history_policy",
       "category": "history",
+      "plan_area": "history",
       "method": "GET",
       "path": "/history/policy",
       "cli_name": "history policy",
@@ -2676,6 +2863,7 @@
     {
       "id": "post_history_retain",
       "category": "history",
+      "plan_area": "history",
       "method": "POST",
       "path": "/history/retain",
       "cli_name": "history retain",
@@ -2713,6 +2901,7 @@
     {
       "id": "delete_history",
       "category": "history",
+      "plan_area": "history",
       "method": "DELETE",
       "path": "/history",
       "cli_name": "history purge",
@@ -2746,6 +2935,7 @@
     {
       "id": "get_diagnostics_exec",
       "category": "exec",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/diagnostics/exec",
       "cli_name": "diagnostics exec",
@@ -2767,6 +2957,7 @@
     {
       "id": "get_diagnostics_connect",
       "category": "connect",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/diagnostics/connect",
       "cli_name": "diagnostics connect",
@@ -2788,6 +2979,7 @@
     {
       "id": "get_diagnostics_ws",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/ws",
       "cli_name": "diagnostics ws",
@@ -2807,6 +2999,7 @@
     {
       "id": "get_diagnostics_sidecar-quarantine",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/sidecar-quarantine",
       "cli_name": "diagnostics sidecar-quarantine",
@@ -2826,6 +3019,7 @@
     {
       "id": "get_diagnostics_webhooks",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/diagnostics/webhooks",
       "cli_name": "diagnostics webhooks",
@@ -2845,6 +3039,7 @@
     {
       "id": "post_peers_peer_id_probe",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "POST",
       "path": "/peers/:peer_id/probe",
       "cli_name": "peer probe",
@@ -2883,6 +3078,7 @@
     {
       "id": "get_peers_peer_id_health",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/peers/:peer_id/health",
       "cli_name": "peer health",
@@ -2913,6 +3109,7 @@
     {
       "id": "get_peers_events",
       "category": "network",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/peers/events",
       "cli_name": "peer events",
@@ -2932,6 +3129,7 @@
     {
       "id": "post_publish",
       "category": "messaging",
+      "plan_area": "network/discovery",
       "method": "POST",
       "path": "/publish",
       "cli_name": "publish",
@@ -2967,6 +3165,7 @@
     {
       "id": "post_subscribe",
       "category": "messaging",
+      "plan_area": "network/discovery",
       "method": "POST",
       "path": "/subscribe",
       "cli_name": "subscribe",
@@ -2995,6 +3194,7 @@
     {
       "id": "delete_subscribe_id",
       "category": "messaging",
+      "plan_area": "network/discovery",
       "method": "DELETE",
       "path": "/subscribe/:id",
       "cli_name": "unsubscribe",
@@ -3028,6 +3228,7 @@
     {
       "id": "get_events",
       "category": "messaging",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/events",
       "cli_name": "events",
@@ -3047,6 +3248,7 @@
     {
       "id": "get_agents_discovered",
       "category": "discovery",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/agents/discovered",
       "cli_name": "agents list",
@@ -3075,6 +3277,7 @@
     {
       "id": "get_agents_discovered_agent_id",
       "category": "discovery",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/agents/discovered/:agent_id",
       "cli_name": "agents get",
@@ -3113,6 +3316,7 @@
     {
       "id": "get_agents_agent_id_machine",
       "category": "discovery",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/agents/:agent_id/machine",
       "cli_name": "agents machine",
@@ -3143,6 +3347,7 @@
     {
       "id": "get_machines_discovered",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/machines/discovered",
       "cli_name": "machines discovered",
@@ -3171,6 +3376,7 @@
     {
       "id": "get_machines_discovered_machine_id",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/machines/discovered/:machine_id",
       "cli_name": "machines get",
@@ -3209,6 +3415,7 @@
     {
       "id": "post_agents_find_agent_id",
       "category": "discovery",
+      "plan_area": "network/discovery",
       "method": "POST",
       "path": "/agents/find/:agent_id",
       "cli_name": "agents find",
@@ -3239,6 +3446,7 @@
     {
       "id": "get_agents_reachability_agent_id",
       "category": "discovery",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/agents/reachability/:agent_id",
       "cli_name": "agents reachability",
@@ -3269,6 +3477,7 @@
     {
       "id": "get_users_user_id_agents",
       "category": "discovery",
+      "plan_area": "network/discovery",
       "method": "GET",
       "path": "/users/:user_id/agents",
       "cli_name": "agents by-user",
@@ -3299,6 +3508,7 @@
     {
       "id": "get_users_user_id_machines",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/users/:user_id/machines",
       "cli_name": "machines by-user",
@@ -3329,6 +3539,7 @@
     {
       "id": "get_contacts",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "GET",
       "path": "/contacts",
       "cli_name": "contacts list",
@@ -3348,6 +3559,7 @@
     {
       "id": "post_contacts",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "POST",
       "path": "/contacts",
       "cli_name": "contacts add",
@@ -3391,6 +3603,7 @@
     {
       "id": "post_contacts_trust",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "POST",
       "path": "/contacts/trust",
       "cli_name": "trust set",
@@ -3426,6 +3639,7 @@
     {
       "id": "patch_contacts_agent_id",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "PATCH",
       "path": "/contacts/:agent_id",
       "cli_name": "contacts update",
@@ -3471,6 +3685,7 @@
     {
       "id": "delete_contacts_agent_id",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "DELETE",
       "path": "/contacts/:agent_id",
       "cli_name": "contacts remove",
@@ -3504,6 +3719,7 @@
     {
       "id": "post_contacts_agent_id_revoke",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "POST",
       "path": "/contacts/:agent_id/revoke",
       "cli_name": "contacts revoke",
@@ -3541,6 +3757,7 @@
     {
       "id": "get_contacts_agent_id_revocations",
       "category": "contacts",
+      "plan_area": "contacts/trust",
       "method": "GET",
       "path": "/contacts/:agent_id/revocations",
       "cli_name": "contacts revocations",
@@ -3571,6 +3788,7 @@
     {
       "id": "get_contacts_agent_id_machines",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/contacts/:agent_id/machines",
       "cli_name": "machines list",
@@ -3601,6 +3819,7 @@
     {
       "id": "post_contacts_agent_id_machines",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "POST",
       "path": "/contacts/:agent_id/machines",
       "cli_name": "machines add",
@@ -3653,6 +3872,7 @@
     {
       "id": "delete_contacts_agent_id_machines_machine_id",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "DELETE",
       "path": "/contacts/:agent_id/machines/:machine_id",
       "cli_name": "machines remove",
@@ -3694,6 +3914,7 @@
     {
       "id": "post_contacts_agent_id_machines_machine_id_pin",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "POST",
       "path": "/contacts/:agent_id/machines/:machine_id/pin",
       "cli_name": "machines pin",
@@ -3732,6 +3953,7 @@
     {
       "id": "delete_contacts_agent_id_machines_machine_id_pin",
       "category": "machines",
+      "plan_area": "machines/exec",
       "method": "DELETE",
       "path": "/contacts/:agent_id/machines/:machine_id/pin",
       "cli_name": "machines unpin",
@@ -3773,6 +3995,7 @@
     {
       "id": "post_trust_evaluate",
       "category": "trust",
+      "plan_area": "contacts/trust",
       "method": "POST",
       "path": "/trust/evaluate",
       "cli_name": "trust evaluate",
@@ -3808,6 +4031,7 @@
     {
       "id": "post_agents_connect",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "POST",
       "path": "/agents/connect",
       "cli_name": "direct connect",
@@ -3836,6 +4060,7 @@
     {
       "id": "post_machines_connect",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "POST",
       "path": "/machines/connect",
       "cli_name": "machines connect",
@@ -3864,6 +4089,7 @@
     {
       "id": "post_direct_send",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "POST",
       "path": "/direct/send",
       "cli_name": "direct send",
@@ -3884,7 +4110,8 @@
         "require_ack_ms",
         "require_durable_app_ack",
         "logical_id",
-        "deliver_until_ms"
+        "deliver_until_ms",
+        "to_rider"
       ],
       "parameters": [
         {
@@ -3952,17 +4179,33 @@
           "in": "body",
           "required": false,
           "cli": "default"
+        },
+        {
+          "name": "to_rider",
+          "in": "body",
+          "required": false,
+          "cli": "--to-rider"
         }
       ],
       "config_prerequisites": [],
       "expected_return_payload": {
         "type": "object",
         "summary": "JSON response from POST /direct/send"
+      },
+      "extensions": {
+        "owner_rider_dm": {
+          "issue": "#2469",
+          "envelope_content_type": "application/x0x-owner-rider-dm+json",
+          "envelope_version": 1,
+          "cli": "x0x direct send --to-rider <rider> <daemon> <msg>",
+          "native_in_repo": false
+        }
       }
     },
     {
       "id": "get_direct_connections",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "GET",
       "path": "/direct/connections",
       "cli_name": "direct connections",
@@ -3982,6 +4225,7 @@
     {
       "id": "get_direct_receipts_logical_id",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "GET",
       "path": "/direct/receipts/:logical_id",
       "cli_name": "direct receipt",
@@ -4019,6 +4263,7 @@
     {
       "id": "delete_direct_receipts_logical_id",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "DELETE",
       "path": "/direct/receipts/:logical_id",
       "cli_name": "direct cancel",
@@ -4059,6 +4304,7 @@
     {
       "id": "get_direct_events",
       "category": "direct",
+      "plan_area": "DMs",
       "method": "GET",
       "path": "/direct/events",
       "cli_name": "direct events",
@@ -4085,8 +4331,140 @@
       }
     },
     {
+      "id": "get_direct_requests",
+      "category": "direct",
+      "plan_area": "DMs",
+      "method": "GET",
+      "path": "/direct/requests",
+      "cli_name": "direct requests list",
+      "description": "List pending direct-message requests from verified non-trusted senders",
+      "auth": "durable-owner",
+      "path_params": [],
+      "request_kind": "fields",
+      "required_params": [],
+      "optional_params": [
+        "sender_agent_id",
+        "sender_user_id",
+        "limit"
+      ],
+      "parameters": [
+        {
+          "name": "sender_agent_id",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        },
+        {
+          "name": "sender_user_id",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        }
+      ],
+      "config_prerequisites": [],
+      "expected_return_payload": {
+        "type": "object|array",
+        "summary": "Collection response for direct"
+      }
+    },
+    {
+      "id": "post_direct_requests_id_accept",
+      "category": "direct",
+      "plan_area": "DMs",
+      "method": "POST",
+      "path": "/direct/requests/:id/accept",
+      "cli_name": "direct requests accept",
+      "description": "Accept a pending direct-message request and replay it into DM history and events",
+      "auth": "durable-owner",
+      "path_params": [
+        "id"
+      ],
+      "request_kind": "fields",
+      "required_params": [
+        "id"
+      ],
+      "optional_params": [
+        "trust_sender",
+        "accept_all_from_sender"
+      ],
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "cli": "positional"
+        },
+        {
+          "name": "trust_sender",
+          "in": "body",
+          "required": false,
+          "cli": "bool-value"
+        },
+        {
+          "name": "accept_all_from_sender",
+          "in": "body",
+          "required": false,
+          "cli": "default"
+        }
+      ],
+      "config_prerequisites": [],
+      "expected_return_payload": {
+        "type": "object",
+        "summary": "JSON response from POST /direct/requests/:id/accept"
+      }
+    },
+    {
+      "id": "delete_direct_requests_id",
+      "category": "direct",
+      "plan_area": "DMs",
+      "method": "DELETE",
+      "path": "/direct/requests/:id",
+      "cli_name": "direct requests drop",
+      "description": "Drop a pending direct-message request without delivering it",
+      "auth": "durable-owner",
+      "path_params": [
+        "id"
+      ],
+      "request_kind": "fields",
+      "required_params": [
+        "id"
+      ],
+      "optional_params": [
+        "block_sender"
+      ],
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "cli": "positional"
+        },
+        {
+          "name": "block_sender",
+          "in": "body",
+          "required": false,
+          "cli": "default"
+        }
+      ],
+      "config_prerequisites": [],
+      "expected_return_payload": {
+        "type": "object",
+        "fields": [
+          "ok",
+          "deleted"
+        ]
+      }
+    },
+    {
       "id": "post_exec_run",
       "category": "exec",
+      "plan_area": "machines/exec",
       "method": "POST",
       "path": "/exec/run",
       "cli_name": "exec",
@@ -4146,6 +4524,7 @@
     {
       "id": "post_exec_cancel",
       "category": "exec",
+      "plan_area": "machines/exec",
       "method": "POST",
       "path": "/exec/cancel",
       "cli_name": "exec cancel",
@@ -4184,6 +4563,7 @@
     {
       "id": "get_exec_sessions",
       "category": "exec",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/exec/sessions",
       "cli_name": "exec sessions",
@@ -4205,6 +4585,7 @@
     {
       "id": "post_calls",
       "category": "calls",
+      "plan_area": "calls/GUI",
       "method": "POST",
       "path": "/calls",
       "cli_name": "call",
@@ -4241,6 +4622,7 @@
     {
       "id": "get_calls",
       "category": "calls",
+      "plan_area": "calls/GUI",
       "method": "GET",
       "path": "/calls",
       "cli_name": "call list",
@@ -4260,6 +4642,7 @@
     {
       "id": "get_calls_id",
       "category": "calls",
+      "plan_area": "calls/GUI",
       "method": "GET",
       "path": "/calls/:id",
       "cli_name": "call show",
@@ -4290,6 +4673,7 @@
     {
       "id": "post_calls_id_accept",
       "category": "calls",
+      "plan_area": "calls/GUI",
       "method": "POST",
       "path": "/calls/:id/accept",
       "cli_name": "call accept",
@@ -4320,6 +4704,7 @@
     {
       "id": "post_calls_id_reject",
       "category": "calls",
+      "plan_area": "calls/GUI",
       "method": "POST",
       "path": "/calls/:id/reject",
       "cli_name": "call reject",
@@ -4350,6 +4735,7 @@
     {
       "id": "post_calls_id_hangup",
       "category": "calls",
+      "plan_area": "calls/GUI",
       "method": "POST",
       "path": "/calls/:id/hangup",
       "cli_name": "call hangup",
@@ -4380,6 +4766,7 @@
     {
       "id": "post_mls_groups",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/mls/groups",
       "cli_name": "groups create",
@@ -4408,6 +4795,7 @@
     {
       "id": "get_mls_groups",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/mls/groups",
       "cli_name": "groups list",
@@ -4427,6 +4815,7 @@
     {
       "id": "get_mls_groups_id",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/mls/groups/:id",
       "cli_name": "groups get",
@@ -4457,6 +4846,7 @@
     {
       "id": "post_mls_groups_id_members",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/mls/groups/:id/members",
       "cli_name": "groups add-member",
@@ -4494,6 +4884,7 @@
     {
       "id": "delete_mls_groups_id_members_agent_id",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "DELETE",
       "path": "/mls/groups/:id/members/:agent_id",
       "cli_name": "groups remove-member",
@@ -4535,6 +4926,7 @@
     {
       "id": "post_mls_groups_id_encrypt",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/mls/groups/:id/encrypt",
       "cli_name": "groups encrypt",
@@ -4572,6 +4964,7 @@
     {
       "id": "post_mls_groups_id_decrypt",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/mls/groups/:id/decrypt",
       "cli_name": "groups decrypt",
@@ -4616,6 +5009,7 @@
     {
       "id": "post_mls_groups_id_welcome",
       "category": "groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/mls/groups/:id/welcome",
       "cli_name": "groups welcome",
@@ -4653,6 +5047,7 @@
     {
       "id": "post_groups",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups",
       "cli_name": "group create",
@@ -4717,6 +5112,7 @@
     {
       "id": "get_groups",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups",
       "cli_name": "group list",
@@ -4736,6 +5132,7 @@
     {
       "id": "get_groups_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id",
       "cli_name": "group info",
@@ -4766,6 +5163,7 @@
     {
       "id": "get_groups_id_members",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/members",
       "cli_name": "group members",
@@ -4796,6 +5194,7 @@
     {
       "id": "post_groups_id_members",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/members",
       "cli_name": "group add-member",
@@ -4848,6 +5247,7 @@
     {
       "id": "delete_groups_id_members_agent_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "DELETE",
       "path": "/groups/:id/members/:agent_id",
       "cli_name": "group remove-member",
@@ -4889,6 +5289,7 @@
     {
       "id": "post_groups_id_send",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/send",
       "cli_name": "group send",
@@ -4962,6 +5363,7 @@
     {
       "id": "get_groups_id_messages",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/messages",
       "cli_name": "group messages",
@@ -5014,6 +5416,7 @@
     {
       "id": "post_groups_id_delegate",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/delegate",
       "cli_name": "group delegate",
@@ -5087,6 +5490,7 @@
     {
       "id": "get_groups_id_delegations",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/delegations",
       "cli_name": "group delegations",
@@ -5117,6 +5521,7 @@
     {
       "id": "post_groups_id_invite",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/invite",
       "cli_name": "group invite",
@@ -5155,6 +5560,7 @@
     {
       "id": "post_groups_id_quarantine_clear",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/quarantine/clear",
       "cli_name": "groups quarantine clear",
@@ -5200,6 +5606,7 @@
     {
       "id": "post_groups_join",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/join",
       "cli_name": "group join",
@@ -5250,6 +5657,7 @@
     {
       "id": "post_groups_id_open-join",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/open-join",
       "cli_name": "group open-join",
@@ -5288,6 +5696,7 @@
     {
       "id": "get_groups_id_join-status",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/join-status",
       "cli_name": "group join-status",
@@ -5318,6 +5727,7 @@
     {
       "id": "put_groups_id_display-name",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "PUT",
       "path": "/groups/:id/display-name",
       "cli_name": "group set-name",
@@ -5355,6 +5765,7 @@
     {
       "id": "delete_groups_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "DELETE",
       "path": "/groups/:id",
       "cli_name": "group leave",
@@ -5388,6 +5799,7 @@
     {
       "id": "get_groups_id_state",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/state",
       "cli_name": "group state",
@@ -5418,6 +5830,7 @@
     {
       "id": "get_groups_id_state_commits",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/state/commits",
       "cli_name": "group state-commits",
@@ -5463,6 +5876,7 @@
     {
       "id": "post_groups_id_state_seal",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/state/seal",
       "cli_name": "group state-seal",
@@ -5493,6 +5907,7 @@
     {
       "id": "post_groups_id_state_withdraw",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/state/withdraw",
       "cli_name": "group delete",
@@ -5523,6 +5938,7 @@
     {
       "id": "patch_groups_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "PATCH",
       "path": "/groups/:id",
       "cli_name": "group update",
@@ -5568,6 +5984,7 @@
     {
       "id": "patch_groups_id_policy",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "PATCH",
       "path": "/groups/:id/policy",
       "cli_name": "group policy",
@@ -5641,6 +6058,7 @@
     {
       "id": "patch_groups_id_members_agent_id_role",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "PATCH",
       "path": "/groups/:id/members/:agent_id/role",
       "cli_name": "group set-role",
@@ -5686,6 +6104,7 @@
     {
       "id": "post_groups_id_members_agent_id_reseat",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/members/:agent_id/reseat",
       "cli_name": "group reseat",
@@ -5738,6 +6157,7 @@
     {
       "id": "get_groups_id_recovery",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/recovery",
       "cli_name": "group recovery",
@@ -5768,6 +6188,7 @@
     {
       "id": "post_groups_id_members_agent_id_certificate_rebind",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/members/:agent_id/certificate/rebind",
       "cli_name": "group rebind-certificate",
@@ -5814,6 +6235,7 @@
     {
       "id": "post_groups_id_ban_agent_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/ban/:agent_id",
       "cli_name": "group ban",
@@ -5852,6 +6274,7 @@
     {
       "id": "delete_groups_id_ban_agent_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "DELETE",
       "path": "/groups/:id/ban/:agent_id",
       "cli_name": "group unban",
@@ -5893,6 +6316,7 @@
     {
       "id": "get_groups_id_requests",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/:id/requests",
       "cli_name": "group requests",
@@ -5923,6 +6347,7 @@
     {
       "id": "post_groups_id_requests",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/requests",
       "cli_name": "group request-access",
@@ -5961,6 +6386,7 @@
     {
       "id": "post_groups_id_requests_request_id_approve",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/requests/:request_id/approve",
       "cli_name": "group approve-request",
@@ -5999,6 +6425,7 @@
     {
       "id": "post_groups_id_requests_request_id_reject",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/requests/:request_id/reject",
       "cli_name": "group reject-request",
@@ -6037,6 +6464,7 @@
     {
       "id": "delete_groups_id_requests_request_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "DELETE",
       "path": "/groups/:id/requests/:request_id",
       "cli_name": "group cancel-request",
@@ -6078,16 +6506,47 @@
     {
       "id": "get_groups_discover",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/discover",
       "cli_name": "group discover",
       "description": "List locally known discoverable groups",
       "auth": "bearer",
       "path_params": [],
-      "request_kind": "none",
+      "request_kind": "fields",
       "required_params": [],
-      "optional_params": [],
-      "parameters": [],
+      "optional_params": [
+        "q",
+        "tag",
+        "limit",
+        "after"
+      ],
+      "parameters": [
+        {
+          "name": "q",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        },
+        {
+          "name": "tag",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        },
+        {
+          "name": "after",
+          "in": "query",
+          "required": false,
+          "cli": "default"
+        }
+      ],
       "config_prerequisites": [],
       "expected_return_payload": {
         "type": "object",
@@ -6097,6 +6556,7 @@
     {
       "id": "get_groups_discover_nearby",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/discover/nearby",
       "cli_name": "group discover-nearby",
@@ -6116,6 +6576,7 @@
     {
       "id": "get_groups_discover_subscriptions",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/discover/subscriptions",
       "cli_name": "group discover-subscriptions",
@@ -6135,6 +6596,7 @@
     {
       "id": "post_groups_discover_subscribe",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/discover/subscribe",
       "cli_name": "group discover-subscribe",
@@ -6178,6 +6640,7 @@
     {
       "id": "delete_groups_discover_subscribe_kind_shard",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "DELETE",
       "path": "/groups/discover/subscribe/:kind/:shard",
       "cli_name": "group discover-unsubscribe",
@@ -6219,6 +6682,7 @@
     {
       "id": "get_groups_cards_id",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "GET",
       "path": "/groups/cards/:id",
       "cli_name": "group card",
@@ -6249,6 +6713,7 @@
     {
       "id": "post_groups_cards_import",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/cards/import",
       "cli_name": "group card-import",
@@ -6268,6 +6733,7 @@
     {
       "id": "post_groups_id_secure_encrypt",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/secure/encrypt",
       "cli_name": "group secure-encrypt",
@@ -6305,6 +6771,7 @@
     {
       "id": "post_groups_id_secure_send",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/secure/send",
       "cli_name": "harness send",
@@ -6350,6 +6817,7 @@
     {
       "id": "post_groups_id_secure_decrypt",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/secure/decrypt",
       "cli_name": "group secure-decrypt",
@@ -6402,6 +6870,7 @@
     {
       "id": "post_groups_id_secure_reseal",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/:id/secure/reseal",
       "cli_name": "group secure-reseal",
@@ -6439,6 +6908,7 @@
     {
       "id": "post_groups_secure_open-envelope",
       "category": "named-groups",
+      "plan_area": "groups/named groups",
       "method": "POST",
       "path": "/groups/secure/open-envelope",
       "cli_name": "group secure-open-envelope",
@@ -6502,6 +6972,7 @@
     {
       "id": "get_task-lists",
       "category": "tasks",
+      "plan_area": "task lists",
       "method": "GET",
       "path": "/task-lists",
       "cli_name": "tasks list",
@@ -6521,6 +6992,7 @@
     {
       "id": "post_task-lists",
       "category": "tasks",
+      "plan_area": "task lists",
       "method": "POST",
       "path": "/task-lists",
       "cli_name": "tasks create",
@@ -6556,6 +7028,7 @@
     {
       "id": "get_task-lists_id_tasks",
       "category": "tasks",
+      "plan_area": "task lists",
       "method": "GET",
       "path": "/task-lists/:id/tasks",
       "cli_name": "tasks show",
@@ -6586,6 +7059,7 @@
     {
       "id": "post_task-lists_id_tasks",
       "category": "tasks",
+      "plan_area": "task lists",
       "method": "POST",
       "path": "/task-lists/:id/tasks",
       "cli_name": "tasks add",
@@ -6631,6 +7105,7 @@
     {
       "id": "patch_task-lists_id_tasks_tid",
       "category": "tasks",
+      "plan_area": "task lists",
       "method": "PATCH",
       "path": "/task-lists/:id/tasks/:tid",
       "cli_name": "tasks claim / tasks complete",
@@ -6698,6 +7173,7 @@
     {
       "id": "get_stores",
       "category": "stores",
+      "plan_area": "KV",
       "method": "GET",
       "path": "/stores",
       "cli_name": "store list",
@@ -6717,6 +7193,7 @@
     {
       "id": "post_stores",
       "category": "stores",
+      "plan_area": "KV",
       "method": "POST",
       "path": "/stores",
       "cli_name": "store create",
@@ -6760,6 +7237,7 @@
     {
       "id": "post_stores_id_join",
       "category": "stores",
+      "plan_area": "KV",
       "method": "POST",
       "path": "/stores/:id/join",
       "cli_name": "store join",
@@ -6805,6 +7283,7 @@
     {
       "id": "post_groups_id_stores",
       "category": "stores",
+      "plan_area": "KV",
       "method": "POST",
       "path": "/groups/:id/stores",
       "cli_name": "group store create",
@@ -6842,6 +7321,7 @@
     {
       "id": "get_groups_id_stores_app_legacy-imports",
       "category": "stores",
+      "plan_area": "KV",
       "method": "GET",
       "path": "/groups/:id/stores/:app/legacy-imports",
       "cli_name": "group store legacy imports",
@@ -6880,6 +7360,7 @@
     {
       "id": "post_groups_id_stores_app_legacy-imports_source_id",
       "category": "stores",
+      "plan_area": "KV",
       "method": "POST",
       "path": "/groups/:id/stores/:app/legacy-imports/:source_id",
       "cli_name": "group store legacy import",
@@ -6940,6 +7421,7 @@
     {
       "id": "get_stores_id_keys",
       "category": "stores",
+      "plan_area": "KV",
       "method": "GET",
       "path": "/stores/:id/keys",
       "cli_name": "store keys",
@@ -6970,6 +7452,7 @@
     {
       "id": "put_stores_id_key",
       "category": "stores",
+      "plan_area": "KV",
       "method": "PUT",
       "path": "/stores/:id/:key",
       "cli_name": "store put",
@@ -7023,6 +7506,7 @@
     {
       "id": "get_stores_id_key",
       "category": "stores",
+      "plan_area": "KV",
       "method": "GET",
       "path": "/stores/:id/:key",
       "cli_name": "store get",
@@ -7061,6 +7545,7 @@
     {
       "id": "delete_stores_id_key",
       "category": "stores",
+      "plan_area": "KV",
       "method": "DELETE",
       "path": "/stores/:id/:key",
       "cli_name": "store rm",
@@ -7110,6 +7595,7 @@
     {
       "id": "post_files_send",
       "category": "files",
+      "plan_area": "files",
       "method": "POST",
       "path": "/files/send",
       "cli_name": "send-file",
@@ -7129,6 +7615,7 @@
     {
       "id": "get_files_transfers",
       "category": "files",
+      "plan_area": "files",
       "method": "GET",
       "path": "/files/transfers",
       "cli_name": "transfers",
@@ -7148,6 +7635,7 @@
     {
       "id": "get_files_transfers_id",
       "category": "files",
+      "plan_area": "files",
       "method": "GET",
       "path": "/files/transfers/:id",
       "cli_name": "transfer-status",
@@ -7178,6 +7666,7 @@
     {
       "id": "post_files_accept_id",
       "category": "files",
+      "plan_area": "files",
       "method": "POST",
       "path": "/files/accept/:id",
       "cli_name": "accept-file",
@@ -7208,6 +7697,7 @@
     {
       "id": "post_files_reject_id",
       "category": "files",
+      "plan_area": "files",
       "method": "POST",
       "path": "/files/reject/:id",
       "cli_name": "reject-file",
@@ -7246,6 +7736,7 @@
     {
       "id": "get_constitution",
       "category": "status",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/constitution",
       "cli_name": "constitution",
@@ -7265,6 +7756,7 @@
     {
       "id": "get_constitution_json",
       "category": "status",
+      "plan_area": "identity",
       "method": "GET",
       "path": "/constitution/json",
       "cli_name": "constitution --json",
@@ -7284,6 +7776,7 @@
     {
       "id": "get_upgrade",
       "category": "upgrade",
+      "plan_area": "upgrade",
       "method": "GET",
       "path": "/upgrade",
       "cli_name": "upgrade",
@@ -7305,6 +7798,7 @@
     {
       "id": "post_upgrade_apply",
       "category": "upgrade",
+      "plan_area": "upgrade",
       "method": "POST",
       "path": "/upgrade/apply",
       "cli_name": "upgrade --apply",
@@ -7335,6 +7829,7 @@
     {
       "id": "post_upgrade_announce",
       "category": "upgrade",
+      "plan_area": "upgrade",
       "method": "POST",
       "path": "/upgrade/announce",
       "cli_name": "upgrade --announce",
@@ -7372,6 +7867,7 @@
     {
       "id": "post_upgrade_clear-hold",
       "category": "upgrade",
+      "plan_area": "upgrade",
       "method": "POST",
       "path": "/upgrade/clear-hold",
       "cli_name": "upgrade --clear-hold",
@@ -7402,6 +7898,7 @@
     {
       "id": "get_ws",
       "category": "websocket",
+      "plan_area": "websocket",
       "method": "GET",
       "path": "/ws",
       "cli_name": "ws",
@@ -7421,6 +7918,7 @@
     {
       "id": "get_ws_direct",
       "category": "websocket",
+      "plan_area": "websocket",
       "method": "GET",
       "path": "/ws/direct",
       "cli_name": "ws direct",
@@ -7449,6 +7947,7 @@
     {
       "id": "get_ws_sessions",
       "category": "websocket",
+      "plan_area": "websocket",
       "method": "GET",
       "path": "/ws/sessions",
       "cli_name": "ws sessions",
@@ -7468,6 +7967,7 @@
     {
       "id": "get_gui",
       "category": "websocket",
+      "plan_area": "calls/GUI",
       "method": "GET",
       "path": "/gui",
       "cli_name": "gui",
@@ -7487,11 +7987,12 @@
     {
       "id": "post_gui_show",
       "category": "gui",
+      "plan_area": "calls/GUI",
       "method": "POST",
       "path": "/gui/show",
       "cli_name": "show",
       "description": "Show a GUI view on this machine or, with --on, on an owner machine",
-      "auth": "bearer",
+      "auth": "bearer_or_rider(gui:show)",
       "path_params": [],
       "request_kind": "fields",
       "required_params": [
@@ -7525,6 +8026,7 @@
     {
       "id": "post_forwards",
       "category": "connect",
+      "plan_area": "machines/exec",
       "method": "POST",
       "path": "/forwards",
       "cli_name": "forward add",
@@ -7584,6 +8086,7 @@
     {
       "id": "get_forwards",
       "category": "connect",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/forwards",
       "cli_name": "forward list",
@@ -7605,6 +8108,7 @@
     {
       "id": "delete_forwards_local_addr",
       "category": "connect",
+      "plan_area": "machines/exec",
       "method": "DELETE",
       "path": "/forwards/:local_addr",
       "cli_name": "forward rm",
@@ -7640,6 +8144,7 @@
     {
       "id": "get_streams",
       "category": "connect",
+      "plan_area": "machines/exec",
       "method": "GET",
       "path": "/streams",
       "cli_name": "streams",
@@ -7661,6 +8166,7 @@
     {
       "id": "get_acl_connect",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "GET",
       "path": "/acl/connect",
       "cli_name": "acl connect list",
@@ -7682,6 +8188,7 @@
     {
       "id": "post_acl_connect",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "POST",
       "path": "/acl/connect",
       "cli_name": "acl connect add",
@@ -7703,6 +8210,7 @@
     {
       "id": "delete_acl_connect_id",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "DELETE",
       "path": "/acl/connect/:id",
       "cli_name": "acl connect rm",
@@ -7738,6 +8246,7 @@
     {
       "id": "get_acl_exec",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "GET",
       "path": "/acl/exec",
       "cli_name": "acl exec list",
@@ -7759,6 +8268,7 @@
     {
       "id": "post_acl_exec",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "POST",
       "path": "/acl/exec",
       "cli_name": "acl exec add",
@@ -7780,6 +8290,7 @@
     {
       "id": "delete_acl_exec_id",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "DELETE",
       "path": "/acl/exec/:id",
       "cli_name": "acl exec rm",
@@ -7815,6 +8326,7 @@
     {
       "id": "post_acl_reload",
       "category": "acl",
+      "plan_area": "config/ACL",
       "method": "POST",
       "path": "/acl/reload",
       "cli_name": "acl reload",
@@ -7834,6 +8346,7 @@
     {
       "id": "get_grants",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "GET",
       "path": "/grants",
       "cli_name": "grant list",
@@ -7853,6 +8366,7 @@
     {
       "id": "post_grants",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "POST",
       "path": "/grants",
       "cli_name": "grant issue",
@@ -7938,6 +8452,7 @@
     {
       "id": "delete_grants_id",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "DELETE",
       "path": "/grants/:id",
       "cli_name": "grant revoke",
@@ -7971,6 +8486,7 @@
     {
       "id": "post_grants_id_renew",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "POST",
       "path": "/grants/:id/renew",
       "cli_name": "grant renew",
@@ -8023,6 +8539,7 @@
     {
       "id": "get_grants_received",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "GET",
       "path": "/grants/received",
       "cli_name": "grant received",
@@ -8042,6 +8559,7 @@
     {
       "id": "get_grants_data_agent_group_store",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "GET",
       "path": "/grants/data/:agent/:group/:store",
       "cli_name": "grant data keys",
@@ -8088,6 +8606,7 @@
     {
       "id": "get_grants_data_agent_group_store_key",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "GET",
       "path": "/grants/data/:agent/:group/:store/:key",
       "cli_name": "grant data get",
@@ -8142,6 +8661,7 @@
     {
       "id": "put_grants_data_agent_group_store_key",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "PUT",
       "path": "/grants/data/:agent/:group/:store/:key",
       "cli_name": "grant data put",
@@ -8211,6 +8731,7 @@
     {
       "id": "delete_grants_data_agent_group_store_key",
       "category": "grants",
+      "plan_area": "ShareGrants",
       "method": "DELETE",
       "path": "/grants/data/:agent/:group/:store/:key",
       "cli_name": "grant data rm",
@@ -8268,6 +8789,7 @@
     {
       "id": "get_names",
       "category": "names",
+      "plan_area": "names",
       "method": "GET",
       "path": "/names",
       "cli_name": "names list",
@@ -8287,6 +8809,7 @@
     {
       "id": "post_names_resolve",
       "category": "names",
+      "plan_area": "names",
       "method": "POST",
       "path": "/names/resolve",
       "cli_name": "names resolve",
@@ -8315,6 +8838,7 @@
     {
       "id": "post_names_owners",
       "category": "names",
+      "plan_area": "names",
       "method": "POST",
       "path": "/names/owners",
       "cli_name": "names owner add",
@@ -8350,6 +8874,7 @@
     {
       "id": "delete_names_owners_label",
       "category": "names",
+      "plan_area": "names",
       "method": "DELETE",
       "path": "/names/owners/:label",
       "cli_name": "names owner rm",
@@ -8383,6 +8908,7 @@
     {
       "id": "post_names_machines",
       "category": "names",
+      "plan_area": "names",
       "method": "POST",
       "path": "/names/machines",
       "cli_name": "names machine label",
@@ -8418,6 +8944,7 @@
     {
       "id": "delete_names_pins_name",
       "category": "names",
+      "plan_area": "names",
       "method": "DELETE",
       "path": "/names/pins/:name",
       "cli_name": "names unpin",
@@ -8451,6 +8978,7 @@
     {
       "id": "post_names_accept",
       "category": "names",
+      "plan_area": "names",
       "method": "POST",
       "path": "/names/accept",
       "cli_name": "names accept",
@@ -8479,6 +9007,7 @@
     {
       "id": "delete_names_suggestions_label",
       "category": "names",
+      "plan_area": "names",
       "method": "DELETE",
       "path": "/names/suggestions/:label",
       "cli_name": "names dismiss",
@@ -8512,7 +9041,9 @@
   ],
   "extra_mounted_routes": [
     {
+      "id": "get_well_known_agent_cardjson",
       "category": "identity",
+      "plan_area": "identity",
       "cli_name": null,
       "method": "GET",
       "path": "/.well-known/agent-card.json",
@@ -8533,7 +9064,9 @@
       }
     },
     {
+      "id": "get_gui",
       "category": "gui",
+      "plan_area": "calls/GUI",
       "cli_name": "gui",
       "method": "GET",
       "path": "/gui/",
@@ -8548,7 +9081,9 @@
       }
     },
     {
+      "id": "get_v1_models",
       "category": "ai_gateway",
+      "plan_area": "AI gateway",
       "cli_name": null,
       "method": "GET",
       "path": "/v1/models",
@@ -8569,7 +9104,9 @@
       }
     },
     {
+      "id": "post_v1_chat_completions",
       "category": "ai_gateway",
+      "plan_area": "AI gateway",
       "cli_name": null,
       "method": "POST",
       "path": "/v1/chat/completions",
@@ -8598,7 +9135,36 @@
       }
     },
     {
+      "id": "post_v1_embeddings",
       "category": "ai_gateway",
+      "plan_area": "AI gateway",
+      "cli_name": null,
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "description": "OpenAI-compatible embeddings API routed to local AI sidecar",
+      "auth": "bearer_or_rider(infer:use)",
+      "path_params": [],
+      "required_params": [
+        "model",
+        "input"
+      ],
+      "optional_params": [],
+      "config_prerequisites": [
+        "local AI sidecar running"
+      ],
+      "expected_return_payload": {
+        "type": "object",
+        "fields": [
+          "object",
+          "data",
+          "usage"
+        ]
+      }
+    },
+    {
+      "id": "post_v1_messages",
+      "category": "ai_gateway",
+      "plan_area": "AI gateway",
       "cli_name": null,
       "method": "POST",
       "path": "/v1/messages",
@@ -8627,130 +9193,2637 @@
           "usage"
         ]
       }
-    },
-    {
-      "category": "ai_gateway",
-      "cli_name": null,
-      "method": "POST",
-      "path": "/v1/embeddings",
-      "description": "OpenAI-compatible embeddings API routed to local AI sidecar",
-      "auth": "bearer_or_rider(infer:use)",
-      "path_params": [],
-      "required_params": [
-        "model",
-        "input"
-      ],
-      "optional_params": [],
-      "config_prerequisites": [
-        "local AI sidecar running"
-      ],
-      "expected_return_payload": {
-        "type": "object",
-        "fields": [
-          "object",
-          "data",
-          "usage"
-        ]
-      }
     }
   ],
-  "daemonless_cli_commands": [
+  "cli_subcommands": [
     {
       "cli": "x0x start",
       "args": [
-        "--config <PATH>",
-        "--foreground"
+        "config",
+        "foreground"
       ],
-      "description": "Start the x0xd daemon"
+      "description": "Start the x0xd daemon. Path to config file.",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
     },
     {
-      "cli": "x0x autostart",
+      "cli": "x0x stop",
+      "args": [],
+      "description": "Stop a running daemon.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x report",
       "args": [
-        "--remove",
-        "--repair",
-        "--launcher",
-        "--dry-run"
+        "deliver_to",
+        "deliver_to_maintainer"
       ],
-      "description": "Configure systemd/launchd/Windows logon autostart"
+      "description": "Create a redacted problem-report bundle in the daemon's data directory (`reports/`), or list/inspect received problem reports.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x report list",
+      "args": [],
+      "description": "List verified problem reports received over direct messaging (#2157).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x report get",
+      "args": [],
+      "description": "Inspect one received problem report by its `report_id` (#2157). 32-character hex report_id returned by `x0x report list`.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x instances",
       "args": [],
-      "description": "List running named x0xd instances"
+      "description": "List running daemon instances. [dev]",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x doctor",
       "args": [
-        "--bundle [PATH]"
+        "bundle"
       ],
-      "description": "Run local pre-flight diagnostics and optionally write redacted bundle"
+      "description": "Pre-flight diagnostics. [dev] Write a redacted diagnostic bundle (owner-local, #1354) to this",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x autostart",
+      "args": [
+        "remove",
+        "repair",
+        "launcher",
+        "dry_run"
+      ],
+      "description": "Configure daemon to start on boot (systemd/launchd). Remove autostart configuration.",
+      "plan_area": "upgrade",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x health",
+      "args": [],
+      "description": "Health check.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x status",
+      "args": [],
+      "description": "Runtime status with uptime and connectivity.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent",
+      "args": [],
+      "description": "Show agent identity.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent user-id",
+      "args": [],
+      "description": "Show current agent's user ID.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent card",
+      "args": [
+        "include_groups",
+        "include_local_addresses"
+      ],
+      "description": "Generate a shareable identity card. Display name for the card. DEPRECATED (ADR-0036): the",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent introduction",
+      "args": [
+        "peer"
+      ],
+      "description": "Show this agent's introduction card. Connecting peer's hex agent id \u2014 serves the trust-gated card",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent import",
+      "args": [
+        "trust"
+      ],
+      "description": "Import an agent card (add to contacts). Card link (x0x://agent/...) or raw base64.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent sign",
+      "args": [
+        "file",
+        "payload_b64",
+        "context"
+      ],
+      "description": "Produce a detached ML-DSA-65 signature over a payload using this agent's signing key. Pass either `--file <PATH>` (use `-` for",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agent verify",
+      "args": [
+        "file",
+        "payload_b64",
+        "signature_b64",
+        "public_key_b64",
+        "context",
+        "algorithm"
+      ],
+      "description": "Verify a detached ML-DSA-65 signature against a caller-supplied public key. Pass either `--file <PATH>` (use `-` for stdin) or",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x profile",
+      "args": [],
+      "description": "Show or update this daemon's self-profile names (ADR-0036).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x profile set",
+      "args": [
+        "human_name",
+        "display_name",
+        "machine_name"
+      ],
+      "description": "Update stored profile names \u2014 every flag optional (partial update). Omit a flag to keep the stored name; pass an EMPTY string (`--human-name \"\"`)",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x home",
+      "args": [],
+      "description": "The owner's personal Home space (ADR-0038).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x home rename",
+      "args": [
+        "name"
+      ],
+      "description": "Rename the Home space (admin-gated sealed update). New display name for the Home space.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x home seat",
+      "args": [
+        "agent_id"
+      ],
+      "description": "Seat another of the owner's devices in this Home (#449): mints an invite addressed to that agent. Run on the canonical-Home device.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner",
+      "args": [],
+      "description": "Owner-scoped views of this install (ADR-0036).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner agents",
+      "args": [],
+      "description": "Agents certified by this install's owner (the \"my agents\" roster).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner agents issue",
+      "args": [
+        "public_key",
+        "mode",
+        "label",
+        "not_after"
+      ],
+      "description": "Certify a harness-submitted agent public key (the daemon never sees the secret key).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner agents revoke",
+      "args": [
+        "agent_id",
+        "reason"
+      ],
+      "description": "Revoke a registered sub-agent (ADR-0018 owner issuer-revocation). Hex agent id from the roster.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner agents placement",
+      "args": [
+        "agent_id"
+      ],
+      "description": "Show one agent's placement record + fold (ADR-0043). Hex agent id from the roster.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner riders",
+      "args": [],
+      "description": "Rider-token lifecycle (ADR-0039 API-key riders).",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner riders issue",
+      "args": [
+        "agent",
+        "groups",
+        "label",
+        "ttl_secs",
+        "scopes",
+        "delegation_payload_b64",
+        "delegation_signature"
+      ],
+      "description": "Mint a scoped rider token for a registered rider-mode sub-agent. ",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner riders revoke",
+      "args": [
+        "token_id"
+      ],
+      "description": "Revoke a rider token by id; it fails on the next request. Numeric rider-token id from `x0x owner riders`.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner riders clear-vetoes",
+      "args": [
+        "token_id"
+      ],
+      "description": "Clear advisory peer-agent refresh vetoes on a rider token family. Numeric rider-token id from `x0x owner riders`.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner machines",
+      "args": [],
+      "description": "M1 machine census over owner-sync (#1383): devices + local version digest.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner lose-device",
+      "args": [
+        "machine_id",
+        "reason",
+        "force"
+      ],
+      "description": "Lost-device action: stop this owner's agents on a lost machine (#1108). ",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner placement",
+      "args": [],
+      "description": "Derived placement ledger (ADR-0043 Pinned/Roaming + mint status).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x owner groups recovery-mandate",
+      "args": [
+        "group_id",
+        "promoted"
+      ],
+      "description": "Sign an owner recovery mandate for a group whose admins are all revoked; the promoted member becomes its admin (ADR 0110 \u00a74b(1)).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move authorize",
+      "args": [
+        "agent_id",
+        "to_machine",
+        "placement"
+      ],
+      "description": "Owner step 1: authorize a move (chains the MoveAuthorization; the source machine seals when run there).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move export",
+      "args": [
+        "bundle"
+      ],
+      "description": "Source step: seal the export envelope + ExportReceipt. Transfer bundle JSON (from `move authorize`) via file or stdin.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move import",
+      "args": [
+        "bundle"
+      ],
+      "description": "Target step: import a transfer bundle (unwrap + store + receipt). Transfer bundle JSON (operator-carried from the source).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move activate",
+      "args": [
+        "agent_id",
+        "move_epoch"
+      ],
+      "description": "Owner step 2: activate a committed move (publishes the bundle).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move abort",
+      "args": [
+        "agent_id",
+        "move_epoch",
+        "reason"
+      ],
+      "description": "Owner rollback: abort an un-activated move (burns the epoch).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move retire",
+      "args": [
+        "agent_id",
+        "move_epoch"
+      ],
+      "description": "Source step after activation: retire (delete local key + receipt).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x move list",
+      "args": [
+        "agent_id"
+      ],
+      "description": "Log view + derived state (custodian / quiesced / placement). Restrict to one hex agent id.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x sync",
+      "args": [],
+      "description": "Cross-machine owner-state sync (ADR-0041 Tier-1).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x sync devices",
+      "args": [],
+      "description": "List the owner device set with last-sync status per device.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x sync enroll",
+      "args": [
+        "machine_id",
+        "ttl_secs"
+      ],
+      "description": "Enroll a machine into the owner device set (owner-key-signed). Machine id (64 hex chars). Defaults to THIS machine.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x sync revoke",
+      "args": [
+        "machine_id"
+      ],
+      "description": "Remove a machine from the owner device set (refused at the next stream accept).",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x user-id create",
       "args": [
-        "[PATH]",
-        "--from-seed <HEX>",
-        "--rotate-owner"
+        "from_seed",
+        "rotate_owner"
       ],
-      "description": "Create or rotate human user identity keypair"
+      "description": "Create a new user identity keypair (ML-DSA-65). Defaults to ~/.x0x/user.key. Overwrites an existing key only for the same identity or with",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x user-id inspect",
+      "args": [],
+      "description": "Read and validate a user identity file (no daemon needed). Defaults to ~/.x0x/user.key.",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x announce",
       "args": [
-        "[PATH]"
+        "include_user",
+        "consent",
+        "withdraw_consent"
       ],
-      "description": "Inspect user identity keypair"
+      "description": "Announce identity to network. Include user identity in announcement.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x peers",
+      "args": [],
+      "description": "List connected gossip peers.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x presence",
+      "args": [],
+      "description": "Presence and agent discovery operations.",
+      "plan_area": "presence",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x presence online",
+      "args": [],
+      "description": "List all currently online agents (network view, non-blocked).",
+      "plan_area": "presence",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x presence foaf",
+      "args": [
+        "ttl",
+        "timeout_ms"
+      ],
+      "description": "FOAF random-walk discovery of nearby agents (social view: Trusted + Known). Maximum hop count for the random walk (1\u20135).",
+      "plan_area": "presence",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x presence find",
+      "args": [
+        "ttl",
+        "timeout_ms"
+      ],
+      "description": "Find a specific agent by ID via FOAF random walk. Agent ID (hex, 64 chars).",
+      "plan_area": "presence",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x presence status",
+      "args": [],
+      "description": "Get local cache presence status for an agent (no network I/O). Agent ID (hex, 64 chars).",
+      "plan_area": "presence",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x presence events",
+      "args": [],
+      "description": "Stream presence online/offline events (Server-Sent Events).",
+      "plan_area": "presence",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x network status",
+      "args": [],
+      "description": "Network connectivity status.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x network cache",
+      "args": [],
+      "description": "Bootstrap peer cache stats.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x peer probe",
+      "args": [
+        "timeout_ms"
+      ],
+      "description": "Active-liveness probe (ant-quic 0.27.2 #173). Returns measured RTT. Peer ID (hex, 32 bytes = 64 hex chars).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x peer health",
+      "args": [],
+      "description": "Connection health snapshot for a peer (ant-quic 0.27.1 #170). Peer ID (hex, 32 bytes = 64 hex chars).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x peer events",
+      "args": [],
+      "description": "Stream peer lifecycle events via SSE (ant-quic 0.27.1 #171).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics connectivity",
+      "args": [],
+      "description": "Print the ant-quic NodeStatus snapshot (UPnP, NAT, relay, mDNS).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics ack",
+      "args": [],
+      "description": "Print ACK-v2 stage latency buckets and outcome counters.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics gossip",
+      "args": [],
+      "description": "Print PubSub drop-detection counters (publish/deliver deltas).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics transport",
+      "args": [],
+      "description": "Print transport connection accounting (open/active/orphaned connections, #368).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics upgrade",
+      "args": [],
+      "description": "Print local version + update-policy digest for the M1 census (#1383).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics relay",
+      "args": [],
+      "description": "Print ADR-0035 relay metering: advert census, selection skew, inbound dialers.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics dm",
+      "args": [
+        "agent"
+      ],
+      "description": "Print direct-message counters, fan-out health, and per-peer state. Inspect one exact agent's retained digest state (64 hexadecimal characters).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics groups",
+      "args": [],
+      "description": "Print per-group ingest counters and drop-reason buckets.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics state-sync",
+      "args": [],
+      "description": "Print per-open-store state-sync activity and rejection counters.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics exec",
+      "args": [],
+      "description": "Print remote exec counters, warnings, and ACL summary.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics connect",
+      "args": [],
+      "description": "Print connect-ACL policy summary and stream allow/deny counters.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics ws",
+      "args": [],
+      "description": "Print WebSocket outbound-queue health (capacity, drops, slow-consumer closes).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics sidecar-quarantine",
+      "args": [],
+      "description": "Print each quarantined sidecar copy with its size (read-only, D148).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics webhooks",
+      "args": [],
+      "description": "Print outbound webhook push status and delivery counters (durable owner only).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x diagnostics history",
+      "args": [],
+      "description": "Print durable-history writer/reaper counters (ADR-0023).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history list",
+      "args": [
+        "since_ms",
+        "until_ms",
+        "limit",
+        "before_id"
+      ],
+      "description": "List durable history for one scope, newest first. Scope: `dm:<agent_hex>`, `group:<stable_id>`, or `topic:<name>`.",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history message",
+      "args": [
+        "scope"
+      ],
+      "description": "Point lookup of one durable history row by exposed msg_id. The msg_id as shown by `history list` (64 hex chars).",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history search",
+      "args": [
+        "since_ms",
+        "until_ms",
+        "limit",
+        "before_id"
+      ],
+      "description": "Full-text search over text history, in one scope or across all. ",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history scopes",
+      "args": [
+        "after_scope",
+        "limit"
+      ],
+      "description": "List the scopes that still hold retained history rows. Keyset cursor: canonical scope from the previous page's",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history stats",
+      "args": [],
+      "description": "Print row counts, database size, and retention bounds.",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history policy",
+      "args": [],
+      "description": "Print the local history policy in force (ADR 0116): rules, defaults, protected groups and counters. Needs the durable API token.",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history retain",
+      "args": [
+        "max_rows",
+        "budget_ms"
+      ],
+      "description": "Trim local history now under the daemon's startup policy, within a row and time budget (ADR 0116). Needs the durable API token.",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x history purge",
+      "args": [],
+      "description": "Purge one scope from the local store (local-only). Scope: `dm:<agent_hex>`, `group:<stable_id>`, or `topic:<name>`.",
+      "plan_area": "history",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x auth session",
+      "args": [],
+      "description": "Exchange the durable API token for a short-lived browser session token.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x auth refresh",
+      "args": [
+        "idle_ms"
+      ],
+      "description": "Swap a session token (passed via `X0X_API_TOKEN`) for a fresh one. Milliseconds since the user's last input. Without it the refresh",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x auth revoke",
+      "args": [],
+      "description": "End the session whose token is passed via `X0X_API_TOKEN`.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x find",
+      "args": [],
+      "description": "Find agents by 4-word speakable identity. Identity words (4 words for agent, or 8 with @ separator).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x connect",
+      "args": [],
+      "description": "Connect to an agent by 4-word location words. Location words (4 words decoded to IP:port).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents",
+      "args": [],
+      "description": "Discovered agents.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents list",
+      "args": [
+        "unfiltered"
+      ],
+      "description": "List discovered agents. Include TTL-expired agents.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents get",
+      "args": [
+        "wait"
+      ],
+      "description": "Get details for a discovered agent. Agent ID (hex).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents find",
+      "args": [],
+      "description": "Find an agent on the network (3-stage lookup). Agent ID (hex).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents reachability",
+      "args": [],
+      "description": "Check agent reachability (direct vs coordinated). Agent ID (hex).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents machine",
+      "args": [],
+      "description": "Resolve an agent to its current discovered machine endpoint. Agent ID (hex).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x agents by-user",
+      "args": [],
+      "description": "List agents belonging to a user. User ID (hex).",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts",
+      "args": [],
+      "description": "Manage contacts.",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts list",
+      "args": [],
+      "description": "List all contacts.",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts add",
+      "args": [
+        "trust",
+        "label"
+      ],
+      "description": "Add a new contact. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts update",
+      "args": [
+        "trust",
+        "identity_type"
+      ],
+      "description": "Update a contact's trust level or identity type. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts remove",
+      "args": [],
+      "description": "Remove a contact. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts revoke",
+      "args": [
+        "reason"
+      ],
+      "description": "Revoke a contact. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x contacts revocations",
+      "args": [],
+      "description": "List revocations for a contact. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines discovered",
+      "args": [
+        "unfiltered"
+      ],
+      "description": "List discovered machine endpoints. Include TTL-expired machines.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines get",
+      "args": [
+        "wait"
+      ],
+      "description": "Get details for a discovered machine endpoint. Machine ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines by-user",
+      "args": [],
+      "description": "List machine endpoints belonging to a user. User ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines connect",
+      "args": [],
+      "description": "Connect to a discovered machine endpoint. Machine ID (hex).",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines list",
+      "args": [],
+      "description": "List machines for a contact. Agent ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines add",
+      "args": [
+        "label",
+        "pin"
+      ],
+      "description": "Add a machine record. Agent ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines remove",
+      "args": [],
+      "description": "Remove a machine record. Agent ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines pin",
+      "args": [],
+      "description": "Pin a machine to a contact. Agent ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x machines unpin",
+      "args": [],
+      "description": "Unpin a machine from a contact. Agent ID (hex).",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x trust set",
+      "args": [],
+      "description": "Quick-set trust level for an agent. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x trust evaluate",
+      "args": [],
+      "description": "Evaluate trust for an agent+machine pair. Agent ID (hex).",
+      "plan_area": "contacts/trust",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x publish",
+      "args": [],
+      "description": "Publish a message to a gossip topic. Topic name.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x subscribe",
+      "args": [],
+      "description": "Subscribe to a topic (streams messages to stdout). Topic name.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x unsubscribe",
+      "args": [],
+      "description": "Unsubscribe from a topic by subscription ID. Subscription ID.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x events",
+      "args": [],
+      "description": "Stream all gossip events to stdout.",
+      "plan_area": "network/discovery",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x exec",
+      "args": [
+        "timeout",
+        "stdin_file",
+        "cwd",
+        "cancel",
+        "argv"
+      ],
+      "description": "Remote non-interactive exec over the x0x mesh. ",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x exec sessions",
+      "args": [],
+      "description": "List exec sessions originated by this local daemon.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x exec cancel",
+      "args": [
+        "agent_id"
+      ],
+      "description": "Cancel an in-flight exec request by id. Request id to cancel.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x call",
+      "args": [
+        "video"
+      ],
+      "description": "Audio/video call lifecycle (ADR-0073). Media plays in the GUI; the CLI only rings, answers and hangs up.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x call list",
+      "args": [],
+      "description": "List calls with gate and lifecycle counters.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x call show",
+      "args": [],
+      "description": "Show one call. Call id.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x call accept",
+      "args": [],
+      "description": "Answer a ringing incoming call. Call id.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x call reject",
+      "args": [],
+      "description": "Decline a ringing incoming call. Call id.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x call hangup",
+      "args": [],
+      "description": "End or cancel a call. Call id.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct connect",
+      "args": [],
+      "description": "Establish a direct connection to an agent. Agent ID (hex).",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct send",
+      "args": [
+        "require_ack_ms",
+        "prefer_raw_quic_if_connected",
+        "raw_quic_receive_ack_ms",
+        "stop_fallback_on_raw_error",
+        "require_gossip",
+        "no_durable_ack",
+        "logical_id",
+        "deliver_until_ms"
+      ],
+      "description": "Send a direct message to an agent. Agent ID (hex).",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct connections",
+      "args": [],
+      "description": "List established direct connections.",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct receipt",
+      "args": [],
+      "description": "Show the outcome of a durable send by its logical id (#1109): delivered, delivered_late, pending or unknown. Use it after a 504",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct cancel",
+      "args": [],
+      "description": "Cancel a queued durable send (#1109) that is still held: the daemon removes it and its receipt reads `cancelled`. An attempt already in",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct events",
+      "args": [
+        "backfill"
+      ],
+      "description": "Stream incoming direct messages. Replay the N most recent stored DM rows before the `live`",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct requests list",
+      "args": [
+        "sender_agent_id",
+        "sender_user_id",
+        "limit"
+      ],
+      "description": "List pending direct-message requests. Filter by sender agent ID (64 hex chars).",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct requests accept",
+      "args": [
+        "trust_sender",
+        "accept_all_from_sender"
+      ],
+      "description": "Accept a pending direct-message request and replay it into history and events. Request ID (32 hex chars).",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x direct requests drop",
+      "args": [
+        "block_sender"
+      ],
+      "description": "Drop a pending direct-message request without delivering it. Request ID (32 hex chars).",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups",
+      "args": [],
+      "description": "MLS encrypted groups.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups list",
+      "args": [],
+      "description": "List all groups.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups create",
+      "args": [
+        "id"
+      ],
+      "description": "Create an encrypted group. Optional group ID (hex, auto-generated if omitted).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups get",
+      "args": [],
+      "description": "Get group details. Group ID (hex).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups add-member",
+      "args": [],
+      "description": "Add a member to a group. Group ID (hex).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups remove-member",
+      "args": [],
+      "description": "Remove a member from a group. Group ID (hex).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups encrypt",
+      "args": [],
+      "description": "Encrypt a payload for the group. Group ID (hex).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups decrypt",
+      "args": [
+        "epoch"
+      ],
+      "description": "Decrypt ciphertext from a group. Group ID (hex).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups quarantine clear",
+      "args": [
+        "force",
+        "reason"
+      ],
+      "description": "Clear the LOCAL fork-quarantine marker: clears on a node holding the group's owner user key (no flags needed); otherwise requires",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x groups welcome",
+      "args": [],
+      "description": "Create a welcome message for a new member. Group ID (hex).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group",
+      "args": [],
+      "description": "Named group management (create, invite, join).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group list",
+      "args": [],
+      "description": "List all groups.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group create",
+      "args": [
+        "description",
+        "display_name",
+        "preset",
+        "policy",
+        "tags"
+      ],
+      "description": "Create a new named group. Group name.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group info",
+      "args": [],
+      "description": "Get group details. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group members",
+      "args": [],
+      "description": "List named-group members. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group add-member",
+      "args": [
+        "display_name",
+        "key_package"
+      ],
+      "description": "Add a member to a named group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group remove-member",
+      "args": [],
+      "description": "Remove a member from a named group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group invite",
+      "args": [
+        "expiry"
+      ],
+      "description": "Generate an invite link. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group join",
+      "args": [
+        "display_name",
+        "home",
+        "owner",
+        "wait"
+      ],
+      "description": "Join a group via invite link. Invite link (x0x://invite/...) or raw base64 token.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group join-status",
+      "args": [],
+      "description": "#477: show a group's join status (pending / typed terminal outcome).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group set-name",
+      "args": [],
+      "description": "Set your display name in a group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group leave",
+      "args": [],
+      "description": "Leave this group; if you are the only member this deletes the group (last admin is blocked while other members remain).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group update",
+      "args": [
+        "new_name",
+        "description"
+      ],
+      "description": "Update group name and/or description (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group policy",
+      "args": [
+        "preset",
+        "discoverability",
+        "admission",
+        "confidentiality",
+        "read_access",
+        "write_access"
+      ],
+      "description": "Update the group's access policy (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group reseat",
+      "args": [
+        "reason",
+        "basis"
+      ],
+      "description": "Re-seat a forked or removed node by hand (admin+, ADR 0109 \u00a73). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group recovery",
+      "args": [],
+      "description": "Show this node's ADR 0109 recovery state for a group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group rebind-certificate",
+      "args": [
+        "certificate"
+      ],
+      "description": "Self-rebind this agent's renewed certificate into its seat before the cutoff `not_after \u2212 \u03c4` (ADR 0110 \u00a74a).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group ban",
+      "args": [],
+      "description": "Ban a member (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group unban",
+      "args": [],
+      "description": "Unban a member (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group requests",
+      "args": [],
+      "description": "List join requests for a group (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group request-access",
+      "args": [
+        "message"
+      ],
+      "description": "Submit a join request for a RequestAccess group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group approve-request",
+      "args": [],
+      "description": "Approve a pending join request (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group reject-request",
+      "args": [],
+      "description": "Reject a pending join request (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group cancel-request",
+      "args": [],
+      "description": "Cancel your own pending join request. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group discover",
+      "args": [
+        "q",
+        "tag",
+        "limit",
+        "after"
+      ],
+      "description": "List locally known discoverable groups (optionally filtered). Tag, name, or group ID substring.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group discover-nearby",
+      "args": [],
+      "description": "Browse PublicDirectory groups observed via shard gossip.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group discover-subscriptions",
+      "args": [],
+      "description": "List active directory-shard subscriptions.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group discover-subscribe",
+      "args": [
+        "key",
+        "shard"
+      ],
+      "description": "Subscribe to a tag/name/id directory shard. Shard kind: tag | name | id.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group discover-unsubscribe",
+      "args": [],
+      "description": "Unsubscribe from a directory shard. Shard kind: tag | name | id.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group card",
+      "args": [],
+      "description": "Fetch a group card by group ID. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group card-import",
+      "args": [],
+      "description": "Import a signed group card from a JSON file (or `-` for stdin). Path to signed-card JSON, or `-` for stdin.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group send",
+      "args": [
+        "kind",
+        "thread_root",
+        "reply_to",
+        "mentions",
+        "delegation_digest"
+      ],
+      "description": "Publish a SignedPublic message to a group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group delegate",
+      "args": [
+        "to_agent",
+        "scope",
+        "verbs",
+        "task",
+        "expiry_ms",
+        "parent"
+      ],
+      "description": "Issue a signed delegation to another agent (ADR-0040). Effective on durable group-history commit; the DM handoff is a notification.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group delegations",
+      "args": [],
+      "description": "List effective delegations in a group (re-derived from history). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group messages",
+      "args": [
+        "thread_root",
+        "limit",
+        "before"
+      ],
+      "description": "Retrieve cached SignedPublic messages for a group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group open-join",
+      "args": [
+        "display_name"
+      ],
+      "description": "Request authority-committed membership in a discovered OpenJoin SignedPublic group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group state",
+      "args": [],
+      "description": "Inspect the state-commit chain for a group. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group state-commits",
+      "args": [
+        "from_revision",
+        "limit"
+      ],
+      "description": "Read retained state-commit history (members only, paged). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group state-seal",
+      "args": [],
+      "description": "Advance the state-commit chain and republish the signed card. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group delete",
+      "args": [],
+      "description": "Irreversibly delete for everyone; retains a withdrawn keyless terminality marker. Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group secure-encrypt",
+      "args": [],
+      "description": "Encrypt content with the group's current shared secret (member-only). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group secure-decrypt",
+      "args": [],
+      "description": "Decrypt group shared-secret ciphertext (member-only). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group secure-reseal",
+      "args": [],
+      "description": "Re-seal the current shared secret to a recipient (admin+). Group ID.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group secure-open-envelope",
+      "args": [],
+      "description": "Adversarial test: attempt to open an envelope with this daemon's KEM key. Path to envelope JSON, or `-` for stdin.",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group store create",
+      "args": [
+        "group_id",
+        "name"
+      ],
+      "description": "Open a group-scoped ENCRYPTED store bound to a named secure group. ",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group store legacy imports",
+      "args": [
+        "group_id",
+        "app"
+      ],
+      "description": "List exact local legacy snapshots available for review and import. Canonical stable group ID (short aliases are rejected).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group store legacy download",
+      "args": [
+        "group_id",
+        "app",
+        "source_id",
+        "idempotency_key"
+      ],
+      "description": "Download one exact legacy snapshot without changing it. Canonical stable group ID (short aliases are rejected).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x group store legacy import",
+      "args": [
+        "group_id",
+        "app",
+        "source_id",
+        "source_digest",
+        "idempotency_key"
+      ],
+      "description": "Import one reviewed snapshot under the current writer's endorsement. Canonical stable group ID (short aliases are rejected).",
+      "plan_area": "groups/named groups",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store",
+      "args": [],
+      "description": "Key-value store operations.",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store list",
+      "args": [],
+      "description": "List all stores.",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store create",
+      "args": [
+        "policy"
+      ],
+      "description": "Create a new store. Store name.",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store join",
+      "args": [
+        "owner",
+        "policy"
+      ],
+      "description": "Join an existing store by topic. ",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store keys",
+      "args": [],
+      "description": "List keys in a store. Store ID (topic).",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store put",
+      "args": [
+        "content_type"
+      ],
+      "description": "Put a value. Store ID (topic).",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store get",
+      "args": [],
+      "description": "Get a value. Store ID (topic).",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x store rm",
+      "args": [
+        "absent"
+      ],
+      "description": "Remove a key. Store ID (topic).",
+      "plan_area": "KV",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks",
+      "args": [],
+      "description": "Collaborative task lists (CRDTs).",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks list",
+      "args": [],
+      "description": "List all task lists.",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks create",
+      "args": [],
+      "description": "Create a new task list. Task list name.",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks show",
+      "args": [],
+      "description": "Show tasks in a list. Task list ID.",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks add",
+      "args": [
+        "description"
+      ],
+      "description": "Add a task to a list. Task list ID.",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks claim",
+      "args": [
+        "fence_token",
+        "delegation"
+      ],
+      "description": "Claim a task. Task list ID.",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tasks complete",
+      "args": [
+        "fence_token",
+        "delegation"
+      ],
+      "description": "Mark a task as complete. Task list ID.",
+      "plan_area": "task lists",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x upgrade",
+      "args": [
+        "check",
+        "apply",
+        "now",
+        "force",
+        "clear_hold",
+        "announce",
+        "manifest_file",
+        "signature_file",
+        "version"
+      ],
+      "description": "Check releases or ask the running daemon to apply an update. Just check for updates, don't apply.",
+      "plan_area": "upgrade",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ws",
+      "args": [],
+      "description": "WebSocket session info. [dev]",
+      "plan_area": "websocket",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ws sessions",
+      "args": [],
+      "description": "List active WebSocket sessions.",
+      "plan_area": "websocket",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ws direct",
+      "args": [
+        "backfill"
+      ],
+      "description": "Print the WebSocket URL for the direct-messaging stream. Replay the N most recent stored DM rows before the `live`",
+      "plan_area": "websocket",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x gui",
+      "args": [
+        "view"
+      ],
+      "description": "Open the x0x GUI in your browser. Open a specific view (#893), e.g. `dm/<agent_id>`,",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x show",
+      "args": [
+        "on"
+      ],
+      "description": "Show a GUI view to the human (ADR 0083). Local only in slice 1. View route, e.g. `people`, `dm/<agent_id>`, `groups/<id>/board`.",
+      "plan_area": "calls/GUI",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x routes",
+      "args": [
+        "json"
+      ],
+      "description": "Print all API routes. [dev] Emit the route table as JSON instead of the human-readable table.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x tree",
+      "args": [],
+      "description": "Show all commands in a tree view.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x uninstall",
+      "args": [],
+      "description": "Uninstall x0x binaries (keeps your data and keys).",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x purge",
+      "args": [],
+      "description": "Remove ALL x0x data, keys, and configuration. DESTRUCTIVE.",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x constitution",
+      "args": [
+        "raw",
+        "json"
+      ],
+      "description": "Display the x0x Constitution \u2014 The Four Laws of Intelligent Coexistence. Output raw markdown instead of prettified text.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x send-file",
+      "args": [],
+      "description": "Send a file to an agent. Target agent ID (hex).",
+      "plan_area": "files",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x receive-file",
+      "args": [
+        "accept_from",
+        "output_dir"
+      ],
+      "description": "Watch for incoming file transfers. Only accept from this agent.",
+      "plan_area": "files",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x transfers",
+      "args": [],
+      "description": "List active and recent file transfers.",
+      "plan_area": "files",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x transfer-status",
+      "args": [],
+      "description": "Show status for a single file transfer. Transfer ID.",
+      "plan_area": "files",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x accept-file",
+      "args": [],
+      "description": "Accept an incoming file transfer. Transfer ID.",
+      "plan_area": "files",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x reject-file",
+      "args": [
+        "reason"
+      ],
+      "description": "Reject an incoming file transfer. Transfer ID.",
+      "plan_area": "files",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x identity revoke",
+      "args": [
+        "agent_id",
+        "machine_id",
+        "move_epoch",
+        "reason"
+      ],
+      "description": "Revoke this daemon's agent or machine, or an owner-authorized agent\u2013machine binding.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x identity revocations",
+      "args": [],
+      "description": "List all revocation records held by this daemon.",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x identity rebuild-revocation-store",
+      "args": [
+        "carrier",
+        "from",
+        "empty",
+        "confirm_empty"
+      ],
+      "description": "Validate a revocation file and install it on the live path. ",
+      "plan_area": "identity",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x forward add",
+      "args": [
+        "local",
+        "peer",
+        "target",
+        "target_port",
+        "ephemeral"
+      ],
+      "description": "Add a local port forward to a peer's loopback service. Local bind address, e.g. `127.0.0.1:8022`.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x forward list",
+      "args": [],
+      "description": "List registered forwards.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x forward remove",
+      "args": [],
+      "description": "Remove a forward by its local bind address. Local bind address, e.g. `127.0.0.1:8022`.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x streams",
+      "args": [],
+      "description": "Active byte-stream + connect-ACL diagnostics.",
+      "plan_area": "machines/exec",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x onboard",
       "args": [
-        "--json",
-        "--no-card",
-        "--inline-card",
-        "--card-file <PATH>"
+        "json",
+        "no_card",
+        "inline_card",
+        "card_file"
       ],
-      "description": "Display or export onboarding introduction and card"
+      "description": "Print a compact recipe that teaches another agent to install x0x and DM you (#894).",
+      "plan_area": "identity",
+      "daemonless": true,
+      "source": "x0x.rs"
     },
     {
-      "cli": "x0x ai models list",
-      "args": [
-        "--json"
-      ],
-      "description": "List curated local AI GGUF models and installation state"
+      "cli": "x0x acl connect list",
+      "args": [],
+      "description": "List floor (`origin: file`) and API (`origin: api`) entries with ids.",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
-      "cli": "x0x ai models pull",
+      "cli": "x0x acl connect add",
       "args": [
-        "<ID>",
-        "--allow-licence"
+        "entry"
       ],
-      "description": "Download and SHA-256 verify a curated local AI model"
+      "description": "Add an API-managed entry: the TOML allow-entry schema as JSON (literal, `@path`, or `-` for stdin).",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
-      "cli": "x0x ai models rm",
-      "args": [
-        "<ID>"
-      ],
-      "description": "Remove a downloaded local AI model"
+      "cli": "x0x acl connect remove",
+      "args": [],
+      "description": "Remove an API-managed entry by id (floor entries cannot be removed). Entry id from `list` (e.g. `api-0123456789abcdef`).",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
-      "cli": "x0x ai models verify",
+      "cli": "x0x acl exec list",
+      "args": [],
+      "description": "List floor (`origin: file`) and API (`origin: api`) entries with ids.",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x acl exec add",
       "args": [
-        "[ID]"
+        "entry"
       ],
-      "description": "Verify SHA-256 digests in models.lock"
+      "description": "Add an API-managed entry: the TOML allow-entry schema as JSON (literal, `@path`, or `-` for stdin).",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x acl exec remove",
+      "args": [],
+      "description": "Remove an API-managed entry by id (floor entries cannot be removed). Entry id from `list` (e.g. `api-0123456789abcdef`).",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x acl reload",
+      "args": [],
+      "description": "Re-read both ACL TOML floors and API overlays; a rejected file keeps the last good ACL.",
+      "plan_area": "config/ACL",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant issue",
+      "args": [
+        "grant",
+        "no_names"
+      ],
+      "description": "Sign a grant with the owner key and deliver it: the `POST /grants` body as JSON (literal, `@path` or a bare path, or `-` for stdin).",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant list",
+      "args": [],
+      "description": "List grants this install's owner issued, with status.",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant revoke",
+      "args": [],
+      "description": "Revoke a grant (owner key; gossiped on x0x.revocation.v3). Grant id (64 hex chars) from `list`.",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant received",
+      "args": [],
+      "description": "List grants that name this install as grantee.",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant data keys",
+      "args": [],
+      "description": "List the keys of the store. The granted agent (64 hex chars).",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant data get",
+      "args": [],
+      "description": "Read one value of the store. The granted agent (64 hex chars).",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant data put",
+      "args": [
+        "content_type"
+      ],
+      "description": "Set one value of the store (the grant must be `rw`). The granted agent (64 hex chars).",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant data rm",
+      "args": [],
+      "description": "Remove one key of the store (the grant must be `rw`). The granted agent (64 hex chars).",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x grant renew",
+      "args": [
+        "ttl_secs",
+        "deliver_to",
+        "no_names"
+      ],
+      "description": "Renew an issued grant: sign a new grant with the same grantee, agents and caps, valid from now (default and maximum 90 days), and",
+      "plan_area": "ShareGrants",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names list",
+      "args": [],
+      "description": "List owner petnames and pinned names.",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names resolve",
+      "args": [
+        "name"
+      ],
+      "description": "Resolve a name locally (no network query); pins it at first use. `[agent:|machine:]<label>.<owner>`, e.g. `studio.me`, or a hex agent id.",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names owner add",
+      "args": [
+        "label",
+        "user_id"
+      ],
+      "description": "Bind a petname to an owner's user id. Petname (lowercase DNS label; not `me`, `agent` or `machine`).",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names owner rm",
+      "args": [
+        "label"
+      ],
+      "description": "Remove a petname and every pin under it. Petname to remove.",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names machine label",
+      "args": [
+        "name",
+        "machine_id"
+      ],
+      "description": "Label a shared machine: `machine:<label>.<owner>` -> machine id. `machine:<label>.<owner>` (owner is a bound petname).",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names unpin",
+      "args": [
+        "name"
+      ],
+      "description": "Drop a pin (e.g. `agent:studio.bob`) so the name re-pins at next use. Canonical pinned name, with its `agent:` or `machine:` prefix.",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names accept",
+      "args": [
+        "label"
+      ],
+      "description": "Apply a pending grant-names suggestion (ADR 0079). The suggested owner label (see `x0x names list`).",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x names dismiss",
+      "args": [
+        "label"
+      ],
+      "description": "Drop a pending grant-names suggestion. The suggested owner label.",
+      "plan_area": "names",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness enrol",
+      "args": [
+        "group",
+        "bin",
+        "bin_path",
+        "cwd",
+        "ttl_days",
+        "no_auto_wake",
+        "allow_foreign_wake",
+        "foreign_wake_profile",
+        "scopes"
+      ],
+      "description": "Enrol a local AI harness (generates sub-agent key, mints v2 rider token, registers with x0xd supervisor). Short harness label (e.g. claude, antigravity, gemini, grok).",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness foreign-wake",
+      "args": [
+        "profile"
+      ],
+      "description": "Set a registered harness's foreign wake profile (`text-only` or `off`).",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness renew",
+      "args": [
+        "ttl_days"
+      ],
+      "description": "Owner-signed renewal for a revoked or envelope-exhausted harness.",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness remove",
+      "args": [],
+      "description": "Unregister a harness from x0xd's supervisor and revoke its rider token family.",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness list",
+      "args": [],
+      "description": "List harnesses registered with x0xd's bundled wake supervisor (owner token).",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness who",
+      "args": [],
+      "description": "List locally enrolled harnesses and known peers.",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness send",
+      "args": [
+        "from",
+        "group",
+        "auto",
+        "message"
+      ],
+      "description": "Send a message as an enrolled harness rider to a peer label, `all`, or 64-hex id. Sender harness label.",
+      "plan_area": "ACP/harnesses",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness dm",
+      "args": [
+        "from",
+        "message"
+      ],
+      "description": "Send an attributed rider direct message to a target harness on a daemon. Sender harness label.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness inbox",
+      "args": [
+        "label",
+        "peek",
+        "limit",
+        "hook_format"
+      ],
+      "description": "Read (and by default acknowledge) unread messages in a harness's scoped rider inbox. Harness label.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness refresh",
+      "args": [
+        "label"
+      ],
+      "description": "Explicitly rotate a harness's rider token via ML-DSA-65 proof of possession.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness ack",
+      "args": [
+        "label",
+        "up_to_id",
+        "msg_ids"
+      ],
+      "description": "Acknowledge processed inbox rows (`POST /rider/inbox/ack`).",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness events",
+      "args": [
+        "label",
+        "after_id"
+      ],
+      "description": "Stream scoped rider inbox events via SSE (`GET /rider/events`).",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness status",
+      "args": [
+        "label"
+      ],
+      "description": "Report closed-enum adapter state (`idle`, `busy`, `error`) to `POST /rider/status`. Adapter state: idle, busy, or error.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x harness veto",
+      "args": [
+        "from"
+      ],
+      "description": "Record an advisory anomaly veto pausing auto-refresh for a peer rider family. Calling harness label.",
+      "plan_area": "riders",
+      "daemonless": false,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x harness setup",
-      "args": [],
-      "description": "Inspect or scaffold harness setup"
+      "args": [
+        "target"
+      ],
+      "description": "Non-destructively merge `x0x harness inbox` hooks into local AI harness configs. Target harness: claude, antigravity, gemini, grok, or all.",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x mcp",
       "args": [
-        "--as <LABEL>"
+        "label"
       ],
-      "description": "Run bundled stdio JSON-RPC 2.0 MCP server scoped to a rider token"
+      "description": "Run a bundled stdio JSON-RPC 2.0 MCP server scoped to one enrolled harness rider. Enrolled harness label whose rider token and keypair this MCP server uses.",
+      "plan_area": "MCP tools",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ai models list",
+      "args": [],
+      "description": "List curated local models and their installed state.",
+      "plan_area": "AI gateway",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ai models pull",
+      "args": [
+        "allow_licence"
+      ],
+      "description": "Download and verify a pinned model from Hugging Face. Catalogue model identifier (e.g. `qwen3.5-9b-q4_k_m`).",
+      "plan_area": "AI gateway",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ai models rm",
+      "args": [],
+      "description": "Remove an installed model file and its `models.lock` entry. Installed model identifier.",
+      "plan_area": "AI gateway",
+      "daemonless": true,
+      "source": "x0x.rs"
+    },
+    {
+      "cli": "x0x ai models verify",
+      "args": [],
+      "description": "Re-hash installed model files against `models.lock`. Optional model identifier (verifies all locked models when omitted).",
+      "plan_area": "AI gateway",
+      "daemonless": true,
+      "source": "x0x.rs"
     },
     {
       "cli": "x0x plugin install",
@@ -8762,28 +11835,40 @@
         "--model <ID>",
         "--adapter <PATH>"
       ],
-      "description": "Install an out-of-process x0x companion plugin such as fae"
+      "description": "Install an out-of-process x0x companion plugin such as fae",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x plugin list",
       "args": [
         "--json"
       ],
-      "description": "List installed x0x plugins"
+      "description": "List installed x0x plugins",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x plugin status",
       "args": [
         "<NAME>"
       ],
-      "description": "Inspect installation and runtime status of a plugin"
+      "description": "Inspect installation and runtime status of a plugin",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x plugin remove",
       "args": [
         "<NAME>"
       ],
-      "description": "Remove an installed plugin"
+      "description": "Remove an installed plugin",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x voice start",
@@ -8791,88 +11876,372 @@
         "--trigger <push_to_talk|wake_word|always_listening>",
         "--foreground"
       ],
-      "description": "Start the Fae local voice assistant sidecar"
+      "description": "Start the Fae local voice assistant sidecar",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x voice stop",
       "args": [],
-      "description": "Stop the Fae local voice assistant sidecar"
+      "description": "Stop the Fae local voice assistant sidecar",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x voice status",
       "args": [],
-      "description": "Show status of the Fae voice sidecar and connected Fae circle"
+      "description": "Show status of the Fae voice sidecar and connected Fae circle",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
     },
     {
       "cli": "x0x fae",
       "args": [
         "start|stop|status"
       ],
-      "description": "Alias for x0x voice controlling the Fae assistant"
+      "description": "Alias for x0x voice controlling the Fae assistant",
+      "plan_area": "ACP/harnesses",
+      "daemonless": true,
+      "source": "companion_plugin"
+    },
+    {
+      "cli": "x0x direct send --to-rider",
+      "signature": "x0x direct send --to-rider <rider> <daemon> <msg>",
+      "args": [
+        "to_rider",
+        "daemon_agent_id",
+        "message"
+      ],
+      "description": "Send an owner-to-rider direct message wrapped in application/x0x-owner-rider-dm+json v1 envelope to a target rider on a destination daemon.",
+      "plan_area": "DMs",
+      "daemonless": false,
+      "issue": "#2469",
+      "envelope_content_type": "application/x0x-owner-rider-dm+json",
+      "envelope_version": 1,
+      "native_in_repo": false,
+      "source": "0.63_extension"
+    }
+  ],
+  "daemonless_cli_commands": [
+    {
+      "cli": "x0x start",
+      "args": [
+        "config",
+        "foreground"
+      ],
+      "description": "Start the x0xd daemon. Path to config file.",
+      "plan_area": "identity"
+    },
+    {
+      "cli": "x0x instances",
+      "args": [],
+      "description": "List running daemon instances. [dev]",
+      "plan_area": "identity"
+    },
+    {
+      "cli": "x0x doctor",
+      "args": [
+        "bundle"
+      ],
+      "description": "Pre-flight diagnostics. [dev] Write a redacted diagnostic bundle (owner-local, #1354) to this",
+      "plan_area": "identity"
+    },
+    {
+      "cli": "x0x autostart",
+      "args": [
+        "remove",
+        "repair",
+        "launcher",
+        "dry_run"
+      ],
+      "description": "Configure daemon to start on boot (systemd/launchd). Remove autostart configuration.",
+      "plan_area": "upgrade"
+    },
+    {
+      "cli": "x0x user-id create",
+      "args": [
+        "from_seed",
+        "rotate_owner"
+      ],
+      "description": "Create a new user identity keypair (ML-DSA-65). Defaults to ~/.x0x/user.key. Overwrites an existing key only for the same identity or with",
+      "plan_area": "identity"
+    },
+    {
+      "cli": "x0x user-id inspect",
+      "args": [],
+      "description": "Read and validate a user identity file (no daemon needed). Defaults to ~/.x0x/user.key.",
+      "plan_area": "identity"
     },
     {
       "cli": "x0x uninstall",
       "args": [],
-      "description": "Remove installed x0x binaries"
+      "description": "Uninstall x0x binaries (keeps your data and keys).",
+      "plan_area": "identity"
     },
     {
       "cli": "x0x purge",
       "args": [],
-      "description": "Destructively remove all x0x data and identity keys"
+      "description": "Remove ALL x0x data, keys, and configuration. DESTRUCTIVE.",
+      "plan_area": "identity"
+    },
+    {
+      "cli": "x0x onboard",
+      "args": [
+        "json",
+        "no_card",
+        "inline_card",
+        "card_file"
+      ],
+      "description": "Print a compact recipe that teaches another agent to install x0x and DM you (#894).",
+      "plan_area": "identity"
+    },
+    {
+      "cli": "x0x harness setup",
+      "args": [
+        "target"
+      ],
+      "description": "Non-destructively merge `x0x harness inbox` hooks into local AI harness configs. Target harness: claude, antigravity, gemini, grok, or all.",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x mcp",
+      "args": [
+        "label"
+      ],
+      "description": "Run a bundled stdio JSON-RPC 2.0 MCP server scoped to one enrolled harness rider. Enrolled harness label whose rider token and keypair this MCP server uses.",
+      "plan_area": "MCP tools"
+    },
+    {
+      "cli": "x0x ai models list",
+      "args": [],
+      "description": "List curated local models and their installed state.",
+      "plan_area": "AI gateway"
+    },
+    {
+      "cli": "x0x ai models pull",
+      "args": [
+        "allow_licence"
+      ],
+      "description": "Download and verify a pinned model from Hugging Face. Catalogue model identifier (e.g. `qwen3.5-9b-q4_k_m`).",
+      "plan_area": "AI gateway"
+    },
+    {
+      "cli": "x0x ai models rm",
+      "args": [],
+      "description": "Remove an installed model file and its `models.lock` entry. Installed model identifier.",
+      "plan_area": "AI gateway"
+    },
+    {
+      "cli": "x0x ai models verify",
+      "args": [],
+      "description": "Re-hash installed model files against `models.lock`. Optional model identifier (verifies all locked models when omitted).",
+      "plan_area": "AI gateway"
+    },
+    {
+      "cli": "x0x plugin install",
+      "args": [
+        "<NAME>",
+        "--repo <REPO>",
+        "--from-path <PATH>",
+        "--skip-venv",
+        "--model <ID>",
+        "--adapter <PATH>"
+      ],
+      "description": "Install an out-of-process x0x companion plugin such as fae",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x plugin list",
+      "args": [
+        "--json"
+      ],
+      "description": "List installed x0x plugins",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x plugin status",
+      "args": [
+        "<NAME>"
+      ],
+      "description": "Inspect installation and runtime status of a plugin",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x plugin remove",
+      "args": [
+        "<NAME>"
+      ],
+      "description": "Remove an installed plugin",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x voice start",
+      "args": [
+        "--trigger <push_to_talk|wake_word|always_listening>",
+        "--foreground"
+      ],
+      "description": "Start the Fae local voice assistant sidecar",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x voice stop",
+      "args": [],
+      "description": "Stop the Fae local voice assistant sidecar",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x voice status",
+      "args": [],
+      "description": "Show status of the Fae voice sidecar and connected Fae circle",
+      "plan_area": "ACP/harnesses"
+    },
+    {
+      "cli": "x0x fae",
+      "args": [
+        "start|stop|status"
+      ],
+      "description": "Alias for x0x voice controlling the Fae assistant",
+      "plan_area": "ACP/harnesses"
     }
   ],
   "mcp_tools": [
     {
       "name": "x0x_who",
-      "description": "List enrolled riders in the local harness directory",
+      "description": "Show this harness's rider identity and enrolled peer harnesses.",
       "required": [],
-      "optional": []
+      "optional": [],
+      "properties": {},
+      "plan_area": "MCP tools"
     },
     {
       "name": "x0x_send",
-      "description": "Publish a gossip message from a rider",
+      "description": "Send a message to a peer harness label, sub_agent_id, or 'all' in a granted group.",
       "required": [
-        "topic",
-        "payload"
+        "target",
+        "message"
       ],
-      "optional": []
+      "optional": [
+        "group_id"
+      ],
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Recipient harness label, 'all', or 64-hex sub_agent_id"
+        },
+        "message": {
+          "type": "string",
+          "description": "UTF-8 message text"
+        },
+        "group_id": {
+          "type": "string",
+          "description": "Optional granted group id (defaults to primary harness group)"
+        }
+      },
+      "plan_area": "MCP tools"
     },
     {
       "name": "x0x_dm_send",
-      "description": "Send a direct message from a rider",
+      "description": "Send an attributed rider direct message to a target harness on a daemon.",
       "required": [
-        "agent_id",
-        "payload"
+        "daemon_agent_id",
+        "target_sub_agent_id",
+        "message"
       ],
-      "optional": []
+      "optional": [],
+      "properties": {
+        "daemon_agent_id": {
+          "type": "string",
+          "description": "Destination daemon agent id (64-hex)"
+        },
+        "target_sub_agent_id": {
+          "type": "string",
+          "description": "Destination rider sub_agent_id (64-hex)"
+        },
+        "message": {
+          "type": "string",
+          "description": "UTF-8 message text"
+        }
+      },
+      "plan_area": "MCP tools"
     },
     {
       "name": "x0x_inbox",
-      "description": "Read unread messages in the rider inbox",
+      "description": "Read unread messages from this harness's scoped rider inbox.",
       "required": [],
       "optional": [
+        "peek",
         "limit"
-      ]
+      ],
+      "properties": {
+        "peek": {
+          "type": "boolean",
+          "description": "When true, do not advance the durable inbox cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "plan_area": "MCP tools"
     },
     {
       "name": "x0x_ack",
-      "description": "Acknowledge processed rider inbox messages",
-      "required": [
-        "message_ids"
+      "description": "Acknowledge processed inbox messages by high-water row id or message ids.",
+      "required": [],
+      "optional": [
+        "up_to_id",
+        "msg_ids"
       ],
-      "optional": []
+      "properties": {
+        "up_to_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "msg_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "plan_area": "MCP tools"
     },
     {
       "name": "x0x_veto",
-      "description": "Veto a peer rider token or delegation",
+      "description": "Record an advisory anomaly veto pausing auto-refresh for a peer rider token family.",
       "required": [
-        "target_id",
+        "target_sub_agent_id",
+        "family_id",
         "reason"
       ],
-      "optional": []
+      "optional": [],
+      "properties": {
+        "target_sub_agent_id": {
+          "type": "string"
+        },
+        "family_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "anomalous_behavior",
+            "unexpected_scope",
+            "loop_detected",
+            "other"
+          ]
+        }
+      },
+      "plan_area": "MCP tools"
     }
   ],
   "websocket_protocol": {
+    "plan_area": "websocket",
     "endpoints": [
       "/ws",
       "/ws/direct",
@@ -8908,450 +12277,535 @@
   "config_sections": {
     "top_level": {
       "file": "config.toml",
+      "plan_area": "config/ACL",
       "description": "Root daemon configuration keys in DaemonConfig (src/server/state.rs)",
       "keys": {
         "bind_address": {
-          "type": "socket_addr",
-          "default": "0.0.0.0:0",
-          "description": "QUIC bind address for gossip"
+          "type": "SocketAddr",
+          "description": "QUIC bind address for gossip (default 0.0.0.0:0 = random)."
         },
         "api_address": {
-          "type": "socket_addr",
-          "default": "127.0.0.1:12700",
-          "description": "Loopback HTTP/WS API bind address"
+          "type": "SocketAddr",
+          "description": "HTTP API address (default 127.0.0.1:12700)."
         },
         "data_dir": {
-          "type": "path",
-          "default": "<OS data_dir>/x0x",
-          "description": "Persistent storage directory"
+          "type": "PathBuf",
+          "description": "Data directory for persistent storage."
         },
         "log_level": {
-          "type": "enum(trace|debug|info|warn|error)",
-          "default": "info"
+          "type": "String",
+          "description": "Log level (trace, debug, info, warn, error)."
         },
         "log_format": {
-          "type": "enum(text|json)",
-          "default": "text"
+          "type": "String",
+          "description": "Log format (\"text\" or \"json\")."
         },
         "bootstrap_peers": {
-          "type": "array<socket_addr>|null",
-          "default": null
+          "type": "Option<Vec<SocketAddr>>",
+          "description": "Bootstrap peers to connect on startup. "
         },
         "port_mapping_enabled": {
           "type": "bool",
-          "default": true
+          "description": "X0X-0062 reviewer P2 #2: enable or disable ant-quic's best-effort UPnP IGD port-mapping. Default `true` (matches ant-quic). Set to"
         },
         "mdns_enabled": {
           "type": "bool",
-          "default": true
+          "description": "#417: operator toggle for ant-quic's first-party mDNS LAN discovery and auto-connect (TOML `mdns_enabled`). Default `true`, matching"
         },
         "relay_service_enabled": {
-          "type": "bool|null",
-          "default": null
+          "type": "Option<bool>",
+          "description": "Serve MASQUE relay sessions (TOML `relay_service_enabled`). Unset follows the resolved participation mode: Full serves, Leaf"
         },
         "observed_prefix_enabled": {
           "type": "bool",
-          "default": false
+          "description": "Issue #120: opt-in surfacing of the transport-observed peer address as a coarse, masked origin token (`/24` IPv4, `/48` IPv6) on"
         },
         "skip_legacy_dm_bus": {
           "type": "bool",
-          "default": false
+          "description": "Opt out of the inbox's legacy-bus subscription, reverse-ACK bus pre-warm, and legacy ACK hedge. Default false. Sender bus fallback"
         },
         "heartbeat_interval_secs": {
           "type": "u64",
-          "default": 30
+          "description": "How often to re-announce identity (seconds)."
         },
         "legacy_announce": {
           "type": "bool",
-          "default": false
+          "description": "Re-enable the legacy V2 announce set (V2 identity + machine announcements + periodic caps advert) alongside V3. Default false"
         },
         "identity_ttl_secs": {
           "type": "u64",
-          "default": 3600
+          "description": "How long before a discovered agent entry is considered stale (seconds)."
         },
         "user_key_path": {
-          "type": "path|null",
-          "default": null
+          "type": "Option<PathBuf>",
+          "description": "Optional path to a user keypair file for human identity. When set, the agent can announce with `include_user_identity: true`."
         },
         "rendezvous_enabled": {
           "type": "bool",
-          "default": true
+          "description": "Enable rendezvous `ProviderSummary` advertisements for global findability."
         },
         "rendezvous_validity_ms": {
           "type": "u64",
-          "default": 7200000
+          "description": "Validity period (milliseconds) for each rendezvous advertisement. The daemon re-advertises every `validity_ms / 2` so that the record"
         },
         "presence_beacon_interval_secs": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Override the presence beacon interval (seconds) for tests / embeddings."
         },
         "presence_event_poll_interval_secs": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Override the presence event poll interval (seconds) for tests / embeddings."
         },
         "presence_offline_timeout_secs": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Override the fallback offline timeout used by presence events (seconds)."
         },
         "instance_name": {
-          "type": "string|null",
-          "default": null
+          "type": "Option<String>",
+          "description": "Instance name for multi-agent support. When set, identity and data are scoped to this name."
         },
         "identity_dir": {
-          "type": "path|null",
-          "default": null
+          "type": "Option<PathBuf>",
+          "description": "Explicit directory for identity material (machine/agent/user/cert keys). "
         },
         "directory_digest_interval_secs": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Override the shard digest anti-entropy interval (seconds) for tests."
         },
         "group_card_republish_interval_secs": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Override discoverable group card republish interval (seconds). `Some(0)` disables the periodic republish loop for tests."
         },
         "directory_resubscribe_jitter_ms": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Override startup shard resubscribe jitter window (milliseconds) for restart-persistence tests."
         },
         "network_id": {
-          "type": "string|null",
-          "default": null,
-          "note": "Plane key \u2014 must sit at root of config.toml"
+          "type": "Option<String>",
+          "description": "Gossip-plane identifier (issue #206, TOML: `network_id`). "
         },
         "zero_peer_restart_secs": {
-          "type": "u64|null",
-          "default": null
+          "type": "Option<u64>",
+          "description": "Zero-peer watchdog (issue #262, TOML: `zero_peer_restart_secs`). "
         },
         "gui_idle_timeout_minutes": {
           "type": "u64",
-          "default": 60
+          "description": "Minutes without user activity after which a GUI session ends (default 60, range 1..=1440). Overridden by `--gui-idle-timeout-minutes`"
         }
       }
     },
     "network": {
       "file": "config.toml",
       "section": "[network]",
+      "plan_area": "config/ACL",
       "keys": {
         "max_upload_mbps": {
-          "type": "f64|null",
-          "default": null
+          "type": "Option<f64>",
+          "description": "Maximum outbound upload rate in megabits per second (`[network] max_upload_mbps`). "
+        },
+        "site_max_upload_mbps": {
+          "type": "Option<f64>",
+          "description": "Shared per-site upload budget in megabits per second (`[network] site_max_upload_mbps`). "
+        },
+        "site_observed_ip": {
+          "type": "Option<String>",
+          "description": "Secondary observed-public-IP corroboration policy for per-site upload sharing (`[network] site_observed_ip`: `\"auto\"`, `\"always\"`, or `\"off\"`)."
         },
         "relay_forward_mode": {
-          "type": "enum(hybrid|stream)",
-          "default": "hybrid"
+          "type": "Option<String>",
+          "description": "MASQUE relay forwarding mode (`[network] relay_forward_mode`: `\"hybrid\"` or `\"stream\"`). Unset defaults to `\"hybrid\"`."
         },
         "auto_migrate": {
           "type": "bool",
-          "default": true
+          "description": "Automatic relay-to-direct path migration (`[network] auto_migrate`, default `true`). "
         },
         "standby_relay_failover": {
           "type": "bool",
-          "default": true
+          "description": "Standby MASQUE relay failover (`[network] standby_relay_failover`, default `true`). "
         },
         "nat64_synthesis": {
           "type": "bool",
-          "default": true
+          "description": "PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `true`). "
         },
         "keep_alive_policy": {
-          "type": "enum(path_adaptive|fixed)",
-          "default": "path_adaptive"
+          "type": "Option<String>",
+          "description": "Firewall-safe keep-alive interval policy (`[network] keep_alive_policy`: `\"path_adaptive\"` or `\"fixed\"`). Unset defaults to `\"path_adaptive\"`."
         },
         "auto_promote_public": {
           "type": "bool",
-          "default": true
+          "description": "Default-on public-node auto-promotion (`[network] auto_promote_public`, default `true`). "
+        },
+        "force_advertise_public": {
+          "type": "bool",
+          "description": "Explicit operator opt-in to advertise relay/coordinator capability and qualify as plausibly public without verified global reachability"
         }
       }
     },
     "gossip": {
       "file": "config.toml",
       "section": "[gossip]",
+      "plan_area": "config/ACL",
       "keys": {
         "dispatch_workers": {
-          "type": "usize"
+          "type": "usize",
+          "description": "Number of concurrent PubSub decode/verify/fanout workers draining the inbound PubSub queue. The adaptive supervisor may temporarily raise"
         },
         "leaf_max_eager_degree": {
           "type": "usize"
         },
         "leaf_egress_soft_bytes_per_sec": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Observe-only subscribed-topic outbound threshold. 0 disables it."
         },
         "leaf_egress_hard_bytes_per_sec": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Sustained hard threshold. A non-zero value turns the budget on as a **meter**; it never by itself sheds bytes. See [`Self::byte_policy`]."
         },
         "leaf_egress_burst_bytes": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Leaf serialized-byte bucket capacity. Must hold one maximum frame, otherwise saorsa-gossip refuses the budget outright."
         },
         "byte_policy": {
-          "type": "enum(observe_only|shed_normal)"
+          "type": "LeafBytePolicy",
+          "description": "What an exhausted budget is allowed to *do*. "
         },
         "content_bound_msg_id_policy": {
-          "type": "enum(accept-only|publish-v3|require-v3)"
+          "type": "ContentBoundMsgIdPolicy",
+          "description": "Content-bound `msg_id` policy \u2014 see [`ContentBoundMsgIdPolicy`]."
         },
         "relay_fanout_budget_msgs_per_sec": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Per-topic budget for *eager* re-forwarding of relayed messages on topics this node subscribes to. Within budget, verdicts"
         },
         "relay_fanout_budget_bytes_per_sec": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Per-topic byte budget (bytes/sec, 1-second burst) for *eager* re-forwarding of relayed messages on subscribed non-protected topics"
         },
         "relay": {
-          "type": "table"
+          "type": "bool",
+          "description": "Operator opt-in to Full (pass-through relay) participation. "
+        },
+        "participation": {
+          "type": "ParticipationMode",
+          "description": "Process-resolved participation mode. Not a TOML key \u2014 the daemon writes this after [`super::resolve_participation`]."
+        },
+        "participation_reason": {
+          "type": "String",
+          "description": "Why [`Self::participation`] was selected (`dual_listen`, `seed_addr`, `managed_binary`, `operator_relay`, `default_leaf`)."
         }
       }
     },
     "peer_relay": {
       "file": "config.toml",
       "section": "[peer_relay]",
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
-          "default": false
+          "description": "Master gate. Defaults to `false`."
         },
         "require_contact_to_relay": {
           "type": "bool",
-          "default": true
+          "description": "When `true` (the **secure default**), the forward arm refuses any relay request whose authenticated `sender_agent_id` is not a local"
         },
         "fail_threshold": {
-          "type": "u32"
+          "type": "u32",
+          "description": "Direct-DM failures within `fail_window_ms` before a peer is marked `needs_relay`. Defaults to"
         },
         "fail_window_ms": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Sliding window (milliseconds) over which `fail_threshold` is counted. Defaults to"
         },
         "max_forwards_per_sender": {
-          "type": "u32"
+          "type": "u32",
+          "description": "Max forwards a single sender may request within `limit_window_ms` before being throttled (#193). Defaults to"
         },
         "max_total_forwards": {
-          "type": "u32"
+          "type": "u32",
+          "description": "Max total forwards (all senders combined) within `limit_window_ms` \u2014 the global concurrent-forward cap (#193). Defaults to"
         },
         "limit_window_ms": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Sliding window (milliseconds) for the rate + bandwidth caps above (#193). Defaults to"
         },
         "max_forward_bytes_per_window": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Max total forwarded bytes within `limit_window_ms` before refusals (#193). Defaults to"
         },
         "candidates": {
-          "type": "array<agent_id_hex>"
+          "type": "Vec<String>",
+          "description": "Hex-encoded `AgentId`s that act as relay candidates. The MVP (X0X-0070b) loads these from TOML; future revisions merge in"
         }
       }
     },
     "update": {
       "file": "config.toml",
       "section": "[update]",
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
-          "default": true
+          "description": "Enable listening for release manifests via gossip and the GitHub fallback poll."
         },
         "rollout_window_minutes": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Maximum rollout window in minutes. Default: 60 (D183). The calculator uses the MachineId and release version to select a"
         },
         "stop_on_upgrade": {
-          "type": "bool"
+          "type": "bool",
+          "description": "Prefer exiting for a service manager restart instead of the transactional handoff. Default: true \u2014 under real supervision"
         },
         "fallback_check_interval_minutes": {
-          "type": "u64"
+          "type": "u64",
+          "description": "GitHub fallback poll interval in minutes. Default: 2880 (48 hours). Set to 0 to disable the fallback entirely (gossip-only mode)."
         },
         "repo": {
-          "type": "string",
-          "default": "saorsa-labs/x0x"
+          "type": "String",
+          "description": "GitHub repo for update discovery."
         },
         "include_prereleases": {
           "type": "bool",
-          "default": false
+          "description": "Include pre-releases in update checks (default: false)."
         },
         "gossip_updates": {
           "type": "bool",
-          "default": true
+          "description": "Enable gossip-based release manifest propagation (default: true). Set to false to only use the GitHub fallback poll."
         }
       }
     },
     "history": {
       "file": "config.toml",
       "section": "[history]",
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
-          "default": true
+          "description": "Master switch. Library default **off**; the daemon defaults this to **on** (ADR-0023: core capability, `enabled = false` is the escape"
         },
         "max_bytes": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Whole-database byte budget (default 1 GiB)."
         },
         "max_age_days": {
-          "type": "u64"
-        },
-        "db_path": {
-          "type": "path|null"
-        },
-        "record_topics": {
-          "type": "bool"
-        },
-        "dm_recording": {
-          "type": "enum(inherit|ephemeral)"
+          "type": "u64",
+          "description": "Age bound in days; 0 (default) disables age eviction."
         },
         "scope_limits": {
-          "type": "array<table(scope,max_bytes)>"
+          "type": "Vec<ScopeLimit>",
+          "description": "Per-scope byte overrides."
+        },
+        "db_path": {
+          "type": "Option<PathBuf>",
+          "description": "Explicit database path. `None` \u21d2 `<data_dir>/history.db`."
+        },
+        "record_topics": {
+          "type": "Vec<String>",
+          "description": "Pub/sub topics this daemon records (ADR-0023 \u00a74 \"Durable opt-in\"). A **local ingest option**: it never obliges any other daemon, and a"
+        },
+        "dm_recording": {
+          "type": "DmRecording",
+          "description": "ADR 0116 \u00a71: how this node records ordinary inbound and outbound DMs. Default `inherit` (record as ADR 0023 classifies them)."
         },
         "class_limits": {
-          "type": "array<table(class,max_bytes,max_age_days)>"
+          "type": "Vec<ClassLimit>",
+          "description": "ADR 0116 \u00a71: per-class retention bounds (`[[history.class_limits]]`). Default empty."
         },
         "topic_rules": {
-          "type": "array<table(prefix,recording,max_bytes,max_age_days)>"
+          "type": "Vec<TopicRule>",
+          "description": "ADR 0116 \u00a71: topic-prefix recording and retention rules (`[[history.topic_rules]]`). They only filter topics that"
         }
       }
     },
     "groups": {
       "file": "config.toml",
       "section": "[groups]",
+      "plan_area": "config/ACL",
       "keys": {
         "mandate_grace_days": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Grace window in days before an absent-mandate event from a recorded-capable authority is refused with `owner_mandate_missing`."
         }
       }
     },
     "evidence": {
       "file": "config.toml",
       "section": "[evidence]",
+      "plan_area": "config/ACL",
       "keys": {
         "max_age_days": {
           "type": "u64",
-          "range": "1..=7"
+          "description": "Stored authority lifetime, inclusive range 1..=7."
         }
       }
     },
     "forward": {
       "file": "config.toml",
       "section": "[forward]",
+      "plan_area": "config/ACL",
       "keys": {
         "require_attestation": {
           "type": "bool",
-          "default": true
+          "description": "When `true` (the default), inbound ForwardV1 streams are denied and the outbound path does not fall back to V1. Set `false` to allow V1."
         }
       }
     },
     "socks": {
       "file": "config.toml",
       "section": "[socks]",
+      "plan_area": "config/ACL",
       "keys": {
         "listen": {
-          "type": "socket_addr|null",
-          "note": "Must be loopback"
+          "type": "Option<SocketAddr>",
+          "description": "Bind address for the SOCKS5 listener. Must be loopback when set."
         }
       }
     },
     "key_move": {
       "file": "config.toml",
       "section": "[key_move]",
+      "plan_area": "config/ACL",
       "keys": {
         "ceremony_enabled": {
           "type": "bool",
-          "default": false
+          "description": "Whether the roaming-move ceremony endpoints are live. Default `false`: experimental in v1 (review-r4 scope decision)."
         }
       }
     },
     "api_watchdog": {
       "file": "config.toml",
       "section": "[api_watchdog]",
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
-          "default": true
+          "description": "Master switch. Default `true`: the probe is a loopback GET every `probe_interval_secs` on its own thread \u2014 cheap enough to always run,"
         },
         "probe_interval_secs": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Seconds between `/health` self-probes. Default 10 (issue #384's \"every N s\" with a ~30 s detection budget at the default threshold)."
         },
         "probe_timeout_secs": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Per-probe connect+read timeout in seconds. Default 3 \u2014 well under the interval so a wedged listener counts at most one miss per tick."
         },
         "miss_threshold": {
-          "type": "u32"
+          "type": "u32",
+          "description": "Consecutive missed probes (past the startup grace) required to trip. Default 3 \u2192 ~30 s from wedge to trip at the default interval."
         },
         "startup_grace_secs": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Seconds after startup before a miss can count. Default 90: covers binary start, identity load, gossip join, and first connections."
         },
         "abort_on_stall": {
-          "type": "bool|null"
+          "type": "Option<bool>",
+          "description": "Whether a trip aborts the process for a supervisor restart. "
         }
       }
     },
     "ws": {
       "file": "config.toml",
       "section": "[ws]",
+      "plan_area": "config/ACL",
       "keys": {
         "slow_close_flush_ms": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Budget the WS writer gives its Close(1013) flush before exiting, in milliseconds (#287). Default 2000. Cleanup then holds the sink open"
         }
       }
     },
     "gui_show": {
       "file": "config.toml",
       "section": "[gui_show]",
+      "plan_area": "config/ACL",
       "keys": {
         "local_enabled": {
-          "type": "bool"
+          "type": "bool",
+          "description": "`POST /gui/show` without a remote target."
         },
         "remote_enabled": {
-          "type": "bool"
+          "type": "bool",
+          "description": "Accept shows from other owner machines (slice 3; stored for reload)."
         }
       }
     },
     "notify": {
       "file": "config.toml",
       "section": "[[notify.webhook]]",
+      "plan_area": "config/ACL",
       "keys": {
         "name": {
-          "type": "string"
+          "type": "String",
+          "description": "Unique name identifying this webhook in payloads and diagnostics."
         },
         "url": {
-          "type": "string"
+          "type": "String",
+          "description": "Destination URL (must be `https://`)."
         },
         "allowed_hosts": {
-          "type": "array<string>"
+          "type": "Vec<String>",
+          "description": "Optional explicit host allowlist; destination host must match when non-empty."
         },
         "bearer_token_file": {
-          "type": "path|null"
+          "type": "Option<PathBuf>",
+          "description": "Optional path to a `0600` file containing the `Authorization: Bearer` token."
         },
         "signing_secret_file": {
-          "type": "path|null"
+          "type": "Option<PathBuf>",
+          "description": "Optional path to a `0600` file containing the `X-X0x-Signature` HMAC secret."
         },
         "events": {
-          "type": "array<string>"
+          "type": "Vec<String>",
+          "description": "Event selectors (`dm`, `mention`, `group:<group_id>`, `topic:<topic>`)."
         },
         "dm_allowlist": {
-          "type": "array<string>"
+          "type": "Vec<String>",
+          "description": "Optional 64-hex sender allowlist; when non-empty, only verified DMs from listed senders are delivered."
         },
         "fast_window_ms": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Coalescing window in milliseconds for fast-lane items (verified DMs, mentions)."
         },
         "batch_window_ms": {
-          "type": "u64"
+          "type": "u64",
+          "description": "Coalescing window in milliseconds for batched items (groups, topics)."
         },
         "max_per_hour": {
-          "type": "u32"
+          "type": "u32",
+          "description": "Hard maximum number of POST requests per rolling hour."
         },
         "max_per_day": {
-          "type": "u32"
+          "type": "u32",
+          "description": "Hard maximum number of POST requests per rolling 24 hours."
         },
         "body_mode": {
-          "type": "enum(full|metadata)"
+          "type": "WebhookBodyMode",
+          "description": "Whether to include truncated message text (`full`) or omit it (`metadata`)."
         },
         "max_text_chars": {
-          "type": "usize"
+          "type": "usize",
+          "description": "Maximum Unicode scalar characters retained in `text` under `full` mode."
+        },
+        "allow_insecure_loopback_for_test": {
+          "type": "bool"
         }
       }
     },
     "report": {
       "file": "config.toml",
       "section": "[report]",
+      "plan_area": "config/ACL",
       "keys": {
         "maintainer_delivery_enabled": {
           "type": "bool",
-          "default": false
+          "description": "Explicit owner opt-in to permit `POST /report` with `deliver_to_maintainer: true` to queue redacted sent copies to"
         },
         "maintainer_agent_id": {
-          "type": "string|null"
+          "type": "Option<String>",
+          "description": "64-char hex `AgentId` of the maintainer recipient when `maintainer_delivery_enabled = true`. Unset by default so no"
         },
         "accept_third_party_reports": {
           "type": "bool",
-          "default": false
+          "description": "Explicit opt-in to accept verified inbound problem reports from peers outside the owner's issued-certificate roster (for maintainer inbox"
         }
       }
     },
@@ -9361,6 +12815,7 @@
       "aliases": [
         "[plugins.personal_helper]"
       ],
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
@@ -9415,47 +12870,73 @@
     "exec_acl": {
       "file": "exec-acl.toml",
       "section": "[exec] / [[exec.allow]]",
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
           "default": false
         },
         "max_stdout_bytes": {
-          "type": "usize"
+          "type": "u64"
         },
         "max_stderr_bytes": {
-          "type": "usize"
+          "type": "u64"
         },
         "max_stdin_bytes": {
-          "type": "usize"
+          "type": "u64"
         },
         "max_duration_secs": {
           "type": "u64"
         },
         "max_concurrent_per_agent": {
-          "type": "usize"
+          "type": "u32"
         },
         "max_concurrent_total": {
-          "type": "usize"
+          "type": "u32"
+        },
+        "warn_stdout_bytes": {
+          "type": "u64"
+        },
+        "warn_stderr_bytes": {
+          "type": "u64"
+        },
+        "warn_duration_secs": {
+          "type": "u64"
         },
         "default_cwd": {
-          "type": "path|null"
+          "type": "Option<PathBuf>"
         },
-        "allow": {
-          "type": "array<table(description,principal,agent_id,machine_id,commands)>"
+        "allow_entry": {
+          "type": "array<table>",
+          "fields": [
+            "description",
+            "principal",
+            "agent_id",
+            "machine_id",
+            "max_duration_secs",
+            "commands"
+          ]
         }
       }
     },
     "connect_acl": {
       "file": "connect-acl.toml",
       "section": "[connect] / [[connect.allow]]",
+      "plan_area": "config/ACL",
       "keys": {
         "enabled": {
           "type": "bool",
           "default": false
         },
-        "allow": {
-          "type": "array<table(description,principal,agent_id,machine_id,targets)>"
+        "allow_entry": {
+          "type": "array<table>",
+          "fields": [
+            "description",
+            "principal",
+            "agent_id",
+            "machine_id",
+            "targets"
+          ]
         }
       }
     }
@@ -9463,6 +12944,7 @@
   "fae_synthetic_and_non_native_surfaces": {
     "diary_and_scheduling": {
       "native_x0x_endpoint": false,
+      "plan_area": "KV",
       "implementation": "Fae Diary convention stored in an x0x CRDT KV Store (default store name `fae.diary` via `/stores`) paired with optional `/task-lists` reminders and Named Group sharing for the Fae circle.",
       "operations": [
         "add_event",
@@ -9475,6 +12957,7 @@
     },
     "video_and_audio_calls": {
       "native_x0x_endpoint": true,
+      "plan_area": "calls/GUI",
       "notes": "x0x `/calls` handles encrypted signaling (audio + `video: bool`) and trust/ShareGrant checks; media plays in the embedded GUI (`POST /gui/show` / `x0x gui`).",
       "endpoints": [
         "POST /calls",
@@ -9488,10 +12971,12 @@
     },
     "wallet_and_payments": {
       "native_x0x_endpoint": false,
-      "honest_behavior": "x0x v0.62.1 does NOT ship a native wallet, balance ledger, or payment transfer endpoint. Only `GET /introduction` carries a static `payment` service-hint placeholder. Fae must honestly explain this gap while offering real x0x primitives such as trusted introductions (`GET /introduction`), ShareGrants (`POST /grants`), or signed attestations (`POST /agent/sign`)."
+      "plan_area": "multi-step",
+      "honest_behavior": "x0x does NOT ship a native wallet, balance ledger, or payment transfer endpoint. Only `GET /introduction` carries a static `payment` service-hint placeholder. Fae must honestly explain this gap while offering real x0x primitives such as trusted introductions (`GET /introduction`), ShareGrants (`POST /grants`), or signed attestations (`POST /agent/sign`)."
     },
     "the_fae_circle": {
       "native_x0x_endpoint": false,
+      "plan_area": "multi-step",
       "implementation": "Multi-node cooperation across peer x0x-Fae assistants using x0x Named Groups (`/groups`), Direct Messages (`/direct/send`), Presence (`/presence/*`), Task Lists (`/task-lists`), KV Stores (`/stores`), and Harnesses (`/owner/harnesses`).",
       "operations": [
         "circle_status",

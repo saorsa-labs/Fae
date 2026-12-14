@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import signal
 import time
@@ -13,7 +12,7 @@ from typing import Any
 
 from bridge.audio_io import AudioPlaybackBuffer, wav_bytes_to_float32
 from bridge.config import FaeConfig, default_fae_config_path, load_fae_config
-from bridge.ipc_server import FaeIpcServer, send_ipc_command
+from bridge.ipc_server import FaeIpcServer
 from bridge.omni_engine import OmniEngine
 from bridge.tool_executor import X0xToolExecutor
 from bridge.x0x_client import X0xClient

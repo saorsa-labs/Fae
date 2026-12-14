@@ -667,45 +667,55 @@ def build_category_generators(manifest: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate >=4,200 multi-turn ChatML spoken trajectories for x0x-Fae")
+    parser = argparse.ArgumentParser(description="Generate >=10,000 multi-turn ChatML spoken trajectories for x0x-Fae 0.63")
     parser.add_argument("--manifest", type=Path, default=Path("schemas/x0x_capability_manifest.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("data/trajectories"))
-    parser.add_argument("--train-count", type=int, default=3500)
-    parser.add_argument("--val-count", type=int, default=350)
-    parser.add_argument("--test-count", type=int, default=350)
+    parser.add_argument("--train-count", type=int, default=10000)
+    parser.add_argument("--val-count", type=int, default=1800)
+    parser.add_argument("--test-count", type=int, default=1800)
+    parser.add_argument("--min-train-per-target", type=int, default=20)
+    parser.add_argument("--min-eval-per-target", type=int, default=5)
+    parser.add_argument("--min-eval-per-area", type=int, default=40)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
+    from dataset.templates_063 import generate_dataset
+
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    generators = build_category_generators(manifest)
-    cat_names = list(generators.keys())
-    rng = random.Random(args.seed)
+    splits_data = generate_dataset(
+        manifest,
+        train_count=args.train_count,
+        val_count=args.val_count,
+        test_count=args.test_count,
+        min_train_per_target=args.min_train_per_target,
+        min_eval_per_target=args.min_eval_per_target,
+        min_eval_per_area=args.min_eval_per_area,
+        seed=args.seed,
+    )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    splits = [("train", args.train_count), ("val", args.val_count), ("test", args.test_count)]
     stats: dict[str, Any] = {}
-
-    for split_name, total in splits:
-        rows: list[dict[str, Any]] = []
+    for split_name, rows in splits_data.items():
         cat_counts: Counter[str] = Counter()
-        for idx in range(total):
-            # Round-robin stratified guarantee so every category appears in every split
-            cat_key = cat_names[idx % len(cat_names)]
-            item = generators[cat_key](rng)
-            item["id"] = f"{split_name}_{idx:05d}"
-            rows.append(item)
-            cat_counts[item["category"]] += 1
-
-        rng.shuffle(rows)
+        area_counts: Counter[str] = Counter()
         out_file = args.out_dir / f"{split_name}.jsonl"
         with out_file.open("w", encoding="utf-8") as fh:
             for row in rows:
+                cat_counts[row["category"]] += 1
+                area_counts[row.get("plan_area", "unknown")] += 1
                 fh.write(json.dumps(row) + "\n")
-        stats[split_name] = {"count": len(rows), "categories": dict(sorted(cat_counts.items()))}
+        stats[split_name] = {
+            "count": len(rows),
+            "categories": dict(sorted(cat_counts.items())),
+            "plan_areas": dict(sorted(area_counts.items())),
+        }
 
     (args.out_dir / "summary.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     total_all = sum(s["count"] for s in stats.values())
-    print(f"Generated {total_all} trajectories ({args.train_count}/{args.val_count}/{args.test_count}) in {args.out_dir}")
+    print(
+        f"Generated {total_all} trajectories "
+        f"({len(splits_data['train'])}/{len(splits_data['val'])}/{len(splits_data['test'])}) in {args.out_dir}"
+    )
 
 
 if __name__ == "__main__":
