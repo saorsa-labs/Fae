@@ -1,11 +1,12 @@
 {
   "schema_version": "1.1.0",
-  "x0x_version": "0.63",
-  "cargo_version": "0.62.1",
-  "rest_endpoint_count": 252,
+  "x0x_version": "0.63.0",
+  "cargo_version": "0.63.0",
+  "git_ref": "v0.63.0",
+  "rest_endpoint_count": 249,
   "extra_mounted_route_count": 6,
-  "cli_subcommand_count": 287,
-  "daemonless_cli_command_count": 23,
+  "cli_subcommand_count": 275,
+  "daemonless_cli_command_count": 15,
   "mcp_tool_count": 6,
   "websocket_endpoint_count": 3,
   "config_section_count": 19,
@@ -37,7 +38,7 @@
     "identity": 92,
     "contacts/trust": 17,
     "names": 16,
-    "DMs": 22,
+    "DMs": 15,
     "groups/named groups": 121,
     "presence": 12,
     "KV": 20,
@@ -45,7 +46,7 @@
     "files": 11,
     "calls/GUI": 18,
     "riders": 23,
-    "ACP/harnesses": 19,
+    "ACP/harnesses": 12,
     "ShareGrants": 18,
     "machines/exec": 33,
     "network/discovery": 60,
@@ -58,8 +59,8 @@
     "multi-step": 2
   },
   "router_sync": {
-    "router_route_count": 258,
-    "manifest_route_count": 252,
+    "router_route_count": 255,
+    "manifest_route_count": 249,
     "router_only": [
       "GET /.well-known/agent-card.json",
       "GET /gui/",
@@ -70,20 +71,9 @@
     ],
     "manifest_only": []
   },
-  "release_063_highlights": {
+  "release_highlights": {
     "owner_rider_dm_2469": {
       "issue": "#2469",
-      "envelope_content_type": "application/x0x-owner-rider-dm+json",
-      "envelope_version": 1,
-      "rest_endpoint": [
-        "POST",
-        "/direct/send"
-      ],
-      "body_field": "to_rider",
-      "cli_command": "x0x direct send --to-rider",
-      "cli_signature": "x0x direct send --to-rider <rider> <daemon> <msg>",
-      "description": "Send an owner-to-rider direct message wrapped in application/x0x-owner-rider-dm+json v1 envelope to a target rider on a destination daemon.",
-      "plan_area": "DMs",
       "native_in_repo": false
     },
     "rider_apis_2516": [
@@ -100,18 +90,14 @@
       "POST /rider/veto",
       "POST /rider/dm/send"
     ],
-    "direct_requests": [
-      "GET /direct/requests",
-      "POST /direct/requests/:id/accept",
-      "DELETE /direct/requests/:id"
-    ]
+    "direct_requests": []
   },
   "categories": {
     "acl": 7,
     "calls": 6,
     "connect": 5,
     "contacts": 7,
-    "direct": 10,
+    "direct": 7,
     "discovery": 6,
     "exec": 4,
     "files": 5,
@@ -4110,8 +4096,7 @@
         "require_ack_ms",
         "require_durable_app_ack",
         "logical_id",
-        "deliver_until_ms",
-        "to_rider"
+        "deliver_until_ms"
       ],
       "parameters": [
         {
@@ -4179,27 +4164,12 @@
           "in": "body",
           "required": false,
           "cli": "default"
-        },
-        {
-          "name": "to_rider",
-          "in": "body",
-          "required": false,
-          "cli": "--to-rider"
         }
       ],
       "config_prerequisites": [],
       "expected_return_payload": {
         "type": "object",
         "summary": "JSON response from POST /direct/send"
-      },
-      "extensions": {
-        "owner_rider_dm": {
-          "issue": "#2469",
-          "envelope_content_type": "application/x0x-owner-rider-dm+json",
-          "envelope_version": 1,
-          "cli": "x0x direct send --to-rider <rider> <daemon> <msg>",
-          "native_in_repo": false
-        }
       }
     },
     {
@@ -4328,137 +4298,6 @@
       "expected_return_payload": {
         "type": "object",
         "summary": "JSON response from GET /direct/events"
-      }
-    },
-    {
-      "id": "get_direct_requests",
-      "category": "direct",
-      "plan_area": "DMs",
-      "method": "GET",
-      "path": "/direct/requests",
-      "cli_name": "direct requests list",
-      "description": "List pending direct-message requests from verified non-trusted senders",
-      "auth": "durable-owner",
-      "path_params": [],
-      "request_kind": "fields",
-      "required_params": [],
-      "optional_params": [
-        "sender_agent_id",
-        "sender_user_id",
-        "limit"
-      ],
-      "parameters": [
-        {
-          "name": "sender_agent_id",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        },
-        {
-          "name": "sender_user_id",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        }
-      ],
-      "config_prerequisites": [],
-      "expected_return_payload": {
-        "type": "object|array",
-        "summary": "Collection response for direct"
-      }
-    },
-    {
-      "id": "post_direct_requests_id_accept",
-      "category": "direct",
-      "plan_area": "DMs",
-      "method": "POST",
-      "path": "/direct/requests/:id/accept",
-      "cli_name": "direct requests accept",
-      "description": "Accept a pending direct-message request and replay it into DM history and events",
-      "auth": "durable-owner",
-      "path_params": [
-        "id"
-      ],
-      "request_kind": "fields",
-      "required_params": [
-        "id"
-      ],
-      "optional_params": [
-        "trust_sender",
-        "accept_all_from_sender"
-      ],
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "cli": "positional"
-        },
-        {
-          "name": "trust_sender",
-          "in": "body",
-          "required": false,
-          "cli": "bool-value"
-        },
-        {
-          "name": "accept_all_from_sender",
-          "in": "body",
-          "required": false,
-          "cli": "default"
-        }
-      ],
-      "config_prerequisites": [],
-      "expected_return_payload": {
-        "type": "object",
-        "summary": "JSON response from POST /direct/requests/:id/accept"
-      }
-    },
-    {
-      "id": "delete_direct_requests_id",
-      "category": "direct",
-      "plan_area": "DMs",
-      "method": "DELETE",
-      "path": "/direct/requests/:id",
-      "cli_name": "direct requests drop",
-      "description": "Drop a pending direct-message request without delivering it",
-      "auth": "durable-owner",
-      "path_params": [
-        "id"
-      ],
-      "request_kind": "fields",
-      "required_params": [
-        "id"
-      ],
-      "optional_params": [
-        "block_sender"
-      ],
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "cli": "positional"
-        },
-        {
-          "name": "block_sender",
-          "in": "body",
-          "required": false,
-          "cli": "default"
-        }
-      ],
-      "config_prerequisites": [],
-      "expected_return_payload": {
-        "type": "object",
-        "fields": [
-          "ok",
-          "deleted"
-        ]
       }
     },
     {
@@ -6513,40 +6352,10 @@
       "description": "List locally known discoverable groups",
       "auth": "bearer",
       "path_params": [],
-      "request_kind": "fields",
+      "request_kind": "none",
       "required_params": [],
-      "optional_params": [
-        "q",
-        "tag",
-        "limit",
-        "after"
-      ],
-      "parameters": [
-        {
-          "name": "q",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        },
-        {
-          "name": "tag",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        },
-        {
-          "name": "after",
-          "in": "query",
-          "required": false,
-          "cli": "default"
-        }
-      ],
+      "optional_params": [],
+      "parameters": [],
       "config_prerequisites": [],
       "expected_return_payload": {
         "type": "object",
@@ -10431,39 +10240,6 @@
       "source": "x0x.rs"
     },
     {
-      "cli": "x0x direct requests list",
-      "args": [
-        "sender_agent_id",
-        "sender_user_id",
-        "limit"
-      ],
-      "description": "List pending direct-message requests. Filter by sender agent ID (64 hex chars).",
-      "plan_area": "DMs",
-      "daemonless": false,
-      "source": "x0x.rs"
-    },
-    {
-      "cli": "x0x direct requests accept",
-      "args": [
-        "trust_sender",
-        "accept_all_from_sender"
-      ],
-      "description": "Accept a pending direct-message request and replay it into history and events. Request ID (32 hex chars).",
-      "plan_area": "DMs",
-      "daemonless": false,
-      "source": "x0x.rs"
-    },
-    {
-      "cli": "x0x direct requests drop",
-      "args": [
-        "block_sender"
-      ],
-      "description": "Drop a pending direct-message request without delivering it. Request ID (32 hex chars).",
-      "plan_area": "DMs",
-      "daemonless": false,
-      "source": "x0x.rs"
-    },
-    {
       "cli": "x0x groups",
       "args": [],
       "description": "MLS encrypted groups.",
@@ -10778,12 +10554,9 @@
     {
       "cli": "x0x group discover",
       "args": [
-        "q",
-        "tag",
-        "limit",
-        "after"
+        "q"
       ],
-      "description": "List locally known discoverable groups (optionally filtered). Tag, name, or group ID substring.",
+      "description": "List locally known discoverable groups (optionally filtered by query). Tag or name substring.",
       "plan_area": "groups/named groups",
       "daemonless": false,
       "source": "x0x.rs"
@@ -11824,105 +11597,6 @@
       "plan_area": "AI gateway",
       "daemonless": true,
       "source": "x0x.rs"
-    },
-    {
-      "cli": "x0x plugin install",
-      "args": [
-        "<NAME>",
-        "--repo <REPO>",
-        "--from-path <PATH>",
-        "--skip-venv",
-        "--model <ID>",
-        "--adapter <PATH>"
-      ],
-      "description": "Install an out-of-process x0x companion plugin such as fae",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x plugin list",
-      "args": [
-        "--json"
-      ],
-      "description": "List installed x0x plugins",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x plugin status",
-      "args": [
-        "<NAME>"
-      ],
-      "description": "Inspect installation and runtime status of a plugin",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x plugin remove",
-      "args": [
-        "<NAME>"
-      ],
-      "description": "Remove an installed plugin",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x voice start",
-      "args": [
-        "--trigger <push_to_talk|wake_word|always_listening>",
-        "--foreground"
-      ],
-      "description": "Start the Fae local voice assistant sidecar",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x voice stop",
-      "args": [],
-      "description": "Stop the Fae local voice assistant sidecar",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x voice status",
-      "args": [],
-      "description": "Show status of the Fae voice sidecar and connected Fae circle",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x fae",
-      "args": [
-        "start|stop|status"
-      ],
-      "description": "Alias for x0x voice controlling the Fae assistant",
-      "plan_area": "ACP/harnesses",
-      "daemonless": true,
-      "source": "companion_plugin"
-    },
-    {
-      "cli": "x0x direct send --to-rider",
-      "signature": "x0x direct send --to-rider <rider> <daemon> <msg>",
-      "args": [
-        "to_rider",
-        "daemon_agent_id",
-        "message"
-      ],
-      "description": "Send an owner-to-rider direct message wrapped in application/x0x-owner-rider-dm+json v1 envelope to a target rider on a destination daemon.",
-      "plan_area": "DMs",
-      "daemonless": false,
-      "issue": "#2469",
-      "envelope_content_type": "application/x0x-owner-rider-dm+json",
-      "envelope_version": 1,
-      "native_in_repo": false,
-      "source": "0.63_extension"
     }
   ],
   "daemonless_cli_commands": [
@@ -12039,72 +11713,6 @@
       "args": [],
       "description": "Re-hash installed model files against `models.lock`. Optional model identifier (verifies all locked models when omitted).",
       "plan_area": "AI gateway"
-    },
-    {
-      "cli": "x0x plugin install",
-      "args": [
-        "<NAME>",
-        "--repo <REPO>",
-        "--from-path <PATH>",
-        "--skip-venv",
-        "--model <ID>",
-        "--adapter <PATH>"
-      ],
-      "description": "Install an out-of-process x0x companion plugin such as fae",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x plugin list",
-      "args": [
-        "--json"
-      ],
-      "description": "List installed x0x plugins",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x plugin status",
-      "args": [
-        "<NAME>"
-      ],
-      "description": "Inspect installation and runtime status of a plugin",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x plugin remove",
-      "args": [
-        "<NAME>"
-      ],
-      "description": "Remove an installed plugin",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x voice start",
-      "args": [
-        "--trigger <push_to_talk|wake_word|always_listening>",
-        "--foreground"
-      ],
-      "description": "Start the Fae local voice assistant sidecar",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x voice stop",
-      "args": [],
-      "description": "Stop the Fae local voice assistant sidecar",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x voice status",
-      "args": [],
-      "description": "Show status of the Fae voice sidecar and connected Fae circle",
-      "plan_area": "ACP/harnesses"
-    },
-    {
-      "cli": "x0x fae",
-      "args": [
-        "start|stop|status"
-      ],
-      "description": "Alias for x0x voice controlling the Fae assistant",
-      "plan_area": "ACP/harnesses"
     }
   ],
   "mcp_tools": [
@@ -12403,14 +12011,6 @@
           "type": "Option<f64>",
           "description": "Maximum outbound upload rate in megabits per second (`[network] max_upload_mbps`). "
         },
-        "site_max_upload_mbps": {
-          "type": "Option<f64>",
-          "description": "Shared per-site upload budget in megabits per second (`[network] site_max_upload_mbps`). "
-        },
-        "site_observed_ip": {
-          "type": "Option<String>",
-          "description": "Secondary observed-public-IP corroboration policy for per-site upload sharing (`[network] site_observed_ip`: `\"auto\"`, `\"always\"`, or `\"off\"`)."
-        },
         "relay_forward_mode": {
           "type": "Option<String>",
           "description": "MASQUE relay forwarding mode (`[network] relay_forward_mode`: `\"hybrid\"` or `\"stream\"`). Unset defaults to `\"hybrid\"`."
@@ -12434,10 +12034,6 @@
         "auto_promote_public": {
           "type": "bool",
           "description": "Default-on public-node auto-promotion (`[network] auto_promote_public`, default `true`). "
-        },
-        "force_advertise_public": {
-          "type": "bool",
-          "description": "Explicit operator opt-in to advertise relay/coordinator capability and qualify as plausibly public without verified global reachability"
         }
       }
     },
@@ -12984,6 +12580,22 @@
         "delegate_task",
         "coordinate_meeting",
         "sync_diary"
+      ]
+    },
+    "companion_cli": {
+      "native_x0x_endpoint": false,
+      "native_in_x0x_cli": false,
+      "plan_area": "ACP/harnesses",
+      "notes": "Non-native companion sidecar wrapper specs (x0x plugin / voice / fae); not shipped in core x0x CLI 0.63/0.64.",
+      "commands": [
+        "x0x plugin install",
+        "x0x plugin list",
+        "x0x plugin status",
+        "x0x plugin remove",
+        "x0x voice start",
+        "x0x voice stop",
+        "x0x voice status",
+        "x0x fae"
       ]
     }
   }

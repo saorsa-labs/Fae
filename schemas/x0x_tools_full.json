@@ -2540,10 +2540,6 @@
           "deliver_until_ms": {
             "type": "string",
             "description": "body parameter (default)"
-          },
-          "to_rider": {
-            "type": "string",
-            "description": "body parameter (--to-rider)"
           }
         },
         "required": [
@@ -2631,84 +2627,6 @@
           }
         },
         "required": [],
-        "additionalProperties": false
-      }
-    }
-  },
-  {
-    "type": "function",
-    "function": {
-      "name": "x0x_get_direct_requests",
-      "description": "[DMs] GET /direct/requests: List pending direct-message requests from verified non-trusted senders",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "sender_agent_id": {
-            "type": "string",
-            "description": "query parameter (default)"
-          },
-          "sender_user_id": {
-            "type": "string",
-            "description": "query parameter (default)"
-          },
-          "limit": {
-            "type": "string",
-            "description": "query parameter (default)"
-          }
-        },
-        "required": [],
-        "additionalProperties": false
-      }
-    }
-  },
-  {
-    "type": "function",
-    "function": {
-      "name": "x0x_post_direct_requests_id_accept",
-      "description": "[DMs] POST /direct/requests/:id/accept: Accept a pending direct-message request and replay it into DM history and events",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "description": "path parameter (positional)"
-          },
-          "trust_sender": {
-            "type": "string",
-            "description": "body parameter (bool-value)"
-          },
-          "accept_all_from_sender": {
-            "type": "string",
-            "description": "body parameter (default)"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "additionalProperties": false
-      }
-    }
-  },
-  {
-    "type": "function",
-    "function": {
-      "name": "x0x_delete_direct_requests_id",
-      "description": "[DMs] DELETE /direct/requests/:id: Drop a pending direct-message request without delivering it",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "description": "path parameter (positional)"
-          },
-          "block_sender": {
-            "type": "string",
-            "description": "body parameter (default)"
-          }
-        },
-        "required": [
-          "id"
-        ],
         "additionalProperties": false
       }
     }
@@ -4003,24 +3921,7 @@
       "description": "[groups/named groups] GET /groups/discover: List locally known discoverable groups",
       "parameters": {
         "type": "object",
-        "properties": {
-          "q": {
-            "type": "string",
-            "description": "query parameter (default)"
-          },
-          "tag": {
-            "type": "string",
-            "description": "query parameter (default)"
-          },
-          "limit": {
-            "type": "string",
-            "description": "query parameter (default)"
-          },
-          "after": {
-            "type": "string",
-            "description": "query parameter (default)"
-          }
-        },
+        "properties": {},
         "required": [],
         "additionalProperties": false
       }
@@ -5902,6 +5803,13 @@
           },
           "bundle_path": {
             "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "text"
+            ]
           }
         },
         "required": [
@@ -6263,7 +6171,8 @@
               "machines_remove",
               "machines_pin",
               "machines_unpin",
-              "trust_evaluate"
+              "trust_evaluate",
+              "prune"
             ]
           },
           "agent_id": {
@@ -6289,6 +6198,12 @@
           },
           "pinned": {
             "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer"
           },
           "reason": {
             "type": "string"
@@ -6346,7 +6261,7 @@
     "type": "function",
     "function": {
       "name": "x0x_direct_messaging",
-      "description": "Connect to peers/machines, send encrypted direct messages (including #2469 owner-to-rider DMs), inspect receipts/events, and manage pending DM requests.",
+      "description": "Connect to peers/machines, send encrypted direct messages, inspect receipts/events, and manage pending DM requests.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -6372,7 +6287,7 @@
           "machine_id": {
             "type": "string"
           },
-          "to_rider": {
+          "target_sub_agent_id": {
             "type": "string"
           },
           "payload": {
@@ -6382,6 +6297,12 @@
             "type": "string"
           },
           "require_ack_ms": {
+            "type": "integer"
+          },
+          "ack_timeout_ms": {
+            "type": "integer"
+          },
+          "queue_on_ack_timeout_ms": {
             "type": "integer"
           },
           "prefer_raw_quic": {
@@ -6404,6 +6325,9 @@
           },
           "backfill": {
             "type": "integer"
+          },
+          "include_protocol": {
+            "type": "boolean"
           },
           "request_id": {
             "type": "string"
@@ -6631,11 +6555,8 @@
           "q": {
             "type": "string"
           },
-          "tags": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+          "tag": {
+            "type": "string"
           },
           "after": {
             "type": "string"
@@ -7102,7 +7023,7 @@
     "type": "function",
     "function": {
       "name": "x0x_harness_and_riders",
-      "description": "Manage local AI harnesses, scoped rider tokens, #2516 rider APIs (directory, inbox, ack, events, status, refresh, veto, dm), companion plugins/voice, and local AI models.",
+      "description": "Manage local AI harnesses, scoped rider tokens, #2516 rider APIs (directory, inbox, ack, events, status, refresh, veto, dm), and local AI models.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -7132,15 +7053,7 @@
               "ai_models_list",
               "ai_models_pull",
               "ai_models_rm",
-              "ai_models_verify",
-              "plugin_install",
-              "plugin_list",
-              "plugin_status",
-              "plugin_remove",
-              "voice_start",
-              "voice_stop",
-              "voice_status",
-              "fae_control"
+              "ai_models_verify"
             ]
           },
           "label": {
@@ -7271,31 +7184,6 @@
           },
           "reason": {
             "type": "string"
-          },
-          "plugin_name": {
-            "type": "string"
-          },
-          "repo": {
-            "type": "string"
-          },
-          "from_path": {
-            "type": "string"
-          },
-          "trigger": {
-            "type": "string",
-            "enum": [
-              "push_to_talk",
-              "wake_word",
-              "always_listening"
-            ]
-          },
-          "subcommand": {
-            "type": "string",
-            "enum": [
-              "start",
-              "stop",
-              "status"
-            ]
           }
         },
         "required": [
@@ -7324,6 +7212,9 @@
           },
           "backfill": {
             "type": "integer"
+          },
+          "include_protocol": {
+            "type": "boolean"
           }
         },
         "required": [

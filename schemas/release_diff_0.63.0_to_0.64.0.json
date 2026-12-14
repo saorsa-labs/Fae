@@ -1,0 +1,205 @@
+{
+  "prev_release": "0.63.0",
+  "new_release": "0.64.0",
+  "counts": {
+    "rest_endpoints": {
+      "prev": 249,
+      "new": 253,
+      "delta": 4
+    },
+    "extra_mounted_routes": {
+      "prev": 6,
+      "new": 6,
+      "delta": 0
+    },
+    "cli_subcommands": {
+      "prev": 275,
+      "new": 280,
+      "delta": 5
+    },
+    "daemonless_cli_commands": {
+      "prev": 15,
+      "new": 15,
+      "delta": 0
+    },
+    "mcp_tools": {
+      "prev": 6,
+      "new": 6,
+      "delta": 0
+    },
+    "websocket_endpoints": {
+      "prev": 3,
+      "new": 3,
+      "delta": 0
+    },
+    "config_sections": {
+      "prev": 19,
+      "new": 19,
+      "delta": 0
+    },
+    "plan_areas": {
+      "prev": 22,
+      "new": 22
+    }
+  },
+  "endpoints_added": [
+    {
+      "endpoint": "DELETE /direct/requests/:id",
+      "plan_area": "DMs",
+      "cli_name": "direct requests drop",
+      "description": "Drop a pending direct-message request without delivering it"
+    },
+    {
+      "endpoint": "GET /direct/requests",
+      "plan_area": "DMs",
+      "cli_name": "direct requests list",
+      "description": "List pending direct-message requests from verified non-trusted senders"
+    },
+    {
+      "endpoint": "POST /contacts/prune",
+      "plan_area": "contacts/trust",
+      "cli_name": "contacts prune",
+      "description": "List or remove Unknown contacts that hold nothing the owner or a direct message put there"
+    },
+    {
+      "endpoint": "POST /direct/requests/:id/accept",
+      "plan_area": "DMs",
+      "cli_name": "direct requests accept",
+      "description": "Accept a pending direct-message request and replay it into DM history and events"
+    }
+  ],
+  "endpoints_removed": [],
+  "endpoints_modified": [
+    {
+      "endpoint": "GET /direct/events",
+      "params_added": [
+        "include_protocol"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "GET /groups/discover",
+      "params_added": [
+        "after",
+        "limit",
+        "q",
+        "tag"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "GET /ws/direct",
+      "params_added": [
+        "include_protocol"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /direct/send",
+      "params_added": [
+        "ack_timeout_ms",
+        "queue_on_ack_timeout_ms"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    }
+  ],
+  "extra_routes_added": [],
+  "extra_routes_removed": [],
+  "cli_added": [
+    "x0x contacts prune",
+    "x0x direct requests accept",
+    "x0x direct requests drop",
+    "x0x direct requests list",
+    "x0x mls",
+    "x0x mls add-member",
+    "x0x mls create",
+    "x0x mls decrypt",
+    "x0x mls encrypt",
+    "x0x mls get",
+    "x0x mls list",
+    "x0x mls quarantine clear",
+    "x0x mls remove-member",
+    "x0x mls welcome",
+    "x0x setup"
+  ],
+  "cli_removed": [
+    "x0x groups",
+    "x0x groups add-member",
+    "x0x groups create",
+    "x0x groups decrypt",
+    "x0x groups encrypt",
+    "x0x groups get",
+    "x0x groups list",
+    "x0x groups quarantine clear",
+    "x0x groups remove-member",
+    "x0x groups welcome"
+  ],
+  "mcp_tools_added": [],
+  "mcp_tools_removed": [],
+  "ws_endpoints_added": [],
+  "ws_inbound_added": [],
+  "ws_outbound_added": [],
+  "config_keys_added": {
+    "network": [
+      "force_advertise_public",
+      "site_max_upload_mbps",
+      "site_observed_ip"
+    ]
+  },
+  "config_keys_removed": {},
+  "plan_area_counts": {
+    "identity": 103,
+    "contacts/trust": 19,
+    "names": 16,
+    "DMs": 21,
+    "groups/named groups": 111,
+    "presence": 12,
+    "KV": 20,
+    "task lists": 12,
+    "files": 11,
+    "calls/GUI": 18,
+    "riders": 23,
+    "ACP/harnesses": 12,
+    "ShareGrants": 18,
+    "machines/exec": 33,
+    "network/discovery": 60,
+    "config/ACL": 33,
+    "upgrade": 7,
+    "history": 17,
+    "websocket": 9,
+    "AI gateway": 8,
+    "MCP tools": 7,
+    "multi-step": 2
+  },
+  "release_highlights": {
+    "owner_rider_dm_2469": {
+      "issue": "#2469",
+      "native_in_repo": false
+    },
+    "rider_apis_2516": [
+      "POST /owner/riders",
+      "GET /owner/riders",
+      "DELETE /owner/riders/:id",
+      "DELETE /owner/riders/:id/vetoes",
+      "GET /rider/directory",
+      "GET /rider/inbox",
+      "POST /rider/inbox/ack",
+      "GET /rider/events",
+      "POST /rider/status",
+      "POST /rider/refresh",
+      "POST /rider/veto",
+      "POST /rider/dm/send"
+    ],
+    "direct_requests": [
+      "GET /direct/requests",
+      "POST /direct/requests/:id/accept",
+      "DELETE /direct/requests/:id"
+    ]
+  },
+  "tools_grouped_count": 29,
+  "tools_full_count": 293
+}

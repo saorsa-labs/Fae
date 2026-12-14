@@ -8,15 +8,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_capability_manifest_covers_063_and_all_22_plan_areas():
     m = json.loads((ROOT / "schemas" / "x0x_capability_manifest.json").read_text(encoding="utf-8"))
-    assert m["x0x_version"] == "0.63"
-    assert m["rest_endpoint_count"] >= 252
+    assert m["x0x_version"] == "0.63.0"
+    assert m["cargo_version"] == "0.63.0"
+    assert m["rest_endpoint_count"] == 249
     assert len(m["categories"]) == 25
     assert m["extra_mounted_route_count"] == 6
     assert len(m["config_sections"]) == 19
     assert len(m["plan_areas"]) == 22
     assert all(m["plan_area_counts"][a] > 0 for a in m["plan_areas"])
-    assert m["release_063_highlights"]["owner_rider_dm_2469"]["envelope_content_type"] == "application/x0x-owner-rider-dm+json"
-    assert len(m["release_063_highlights"]["rider_apis_2516"]) >= 12
+    assert m["release_highlights"]["owner_rider_dm_2469"]["native_in_repo"] is False
+    assert len(m["release_highlights"]["rider_apis_2516"]) == 12
+    assert m["fae_synthetic_and_non_native_surfaces"]["companion_cli"]["native_in_x0x_cli"] is False
     assert m["fae_synthetic_and_non_native_surfaces"]["wallet_and_payments"]["native_x0x_endpoint"] is False
 
 

@@ -1,0 +1,221 @@
+{
+  "prev_release": "0.62.1",
+  "new_release": "0.63.0",
+  "counts": {
+    "rest_endpoints": {
+      "prev": 249,
+      "new": 249,
+      "delta": 0
+    },
+    "extra_mounted_routes": {
+      "prev": 2,
+      "new": 6,
+      "delta": 4
+    },
+    "cli_subcommands": {
+      "prev": 270,
+      "new": 275,
+      "delta": 5
+    },
+    "daemonless_cli_commands": {
+      "prev": 11,
+      "new": 15,
+      "delta": 4
+    },
+    "mcp_tools": {
+      "prev": 6,
+      "new": 6,
+      "delta": 0
+    },
+    "websocket_endpoints": {
+      "prev": 3,
+      "new": 3,
+      "delta": 0
+    },
+    "config_sections": {
+      "prev": 19,
+      "new": 19,
+      "delta": 0
+    },
+    "plan_areas": {
+      "prev": 22,
+      "new": 22
+    }
+  },
+  "endpoints_added": [],
+  "endpoints_removed": [],
+  "endpoints_modified": [
+    {
+      "endpoint": "GET /rider/events",
+      "params_added": [
+        "after_id"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "GET /rider/inbox",
+      "params_added": [
+        "after_id",
+        "include_acked",
+        "limit",
+        "scope"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "PATCH /task-lists/:id/tasks/:tid",
+      "params_added": [
+        "to_agent"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /groups/:id/secure/send",
+      "params_added": [
+        "body",
+        "mentions"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /owner/harnesses",
+      "params_added": [
+        "allow_foreign_wake",
+        "auto_wake",
+        "bin",
+        "bin_path",
+        "cwd",
+        "foreign_wake_profile",
+        "group_id",
+        "label",
+        "max_wakes_per_day",
+        "max_wakes_per_hour",
+        "sub_agent_id",
+        "wake_delay_secs"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /rider/dm/send",
+      "params_added": [
+        "body",
+        "daemon_agent_id",
+        "target_sub_agent_id"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /rider/inbox/ack",
+      "params_added": [
+        "msg_ids",
+        "up_to_id"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /rider/refresh",
+      "params_added": [
+        "delegation",
+        "groups",
+        "scopes",
+        "ttl_secs"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /rider/status",
+      "params_added": [
+        "state"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    },
+    {
+      "endpoint": "POST /rider/veto",
+      "params_added": [
+        "family_id",
+        "reason",
+        "target_sub_agent_id"
+      ],
+      "params_removed": [],
+      "extensions_added": []
+    }
+  ],
+  "extra_routes_added": [
+    "GET /v1/models",
+    "POST /v1/chat/completions",
+    "POST /v1/embeddings",
+    "POST /v1/messages"
+  ],
+  "extra_routes_removed": [],
+  "cli_added": [
+    "x0x ai models list",
+    "x0x ai models pull",
+    "x0x ai models rm",
+    "x0x ai models verify",
+    "x0x harness foreign-wake"
+  ],
+  "cli_removed": [],
+  "mcp_tools_added": [],
+  "mcp_tools_removed": [],
+  "ws_endpoints_added": [],
+  "ws_inbound_added": [],
+  "ws_outbound_added": [],
+  "config_keys_added": {},
+  "config_keys_removed": {},
+  "plan_area_counts": {
+    "identity": 92,
+    "contacts/trust": 17,
+    "names": 16,
+    "DMs": 15,
+    "groups/named groups": 121,
+    "presence": 12,
+    "KV": 20,
+    "task lists": 12,
+    "files": 11,
+    "calls/GUI": 18,
+    "riders": 23,
+    "ACP/harnesses": 12,
+    "ShareGrants": 18,
+    "machines/exec": 33,
+    "network/discovery": 60,
+    "config/ACL": 33,
+    "upgrade": 7,
+    "history": 17,
+    "websocket": 9,
+    "AI gateway": 8,
+    "MCP tools": 7,
+    "multi-step": 2
+  },
+  "release_highlights": {
+    "owner_rider_dm_2469": {
+      "issue": "#2469",
+      "native_in_repo": false
+    },
+    "rider_apis_2516": [
+      "POST /owner/riders",
+      "GET /owner/riders",
+      "DELETE /owner/riders/:id",
+      "DELETE /owner/riders/:id/vetoes",
+      "GET /rider/directory",
+      "GET /rider/inbox",
+      "POST /rider/inbox/ack",
+      "GET /rider/events",
+      "POST /rider/status",
+      "POST /rider/refresh",
+      "POST /rider/veto",
+      "POST /rider/dm/send"
+    ],
+    "direct_requests": []
+  },
+  "tools_grouped_count": 29,
+  "tools_full_count": 289
+}

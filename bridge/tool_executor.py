@@ -18,13 +18,38 @@ TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
 DESTRUCTIVE_ACTIONS: set[tuple[str, str]] = {
     ("x0x_owner_and_sync", "lose_device"),
+    ("x0x_owner_and_sync", "revoke_agent"),
+    ("x0x_owner_and_sync", "sync_revoke"),
+    ("x0x_owner_and_sync", "move_abort"),
+    ("x0x_owner_and_sync", "move_retire"),
     ("x0x_named_groups", "ban"),
+    ("x0x_named_groups", "remove_member"),
+    ("x0x_named_groups", "leave"),
     ("x0x_named_groups", "state_withdraw"),
     ("x0x_history", "purge"),
     ("x0x_contacts_and_trust", "revoke"),
+    ("x0x_contacts_and_trust", "remove"),
     ("x0x_identity", "revoke"),
+    ("x0x_identity", "rebuild_revocation_store"),
+    ("x0x_node_status", "uninstall"),
     ("x0x_node_status", "purge"),
+    ("x0x_harness_and_riders", "riders_revoke"),
+    ("x0x_harness_and_riders", "harness_remove"),
+    ("x0x_grants", "revoke"),
+    ("x0x_grants", "data_rm"),
+    ("x0x_stores", "rm"),
+    ("x0x_files", "reject"),
 }
+
+
+def _needs_confirmation(name: str, action: str, args: dict[str, Any]) -> bool:
+    if (name, action) in DESTRUCTIVE_ACTIONS:
+        return True
+    if (name, action) == ("x0x_direct_messaging", "requests_drop") and bool(args.get("block_sender")):
+        return True
+    if (name, action) == ("x0x_contacts_and_trust", "prune") and not bool(args.get("dry_run", True)):
+        return True
+    return False
 
 
 def extract_tool_calls(text: str) -> list[dict[str, Any]]:
@@ -70,7 +95,7 @@ class X0xToolExecutor:
 
     async def execute(self, name: str, args: dict[str, Any], *, confirmed: bool = False) -> dict[str, Any]:
         action = str(args.get("action", ""))
-        if self.cfg.confirm_destructive and not confirmed and (name, action) in DESTRUCTIVE_ACTIONS:
+        if self.cfg.confirm_destructive and not confirmed and _needs_confirmation(name, action, args):
             return {
                 "confirmation_required": True,
                 "tool": name,
@@ -125,7 +150,8 @@ class X0xToolExecutor:
         if act == "report_get":
             return await self.client.request("GET", f"/reports/{a['report_id']}")
         if act == "constitution":
-            return await self.client.request("GET", "/constitution/json")
+            path = "/constitution" if a.get("format") == "text" else "/constitution/json"
+            return await self.client.request("GET", path)
         if act == "routes":
             return await self.client.run_cli("--json", "routes")
         if act == "tree":
@@ -149,7 +175,9 @@ class X0xToolExecutor:
             return await self.client.request("POST", "/auth/session")
         if act == "refresh":
             return await self.client.request("POST", "/auth/session/refresh", json_body={"idle_ms": a.get("idle_ms")})
-        return await self.client.request("POST", "/auth/session/revoke")
+        if act == "revoke":
+            return await self.client.request("POST", "/auth/session/revoke")
+        raise X0xClientError(f"Unsupported auth session action: {act}")
 
     async def _handle_x0x_identity(self, a: dict[str, Any]) -> Any:
         act = a["action"]
@@ -271,12 +299,12 @@ class X0xToolExecutor:
         if act == "peer_health":
             return await self.client.request("GET", f"/peers/{a['peer_id']}/health")
         if act == "peers_events":
-            return await self.client.request("GET", "/peers/events")
+            return await self.client.read_sse_events("/peers/events")
         if act == "events":
-            return await self.client.request("GET", "/events")
+            return await self.client.read_sse_events("/events")
         if act == "diagnostics":
             sub = a["subsystem"]
-            params = {"agent_id": a.get("agent_id"), "agent": a.get("agent_id")} if sub == "dm" and a.get("agent_id") else None
+            params = {"agent": a["agent_id"]} if sub == "dm" and a.get("agent_id") else None
             return await self.client.request("GET", f"/diagnostics/{sub}", params=params)
         raise X0xClientError(f"Unsupported network action: {act}")
 
@@ -293,7 +321,7 @@ class X0xToolExecutor:
         if act == "presence_status":
             return await self.client.request("GET", f"/presence/status/{a['agent_id']}")
         if act == "presence_events":
-            return await self.client.request("GET", "/presence/events")
+            return await self.client.read_sse_events("/presence/events")
         if act == "agents_list":
             return await self.client.request("GET", "/agents/discovered", params={"unfiltered": a.get("unfiltered")})
         if act == "agents_get":
@@ -313,9 +341,9 @@ class X0xToolExecutor:
         if act == "machines_by_user":
             return await self.client.request("GET", f"/users/{a['user_id']}/machines")
         if act == "find_words":
-            return await self.client.run_cli("--json", "find", *a["words"].split())
+            return await self.client.run_cli("--json", "find", "--", *a["words"].split())
         if act == "connect_words":
-            return await self.client.run_cli("--json", "connect", *a["words"].split())
+            return await self.client.run_cli("--json", "connect", "--", *a["words"].split())
         raise X0xClientError(f"Unsupported presence/discovery action: {act}")
 
     async def _handle_x0x_contacts_and_trust(self, a: dict[str, Any]) -> Any:
@@ -346,6 +374,11 @@ class X0xToolExecutor:
             return await self.client.request("DELETE", f"/contacts/{a['agent_id']}/machines/{a['machine_id']}/pin")
         if act == "trust_evaluate":
             return await self.client.request("POST", "/trust/evaluate", json_body={"agent_id": a["agent_id"], "machine_id": a["machine_id"]})
+        if act == "prune":
+            body: dict[str, Any] = {"dry_run": bool(a.get("dry_run", True))}
+            if "limit" in a:
+                body["limit"] = a["limit"]
+            return await self.client.request("POST", "/contacts/prune", json_body=body)
         raise X0xClientError(f"Unsupported contacts action: {act}")
 
     async def _handle_x0x_names(self, a: dict[str, Any]) -> Any:
@@ -375,22 +408,28 @@ class X0xToolExecutor:
         if act == "connect_machine":
             return await self.client.request("POST", "/machines/connect", json_body={"machine_id": a["machine_id"]})
         if act in {"send", "send_to_rider"}:
-            payload = a["payload"]
-            to_rider = a.get("to_rider")
-            if act == "send_to_rider" and not to_rider:
-                raise X0xClientError("to_rider is required for send_to_rider")
-            if to_rider:
-                envelope = {
-                    "version": 1,
-                    "content_type": "application/x0x-owner-rider-dm+json",
-                    "target_sub_agent_id": to_rider,
-                    "body": payload,
-                }
-                payload = base64.b64encode(json.dumps(envelope).encode("utf-8")).decode("ascii")
-            body: dict[str, Any] = {"agent_id": a["agent_id"], "payload": payload}
-            if to_rider:
-                body["to_rider"] = to_rider
-            for k in ("logical_id", "require_ack_ms", "raw_quic_receive_ack_ms", "stop_fallback_on_raw_error", "require_gossip", "require_durable_app_ack", "deliver_until_ms"):
+            target_sub = a.get("target_sub_agent_id")
+            if act == "send_to_rider" and not target_sub:
+                raise X0xClientError("target_sub_agent_id is required for send_to_rider")
+            body: dict[str, Any] = {"agent_id": a["agent_id"], "payload": a["payload"]}
+            if target_sub:
+                if not self.cfg.supports_owner_rider_dm:
+                    raise X0xClientError(
+                        "Owner-to-rider DM (#2469 target_sub_agent_id) is not supported by this x0xd release; "
+                        "refusing to fall back to owner DM."
+                    )
+                body["target_sub_agent_id"] = target_sub
+            for k in (
+                "logical_id",
+                "require_ack_ms",
+                "raw_quic_receive_ack_ms",
+                "stop_fallback_on_raw_error",
+                "require_gossip",
+                "require_durable_app_ack",
+                "deliver_until_ms",
+                "ack_timeout_ms",
+                "queue_on_ack_timeout_ms",
+            ):
                 if k in a:
                     body[k] = a[k]
             if "prefer_raw_quic" in a:
@@ -403,7 +442,8 @@ class X0xToolExecutor:
         if act == "cancel":
             return await self.client.request("DELETE", f"/direct/receipts/{a['logical_id']}", params={"agent_id": a["agent_id"]})
         if act == "events":
-            return await self.client.request("GET", "/direct/events", params={"backfill": a.get("backfill")})
+            params = {k: a[k] for k in ("backfill", "include_protocol") if k in a}
+            return await self.client.read_sse_events("/direct/events", params=params or None)
         if act == "requests_list":
             return await self.client.request(
                 "GET",
@@ -506,11 +546,10 @@ class X0xToolExecutor:
         if act == "cancel_request":
             return await self.client.request("DELETE", f"/groups/{gid}/requests/{a['request_id']}")
         if act == "discover":
-            return await self.client.request(
-                "GET",
-                "/groups/discover",
-                params={k: a[k] for k in ("q", "tags", "after", "limit") if k in a},
-            )
+            params: dict[str, Any] = {k: a[k] for k in ("q", "after", "limit") if k in a}
+            if "tag" in a:
+                params["tag"] = a["tag"]
+            return await self.client.request("GET", "/groups/discover", params=params)
         if act == "discover_nearby":
             return await self.client.request("GET", "/groups/discover/nearby")
         if act == "discover_subscriptions":
@@ -554,7 +593,9 @@ class X0xToolExecutor:
         if act == "secure_reseal":
             return await self.client.request("POST", f"/groups/{gid}/secure/reseal")
         if act == "secure_open_envelope":
-            return await self.client.request("POST", "/groups/secure/open-envelope", json_body=a.get("envelope") or {})
+            if "envelope" not in a:
+                raise X0xClientError("envelope is required for secure_open_envelope")
+            return await self.client.request("POST", "/groups/secure/open-envelope", json_body=a["envelope"])
         if act == "store_create":
             return await self.client.request("POST", f"/groups/{gid}/stores", json_body={"name": a["name"]})
         raise X0xClientError(f"Unsupported named group action: {act}")
@@ -576,7 +617,9 @@ class X0xToolExecutor:
             return await self.client.request("POST", f"/mls/groups/{gid}/encrypt", json_body={"payload": a["payload"]})
         if act == "decrypt":
             return await self.client.request("POST", f"/mls/groups/{gid}/decrypt", json_body={"ciphertext": a["ciphertext"], "epoch": a["epoch"]})
-        return await self.client.request("POST", f"/mls/groups/{gid}/welcome", json_body={"agent_id": a["agent_id"]})
+        if act == "welcome":
+            return await self.client.request("POST", f"/mls/groups/{gid}/welcome", json_body={"agent_id": a["agent_id"]})
+        raise X0xClientError(f"Unsupported MLS group action: {act}")
 
     async def _handle_x0x_tasks(self, a: dict[str, Any]) -> Any:
         act = a["action"]
@@ -655,7 +698,9 @@ class X0xToolExecutor:
             return await self.client.request("GET", f"/files/transfers/{a['transfer_id']}")
         if act == "accept":
             return await self.client.request("POST", f"/files/accept/{a['transfer_id']}", json_body={k: a[k] for k in ("output_dir",) if k in a})
-        return await self.client.request("POST", f"/files/reject/{a['transfer_id']}", json_body={k: a[k] for k in ("reason",) if k in a})
+        if act == "reject":
+            return await self.client.request("POST", f"/files/reject/{a['transfer_id']}", json_body={k: a[k] for k in ("reason",) if k in a})
+        raise X0xClientError(f"Unsupported files action: {act}")
 
     async def _handle_x0x_calls(self, a: dict[str, Any]) -> Any:
         act = a["action"]
@@ -671,10 +716,13 @@ class X0xToolExecutor:
         raise X0xClientError(f"Unsupported calls action: {act}")
 
     async def _handle_x0x_gui(self, a: dict[str, Any]) -> Any:
-        if a["action"] == "url":
+        act = a["action"]
+        if act == "url":
             base_url, _ = self.client.resolve_connection()
             return {"gui_url": f"{base_url}/gui"}
-        return await self.client.request("POST", "/gui/show", json_body={"view": a["view"], **({"target_machine": a["target_machine"]} if "target_machine" in a else {})})
+        if act == "show":
+            return await self.client.request("POST", "/gui/show", json_body={"view": a["view"], **({"target_machine": a["target_machine"]} if "target_machine" in a else {})})
+        raise X0xClientError(f"Unsupported GUI action: {act}")
 
     async def _handle_x0x_exec_and_forwards(self, a: dict[str, Any]) -> Any:
         act = a["action"]
@@ -753,21 +801,24 @@ class X0xToolExecutor:
         if act == "harness_remove":
             return await self.client.request("DELETE", f"/owner/harnesses/{a['label']}")
         if act == "harness_foreign_wake":
-            return await self.client.run_cli("--json", "harness", "foreign-wake", a["label"], a["foreign_wake_profile"])
+            return await self.client.run_cli("--json", "harness", "foreign-wake", "--", a["label"], a["foreign_wake_profile"])
         if act == "harness_renew":
-            cmd = ["--json", "harness", "renew", a["label"]]
+            cmd = ["--json", "harness", "renew"]
             if "ttl_days" in a:
                 cmd.extend(["--ttl-days", str(a["ttl_days"])])
+            cmd.extend(["--", a["label"]])
             return await self.client.run_cli(*cmd)
         if act == "harness_who":
             return await self.client.run_cli("--json", "harness", "who")
         if act == "harness_send":
-            cmd = ["--json", "harness", "send", "--as", a["from_label"], a["target"], a.get("message") or a.get("body", "")]
+            cmd = ["--json", "harness", "send", "--as", a["from_label"]]
             if a.get("group_id"):
                 cmd.extend(["--group", a["group_id"]])
+            msg = a["message"] if "message" in a else a.get("body", "")
+            cmd.extend(["--", a["target"], msg])
             return await self.client.run_cli(*cmd)
         if act == "harness_setup":
-            return await self.client.run_cli("--json", "harness", "setup", a.get("target", "all"))
+            return await self.client.run_cli("--json", "harness", "setup", "--", a.get("target", "all"))
         if act == "riders_list":
             return await self.client.request("GET", "/owner/riders")
         if act == "riders_issue":
@@ -795,7 +846,7 @@ class X0xToolExecutor:
                 json_body={k: a[k] for k in ("up_to_id", "msg_ids") if k in a},
             )
         if act == "rider_events":
-            return await self.client.request("GET", "/rider/events", params={"after_id": a.get("after_id")})
+            return await self.client.read_sse_events("/rider/events", params={"after_id": a.get("after_id")})
         if act == "rider_status":
             return await self.client.request("POST", "/rider/status", json_body={"state": a["state"]})
         if act == "rider_refresh":
@@ -807,7 +858,7 @@ class X0xToolExecutor:
         if act == "rider_dm_send":
             daemon_id = a.get("daemon_agent_id") or a["agent_id"]
             target_sub = a.get("target_sub_agent_id") or a["sub_agent_id"]
-            msg_body = a.get("body") or a["payload"]
+            msg_body = a["body"] if "body" in a else a["payload"]
             return await self.client.request(
                 "POST",
                 "/rider/dm/send",
@@ -826,41 +877,18 @@ class X0xToolExecutor:
         if act == "ai_models_list":
             return await self.client.run_cli("--json", "ai", "models", "list")
         if act == "ai_models_pull":
-            cmd = ["--json", "ai", "models", "pull", a["model_id"]]
+            cmd = ["--json", "ai", "models", "pull"]
             if a.get("allow_licence"):
                 cmd.append("--allow-licence")
+            cmd.extend(["--", a["model_id"]])
             return await self.client.run_cli(*cmd, timeout=600.0)
         if act == "ai_models_rm":
-            return await self.client.run_cli("--json", "ai", "models", "rm", a["model_id"])
+            return await self.client.run_cli("--json", "ai", "models", "rm", "--", a["model_id"])
         if act == "ai_models_verify":
             cmd = ["--json", "ai", "models", "verify"]
             if a.get("model_id"):
-                cmd.append(a["model_id"])
+                cmd.extend(["--", a["model_id"]])
             return await self.client.run_cli(*cmd)
-        if act == "plugin_install":
-            cmd = ["plugin", "install", a["plugin_name"]]
-            if a.get("repo"):
-                cmd.extend(["--repo", a["repo"]])
-            if a.get("from_path"):
-                cmd.extend(["--from-path", a["from_path"]])
-            return await self.client.run_cli(*cmd)
-        if act == "plugin_list":
-            return await self.client.run_cli("--json", "plugin", "list")
-        if act == "plugin_status":
-            return await self.client.run_cli("plugin", "status", a["plugin_name"])
-        if act == "plugin_remove":
-            return await self.client.run_cli("plugin", "remove", a["plugin_name"])
-        if act == "voice_start":
-            cmd = ["voice", "start"]
-            if a.get("trigger"):
-                cmd.extend(["--trigger", a["trigger"]])
-            return await self.client.run_cli(*cmd)
-        if act == "voice_stop":
-            return await self.client.run_cli("voice", "stop")
-        if act == "voice_status":
-            return await self.client.run_cli("voice", "status")
-        if act == "fae_control":
-            return await self.client.run_cli("fae", a.get("subcommand", "status"))
         raise X0xClientError(f"Unsupported harness/ai action: {act}")
 
     async def _handle_x0x_websocket(self, a: dict[str, Any]) -> Any:
@@ -872,7 +900,12 @@ class X0xToolExecutor:
         if act == "ws_info":
             return {"endpoint": "/ws", "url": f"{ws_base}/ws"}
         if act == "ws_direct_info":
-            suffix = f"?backfill={a['backfill']}" if "backfill" in a else ""
+            params: list[str] = []
+            if "backfill" in a:
+                params.append(f"backfill={a['backfill']}")
+            if "include_protocol" in a:
+                params.append(f"include_protocol={str(bool(a['include_protocol'])).lower()}")
+            suffix = f"?{'&'.join(params)}" if params else ""
             return {"endpoint": "/ws/direct", "url": f"{ws_base}/ws/direct{suffix}"}
         if act == "protocol_spec":
             return {
@@ -903,14 +936,19 @@ class X0xToolExecutor:
     async def _handle_x0x_mcp(self, a: dict[str, Any]) -> Any:
         act = a["action"]
         if act == "mcp_server_start":
-            return await self.client.run_cli("mcp", "--as", a["label"])
+            return {
+                "ok": True,
+                "stdio": True,
+                "command": ["x0x", "mcp", "--as", a["label"]],
+                "note": "x0x mcp is a long-running stdio JSON-RPC server; configure this command in your MCP host.",
+            }
         if act == "x0x_who":
             return await self.client.request("GET", "/rider/directory")
         if act == "x0x_send":
             gid = a.get("group_id")
             if gid:
                 return await self.client.request("POST", f"/groups/{gid}/secure/send", json_body={"body": a["message"]})
-            return await self.client.run_cli("--json", "harness", "send", "--as", a["label"], a["target"], a["message"])
+            return await self.client.run_cli("--json", "harness", "send", "--as", a["label"], "--", a["target"], a["message"])
         if act == "x0x_dm_send":
             return await self.client.request(
                 "POST",

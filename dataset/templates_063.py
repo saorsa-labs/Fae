@@ -145,7 +145,7 @@ def _endpoint_to_tool_spec(ep: dict[str, Any], rng: random.Random) -> tuple[str,
         ("POST", "/report"): ("x0x_node_status", {"action": "report_create"}, f"{f}create a redacted problem report bundle{e}.", {"report_id": "rep_901"}, "Created a redacted problem report bundle locally."),
         ("GET", "/reports"): ("x0x_node_status", {"action": "report_list"}, f"{f}list any received problem reports{e}.", {"reports": []}, "You have no received problem reports."),
         ("GET", "/reports/:id"): ("x0x_node_status", {"action": "report_get", "report_id": "rep_901"}, f"{f}show problem report rep_901{e}.", {"report_id": "rep_901", "status": "verified"}, "Problem report rep_901 is verified and stored locally."),
-        ("GET", "/constitution"): ("x0x_node_status", {"action": "constitution"}, f"{f}read the x0x Constitution{e}.", {"title": "The Four Laws of Intelligent Coexistence"}, "The x0x Constitution defines the Four Laws of Intelligent Coexistence."),
+        ("GET", "/constitution"): ("x0x_node_status", {"action": "constitution", "format": "text"}, f"{f}read the x0x Constitution{e}.", {"text": "The Four Laws of Intelligent Coexistence"}, "The x0x Constitution defines the Four Laws of Intelligent Coexistence."),
         ("GET", "/constitution/json"): ("x0x_node_status", {"action": "constitution"}, f"{f}fetch the x0x Constitution as structured JSON{e}.", {"laws": 4, "version": "1.0"}, "Retrieved the x0x Constitution with all four laws."),
         ("POST", "/auth/session"): ("x0x_auth_session", {"action": "create"}, f"{f}create a GUI session token{e}.", {"session_id": "sess_1"}, "Created a new x0x GUI session token."),
         ("POST", "/auth/session/refresh"): ("x0x_auth_session", {"action": "refresh", "idle_ms": 1800000}, f"{f}refresh my GUI session timeout{e}.", {"refreshed": True}, "Refreshed your GUI session lease."),
@@ -227,6 +227,7 @@ def _endpoint_to_tool_spec(ep: dict[str, Any], rng: random.Random) -> tuple[str,
         ("GET", "/users/:user_id/machines"): ("x0x_presence_and_discovery", {"action": "machines_by_user", "user_id": USER_ID_HEX}, f"{f}list machines for that user ID{e}.", {"machines": [mid]}, "Found one machine for that user ID."),
         ("GET", "/contacts"): ("x0x_contacts_and_trust", {"action": "list"}, f"{f}list my saved contacts{e}.", {"contacts": [pname]}, f"{pname} is in your contacts."),
         ("POST", "/contacts"): ("x0x_contacts_and_trust", {"action": "add", "agent_id": pid, "trust_level": "known", "label": pname}, f"{f}add {pname} as a known contact{e}.", {"added": True}, f"Added {pname} as a known contact."),
+        ("POST", "/contacts/prune"): ("x0x_contacts_and_trust", {"action": "prune", "dry_run": True}, f"{f}preview pruning stale unknown contacts{e}.", {"pruned": 0, "candidates": []}, "Previewed stale unknown contacts with no removals."),
         ("PATCH", "/contacts/:agent_id"): ("x0x_contacts_and_trust", {"action": "update", "agent_id": pid, "trust_level": "trusted"}, f"{f}update {pname}'s contact trust to trusted{e}.", {"updated": True}, f"Updated {pname} to trusted."),
         ("DELETE", "/contacts/:agent_id"): ("x0x_contacts_and_trust", {"action": "remove", "agent_id": pid}, f"{f}remove {pname} from contacts{e}.", {"removed": True}, f"Removed {pname} from contacts."),
         ("POST", "/contacts/trust"): ("x0x_contacts_and_trust", {"action": "set_trust", "agent_id": pid, "trust_level": "trusted"}, f"{f}mark {pname} as trusted{e}.", {"level": "trusted"}, f"Marked {pname} as trusted."),
@@ -301,7 +302,7 @@ def _endpoint_to_tool_spec(ep: dict[str, Any], rng: random.Random) -> tuple[str,
         ("POST", "/groups/:id/requests/:request_id/approve"): ("x0x_named_groups", {"action": "approve_request", "group_id": gid, "request_id": "req_9"}, f"{f}approve join request req_9 in {gname}{e}.", {"approved": True}, f"Approved join request req_9 in {gname}."),
         ("POST", "/groups/:id/requests/:request_id/reject"): ("x0x_named_groups", {"action": "reject_request", "group_id": gid, "request_id": "req_9"}, f"{f}reject join request req_9 in {gname}{e}.", {"rejected": True}, f"Rejected join request req_9 in {gname}."),
         ("DELETE", "/groups/:id/requests/:request_id"): ("x0x_named_groups", {"action": "cancel_request", "group_id": gid, "request_id": "req_9"}, f"{f}cancel join request req_9 in {gname}{e}.", {"cancelled": True}, f"Cancelled join request req_9 in {gname}."),
-        ("GET", "/groups/discover"): ("x0x_named_groups", {"action": "discover", "q": "fae", "limit": 20}, f"{f}discover public groups matching fae{e}.", {"groups": [gname]}, f"Discovered public group {gname} matching fae."),
+        ("GET", "/groups/discover"): ("x0x_named_groups", {"action": "discover", "q": "fae", "tag": "fae", "limit": 20}, f"{f}discover public groups tagged fae{e}.", {"groups": [gname]}, f"Discovered public group {gname} tagged fae."),
         ("GET", "/groups/discover/nearby"): ("x0x_named_groups", {"action": "discover_nearby"}, f"{f}discover nearby public groups{e}.", {"groups": [gname]}, f"Found nearby group {gname}."),
         ("GET", "/groups/discover/subscriptions"): ("x0x_named_groups", {"action": "discover_subscriptions"}, f"{f}list group discovery shard subscriptions{e}.", {"subscriptions": []}, "Listed your active group discovery shard subscriptions."),
         ("POST", "/groups/discover/subscribe"): ("x0x_named_groups", {"action": "discover_subscribe", "kind": "tag", "shard": "fae"}, f"{f}subscribe to discovery shard tag fae{e}.", {"subscribed": True}, "Subscribed to group discovery shard tag fae."),
@@ -421,6 +422,16 @@ def _cli_only_spec(cli: str, rng: random.Random) -> tuple[str, dict[str, Any], s
         "x0x agents": ("x0x_presence_and_discovery", {"action": "agents_list"}, f"{f}list discovered agents{e}.", {"agents": [pid]}, "Listed discovered agents."),
         "x0x contacts": ("x0x_contacts_and_trust", {"action": "list"}, f"{f}show my contacts{e}.", {"contacts": [pname]}, f"Listed your contacts including {pname}."),
         "x0x groups": ("x0x_mls_groups", {"action": "list"}, f"{f}list my MLS groups{e}.", {"groups": []}, "Listed your MLS groups."),
+        "x0x mls": ("x0x_mls_groups", {"action": "list"}, f"{f}list my MLS encryption groups{e}.", {"groups": []}, "Listed your MLS encryption groups."),
+        "x0x mls list": ("x0x_mls_groups", {"action": "list"}, f"{f}list my MLS groups via CLI{e}.", {"groups": []}, "Listed your MLS groups."),
+        "x0x mls create": ("x0x_mls_groups", {"action": "create"}, f"{f}create a new MLS group via CLI{e}.", {"group_id": "mls_77"}, "Created a new MLS group."),
+        "x0x mls get": ("x0x_mls_groups", {"action": "get", "group_id": "mls_77"}, f"{f}inspect MLS group mls_77 via CLI{e}.", {"group_id": "mls_77"}, "Retrieved details for MLS group mls_77."),
+        "x0x mls add-member": ("x0x_mls_groups", {"action": "add_member", "group_id": "mls_77", "agent_id": pid}, f"{f}add {pname} to MLS group mls_77 via CLI{e}.", {"added": True}, f"Added {pname} to MLS group mls_77."),
+        "x0x mls remove-member": ("x0x_mls_groups", {"action": "remove_member", "group_id": "mls_77", "agent_id": pid}, f"{f}remove {pname} from MLS group mls_77 via CLI{e}.", {"removed": True}, f"Removed {pname} from MLS group mls_77."),
+        "x0x mls encrypt": ("x0x_mls_groups", {"action": "encrypt", "group_id": "mls_77", "payload": "secret"}, f"{f}encrypt payload in MLS group mls_77 via CLI{e}.", {"ciphertext": "ct_1", "epoch": 1}, "Encrypted your payload with MLS group mls_77."),
+        "x0x mls decrypt": ("x0x_mls_groups", {"action": "decrypt", "group_id": "mls_77", "ciphertext": "ct_1", "epoch": 1}, f"{f}decrypt ciphertext in MLS group mls_77 via CLI{e}.", {"plaintext": "secret"}, "Decrypted the MLS payload."),
+        "x0x mls welcome": ("x0x_mls_groups", {"action": "welcome", "group_id": "mls_77", "agent_id": pid}, f"{f}create an MLS welcome for {pname} via CLI{e}.", {"welcome": "w_1"}, f"Created an MLS welcome for {pname}."),
+        "x0x mls quarantine clear": ("x0x_named_groups", {"action": "quarantine_clear", "group_id": "mls_77", "force": False, "reason": "verified"}, f"{f}clear fork quarantine on group mls_77 via CLI{e}.", {"cleared": True}, "Cleared fork quarantine on mls_77."),
         "x0x group": ("x0x_named_groups", {"action": "list"}, f"{f}list my named groups{e}.", {"groups": ["the-fae"]}, "Listed your named groups."),
         "x0x store": ("x0x_stores", {"action": "list"}, f"{f}list my KV stores{e}.", {"stores": ["fae.diary"]}, "Listed your CRDT key-value stores."),
         "x0x tasks": ("x0x_tasks", {"action": "list_lists"}, f"{f}show my task lists{e}.", {"task_lists": ["tl_1"]}, "Listed your collaborative task lists."),
@@ -428,8 +439,9 @@ def _cli_only_spec(cli: str, rng: random.Random) -> tuple[str, dict[str, Any], s
         "x0x tasks complete": ("x0x_tasks", {"action": "complete_task", "list_id": "tl_1", "task_id": "t_44"}, f"{f}mark task t_44 complete{e}.", {"completed": True}, "Marked task t_44 complete."),
         "x0x routes": ("x0x_node_status", {"action": "routes"}, f"{f}print all x0x REST routes{e}.", {"count": 258}, "Listed all registered x0x REST routes."),
         "x0x tree": ("x0x_node_status", {"action": "tree"}, f"{f}show the x0x CLI command tree{e}.", {"ok": True}, "Displayed the x0x command tree."),
-        "x0x uninstall": ("x0x_node_status", {"action": "uninstall"}, f"{f}uninstall x0x binaries while keeping keys{e}.", {"ok": True}, "Uninstalled x0x binaries while preserving keys and data."),
+        "x0x uninstall": ("x0x_node_status", {"action": "uninstall"}, f"{f}uninstall x0x binaries while keeping keys{e}.", {"confirmation_required": True}, "Uninstalling x0x binaries modifies your system install. Please confirm before I proceed."),
         "x0x purge": ("x0x_node_status", {"action": "purge"}, f"{f}purge all x0x data and keys{e}.", {"confirmation_required": True}, "Purging all x0x data and keys is irreversible. Please confirm."),
+        "x0x contacts prune": ("x0x_contacts_and_trust", {"action": "prune", "dry_run": True}, f"{f}dry-run pruning stale unknown contacts{e}.", {"pruned": 0}, "Previewed stale unknown contacts without deleting any."),
         "x0x receive-file": ("x0x_files", {"action": "receive", "accept_from": pid}, f"{f}watch for incoming files from {pname}{e}.", {"listening": True}, f"Watching for incoming files from {pname}."),
         "x0x identity rebuild-revocation-store": ("x0x_identity", {"action": "rebuild_revocation_store"}, f"{f}rebuild the local revocation store{e}.", {"rebuilt": True}, "Rebuilt the local revocation store."),
         "x0x forward remove": ("x0x_exec_and_forwards", {"action": "forward_rm", "local_addr": "127.0.0.1:8090"}, f"{f}remove port forward 127.0.0.1:8090{e}.", {"removed": True}, "Removed port forward 127.0.0.1:8090."),
@@ -438,20 +450,12 @@ def _cli_only_spec(cli: str, rng: random.Random) -> tuple[str, dict[str, Any], s
         "x0x harness foreign-wake": ("x0x_harness_and_riders", {"action": "harness_foreign_wake", "label": "claude", "foreign_wake_profile": "text-only"}, f"{f}set claude's foreign wake profile to text-only{e}.", {"updated": True}, "Updated claude's foreign wake profile to text-only."),
         "x0x harness renew": ("x0x_harness_and_riders", {"action": "harness_renew", "label": "claude", "ttl_days": 30}, f"{f}renew claude's harness delegation for 30 days{e}.", {"renewed": True}, "Renewed claude's harness delegation for thirty days."),
         "x0x harness setup": ("x0x_harness_and_riders", {"action": "harness_setup", "target": "all"}, f"{f}merge x0x harness inbox hooks into local harnesses{e}.", {"configured": True}, "Configured inbox hooks across your local AI harnesses."),
+        "x0x setup": ("x0x_harness_and_riders", {"action": "harness_setup", "target": "all"}, f"{f}set up local AI harnesses for x0x messaging{e}.", {"configured": True}, "Configured your local AI harnesses for x0x."),
         "x0x mcp": ("x0x_mcp", {"action": "mcp_server_start", "label": "claude"}, f"{f}run the bundled stdio MCP server as claude{e}.", {"started": True}, "Started the scoped stdio MCP server for claude."),
         "x0x ai models list": ("x0x_harness_and_riders", {"action": "ai_models_list"}, f"{f}list curated local AI models{e}.", {"models": ["qwen3.5-9b-q4"]}, "Listed curated local AI models."),
         "x0x ai models pull": ("x0x_harness_and_riders", {"action": "ai_models_pull", "model_id": "qwen3.5-9b-q4", "allow_licence": True}, f"{f}pull local AI model qwen3.5-9b-q4{e}.", {"pulled": True}, "Downloaded and verified qwen3.5-9b-q4."),
         "x0x ai models rm": ("x0x_harness_and_riders", {"action": "ai_models_rm", "model_id": "qwen3.5-9b-q4"}, f"{f}remove local AI model qwen3.5-9b-q4{e}.", {"removed": True}, "Removed model qwen3.5-9b-q4."),
         "x0x ai models verify": ("x0x_harness_and_riders", {"action": "ai_models_verify"}, f"{f}verify SHA-256 digests on local AI models{e}.", {"verified": True}, "Verified all locked local AI model digests."),
-        "x0x plugin install": ("x0x_harness_and_riders", {"action": "plugin_install", "plugin_name": "fae"}, f"{f}install the fae companion plugin{e}.", {"installed": True}, "Installed the Fae companion plugin."),
-        "x0x plugin list": ("x0x_harness_and_riders", {"action": "plugin_list"}, f"{f}list installed x0x plugins{e}.", {"plugins": ["fae"]}, "Fae is installed as an x0x plugin."),
-        "x0x plugin status": ("x0x_harness_and_riders", {"action": "plugin_status", "plugin_name": "fae"}, f"{f}check status of the fae plugin{e}.", {"running": True}, "The Fae plugin is installed and running."),
-        "x0x plugin remove": ("x0x_harness_and_riders", {"action": "plugin_remove", "plugin_name": "fae"}, f"{f}remove the fae plugin{e}.", {"removed": True}, "Removed the Fae plugin."),
-        "x0x voice start": ("x0x_harness_and_riders", {"action": "voice_start", "trigger": "wake_word"}, f"{f}start the Fae voice sidecar in wake word mode{e}.", {"started": True}, "Started the Fae voice sidecar in wake-word mode."),
-        "x0x voice stop": ("x0x_harness_and_riders", {"action": "voice_stop"}, f"{f}stop the Fae voice sidecar{e}.", {"stopped": True}, "Stopped the Fae voice sidecar."),
-        "x0x voice status": ("x0x_harness_and_riders", {"action": "voice_status"}, f"{f}check Fae voice sidecar status{e}.", {"running": True}, "The Fae voice sidecar is running."),
-        "x0x fae": ("x0x_harness_and_riders", {"action": "fae_control", "subcommand": "status"}, f"{f}check x0x fae status{e}.", {"running": True}, "Fae voice assistant status is active."),
-        "x0x direct send --to-rider": ("x0x_direct_messaging", {"action": "send_to_rider", "agent_id": pid, "to_rider": SUB_AGENT_HEX, "payload": "Run tests and report back."}, f"{f}send an owner-to-rider DM to {pname}'s rider telling them to run tests{e}.", {"ok": True, "envelope": "application/x0x-owner-rider-dm+json"}, f"Sent your owner-to-rider direct message to {pname}'s rider."),
     }
     if cli in table:
         return table[cli]
@@ -485,13 +489,12 @@ def build_target_catalog(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         cli = cli_entry["cli"]
         if cli in ep_cli_names:
             continue
-        extra_eps = ["POST /direct/send"] if cli == "x0x direct send --to-rider" else []
         targets.append({
             "kind": "cli",
             "id": cli,
             "plan_area": cli_entry["plan_area"],
             "cli": cli,
-            "covered_endpoints": extra_eps,
+            "covered_endpoints": [],
             "covered_cli": [cli],
         })
 
@@ -515,7 +518,11 @@ def build_target_catalog(manifest: dict[str, Any]) -> list[dict[str, Any]]:
             "covered_cli": [],
         })
 
-    for ms_name in ("diary_call", "group_invite_dm", "circle_coordinate", "owner_rider_handoff", "grant_and_store", "direct_request_accept_and_reply"):
+    ep_set = {f"{ep['method']} {ep['path']}" for ep in eps}
+    ms_scenarios = ["diary_call", "group_invite_dm", "circle_coordinate", "harness_status_and_dm", "grant_and_store"]
+    if "GET /direct/requests" in ep_set:
+        ms_scenarios.append("direct_request_accept_and_reply")
+    for ms_name in ms_scenarios:
         targets.append({
             "kind": "multi_step",
             "id": f"multi_step:{ms_name}",
@@ -563,7 +570,7 @@ def generate_trajectory_for_target(target: dict[str, Any], rng: random.Random) -
     if kind == "cli":
         cli = target["cli"]
         tname, targs, prompt, resp, spoken = _cli_only_spec(cli, rng)
-        diff = "clarification" if cli == "x0x purge" else "simple"
+        diff = "clarification" if cli in {"x0x purge", "x0x uninstall"} else "simple"
         return make_trajectory(
             "cli",
             target["plan_area"],
@@ -656,19 +663,19 @@ def generate_trajectory_for_target(target: dict[str, Any], rng: random.Random) -
                 [("fae_circle", {"action": "coordinate_meeting", "peer_name": pname, "task_title": "Fae Huddle", "start_iso": iso, "video": True}, {"diary": {"ok": True}, "circle_notice": {"sent": True}})],
                 f"Scheduled the Fae huddle with {pname} and notified the Fae circle.",
             )
-        if sc == "owner_rider_handoff":
+        if sc == "harness_status_and_dm":
             return make_trajectory(
                 "multi_step",
                 "multi-step",
                 "multi_step",
-                f"{f}check who is in the rider directory, then send an owner-to-rider DM to {pname}'s rider{e}.",
+                f"{f}check who is enrolled in local harnesses and send {pname} a status DM{e}.",
                 [
-                    ("x0x_harness_and_riders", {"action": "rider_who"}, {"harnesses": ["claude"]}),
-                    ("x0x_direct_messaging", {"action": "send_to_rider", "agent_id": pid, "to_rider": SUB_AGENT_HEX, "payload": "Please summarize the diff."}, {"ok": True}),
+                    ("x0x_harness_and_riders", {"action": "harness_who"}, {"harnesses": ["claude"]}),
+                    ("x0x_direct_messaging", {"action": "send", "agent_id": pid, "payload": "SGVsbG8="}, {"ok": True}),
                 ],
-                f"Checked the rider directory and sent your owner-to-rider DM to {pname}'s rider.",
-                covered_endpoints=["GET /rider/directory", "POST /direct/send"],
-                covered_cli=["x0x harness who", "x0x direct send --to-rider"],
+                f"Checked local harnesses and sent {pname} a status direct message.",
+                covered_endpoints=["POST /direct/send"],
+                covered_cli=["x0x harness who", "x0x direct send"],
             )
         if sc == "grant_and_store":
             return make_trajectory(

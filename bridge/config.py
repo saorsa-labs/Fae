@@ -71,6 +71,7 @@ class FaeConfig(BaseModel):
     circle_group_name: str = "the-fae"
     circle_topic: str = "fae.circle.v1"
     confirm_destructive: bool = True
+    supports_owner_rider_dm: bool = False
 
 
 def default_fae_config_path() -> Path:

@@ -88,6 +88,71 @@ class X0xClient:
             return resp.json()
         return {"text": resp.text}
 
+    async def read_sse_events(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        max_events: int = 20,
+        timeout_secs: float = 1.5,
+    ) -> dict[str, Any]:
+        """Read a bounded snapshot of SSE events without blocking until HTTP client timeout."""
+        client, base_headers = await self._get_client()
+        headers = dict(base_headers)
+        headers["Accept"] = "text/event-stream"
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+        events: list[dict[str, Any]] = []
+        timed_out = False
+        cur_event: str | None = None
+        cur_data: list[str] = []
+
+        def _flush() -> None:
+            nonlocal cur_event, cur_data
+            if cur_event is None and not cur_data:
+                return
+            raw_data = "\n".join(cur_data)
+            parsed: Any = raw_data
+            if raw_data.lstrip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(raw_data)
+                except json.JSONDecodeError:
+                    pass
+            events.append({"event": cur_event or "message", "data": parsed})
+            cur_event = None
+            cur_data = []
+
+        async def _consume() -> None:
+            nonlocal cur_event
+            async with client.stream(
+                "GET",
+                path,
+                params=clean_params or None,
+                headers=headers,
+                timeout=httpx.Timeout(timeout_secs, connect=3.0),
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise X0xClientError(f"GET {path} -> HTTP {resp.status_code}: {body[:400]}")
+                async for line in resp.aiter_lines():
+                    if line == "":
+                        _flush()
+                        if len(events) >= max_events:
+                            break
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("event:"):
+                        cur_event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        cur_data.append(line[5:].lstrip())
+
+        try:
+            await asyncio.wait_for(_consume(), timeout=timeout_secs)
+        except (TimeoutError, httpx.ReadTimeout):
+            timed_out = True
+            _flush()
+        return {"ok": True, "events": events, "count": len(events), "timed_out": timed_out}
+
     async def run_cli(self, *args: str, timeout: float = 30.0) -> dict[str, Any]:
         binary = shutil.which("x0x")
         if not binary:

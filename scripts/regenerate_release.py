@@ -106,7 +106,7 @@ def compute_release_diff(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str
         "config_keys_added": config_added,
         "config_keys_removed": config_removed,
         "plan_area_counts": curr.get("plan_area_counts", {}),
-        "release_highlights": curr.get("release_063_highlights", {}),
+        "release_highlights": curr.get("release_highlights", curr.get("release_063_highlights", {})),
     }
 
 
@@ -154,11 +154,11 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
     else:
         lines.append("- None")
 
-    lines.extend(["", "## Release Highlights (#2469 / #2516 / Direct Requests)", ""])
+    lines.extend(["", "## Release Highlights", ""])
     hl = diff.get("release_highlights", {})
-    if hl.get("owner_rider_dm_2469"):
-        dm = hl["owner_rider_dm_2469"]
-        lines.append(f"- **#2469 Owner-to-Rider DM**: `{dm.get('envelope_content_type')}` v{dm.get('envelope_version')} (`{dm.get('cli_signature')}`, native_in_repo={dm.get('native_in_repo')})")
+    dm = hl.get("owner_rider_dm_2469") or {}
+    if dm.get("native_in_repo"):
+        lines.append(f"- **#2469 Owner-to-Rider DM**: `{dm.get('envelope_prefix')}` (`{dm.get('cli_signature')}`, field=`{dm.get('body_field')}`)")
     if hl.get("rider_apis_2516"):
         lines.append(f"- **#2516 Rider APIs ({len(hl['rider_apis_2516'])})**: {', '.join(f'`{r}`' for r in hl['rider_apis_2516'])}")
     if hl.get("direct_requests"):
@@ -173,14 +173,23 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
 
 def regenerate_release(
     x0x_repo: Path,
-    release: str,
+    release: str | None,
     prev_manifest_path: Path | None,
     out_dir: Path,
+    *,
+    git_ref: str | None = None,
+    prev_git_ref: str | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    prev_manifest = json.loads(prev_manifest_path.read_text(encoding="utf-8")) if prev_manifest_path and prev_manifest_path.exists() else {}
+    if prev_git_ref:
+        prev_manifest = extract_manifest(x0x_repo, git_ref=prev_git_ref)
+    elif prev_manifest_path and prev_manifest_path.exists():
+        prev_manifest = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+    else:
+        prev_manifest = {}
 
-    manifest = extract_manifest(x0x_repo, release=release)
+    manifest = extract_manifest(x0x_repo, release=release, git_ref=git_ref)
+    resolved_release = str(manifest.get("x0x_version", release or "unknown"))
     manifest_path = out_dir / "x0x_capability_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -194,8 +203,8 @@ def regenerate_release(
     diff["tools_grouped_count"] = len(grouped)
     diff["tools_full_count"] = len(full)
 
-    diff_json_path = out_dir / f"release_diff_{prev_label}_to_{release}.json"
-    diff_md_path = out_dir / f"release_diff_{prev_label}_to_{release}.md"
+    diff_json_path = out_dir / f"release_diff_{prev_label}_to_{resolved_release}.json"
+    diff_md_path = out_dir / f"release_diff_{prev_label}_to_{resolved_release}.md"
     diff_json_path.write_text(json.dumps(diff, indent=2) + "\n", encoding="utf-8")
     diff_md_path.write_text(render_diff_markdown(diff), encoding="utf-8")
 
@@ -212,15 +221,24 @@ def regenerate_release(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Regenerate x0x-Fae capability manifest, schemas, and release diff.")
     parser.add_argument("--x0x-repo", type=Path, default=DEFAULT_X0X_REPO)
-    parser.add_argument("--release", type=str, default="0.63")
+    parser.add_argument("--release", type=str, default=None, help="Optional release label override (defaults to Cargo.toml version)")
+    parser.add_argument("--git-ref", type=str, default=None, help="Optional git tag/commit in --x0x-repo (e.g. v0.63.0, v0.64.0)")
     parser.add_argument("--prev-manifest", type=Path, default=None)
+    parser.add_argument("--prev-git-ref", type=str, default=None, help="Optional previous git tag/commit to extract diff baseline from")
     parser.add_argument("--out-dir", type=Path, default=Path("schemas"))
     args = parser.parse_args()
 
-    res = regenerate_release(args.x0x_repo, args.release, args.prev_manifest, args.out_dir)
+    res = regenerate_release(
+        args.x0x_repo,
+        args.release,
+        args.prev_manifest,
+        args.out_dir,
+        git_ref=args.git_ref,
+        prev_git_ref=args.prev_git_ref,
+    )
     diff = res["diff"]
     print(
-        f"Regenerated {args.release} in {args.out_dir}: "
+        f"Regenerated {diff['new_release']} in {args.out_dir}: "
         f"{diff['counts']['rest_endpoints']['new']} REST endpoints "
         f"(+{len(diff['endpoints_added'])} / -{len(diff['endpoints_removed'])}), "
         f"{diff['tools_grouped_count']} grouped tools, {diff['tools_full_count']} full tools. "

@@ -1,4 +1,4 @@
-"""Live cross-area integration test against an isolated throwaway x0xd 0.63 node."""
+"""Live cross-area integration test against an isolated throwaway x0xd node."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from bridge.tool_executor import X0xToolExecutor
 from bridge.x0x_client import X0xClient
 
 
-def _find_x0xd_063() -> str | None:
+def _find_x0xd() -> str | None:
     env_bin = os.environ.get("X0XD_BIN")
     if env_bin and Path(env_bin).exists():
         return env_bin
@@ -38,9 +38,12 @@ def _free_port() -> int:
 
 @pytest.mark.asyncio
 async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
-    x0xd_bin = _find_x0xd_063()
+    x0xd_bin = _find_x0xd()
     if not x0xd_bin:
         pytest.skip("x0xd binary not found")
+
+    ver_out = subprocess.run([x0xd_bin, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    assert ver_out.startswith("x0xd 0.6"), f"Unexpected x0xd version: {ver_out}"
 
     api_port = _free_port()
     assert api_port not in (12700, 12711, 12712)
@@ -71,6 +74,8 @@ async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
         encoding="utf-8",
     )
 
+    stdout_log = (tmp_path / "x0xd_stdout.log").open("w", encoding="utf-8")
+    stderr_log = (tmp_path / "x0xd_stderr.log").open("w", encoding="utf-8")
     proc = subprocess.Popen(
         [
             x0xd_bin,
@@ -82,8 +87,8 @@ async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
             "--no-port-mapping",
             "--skip-update-check",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=stdout_log,
+        stderr=stderr_log,
     )
 
     base_url = f"http://127.0.0.1:{api_port}"
@@ -100,7 +105,8 @@ async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
                 except Exception:
                     pass
                 await asyncio.sleep(0.25)
-            assert ready, f"x0xd failed to start: {proc.stderr.read().decode() if proc.stderr else ''}"
+            stderr_text = (tmp_path / "x0xd_stderr.log").read_text(encoding="utf-8", errors="replace")
+            assert ready, f"x0xd failed to start: {stderr_text}"
 
         token = (data_dir / "api-token").read_text(encoding="utf-8").strip()
         cfg = FaeConfig(
@@ -108,31 +114,40 @@ async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
             x0x_api_url=base_url,
             x0x_api_token=token,
             confirm_destructive=True,
+            supports_owner_rider_dm=False,
         )
         client = X0xClient(cfg)
         ex = X0xToolExecutor(client, cfg)
 
-        # Area 1: identity & node status
+        # Area 1: identity, node status & constitution
         health = await ex.execute("x0x_node_status", {"action": "health"})
         assert health["status"] in ("ok", "healthy")
+        status = await ex.execute("x0x_node_status", {"action": "status"})
+        assert status.get("ok") is True or "uptime_secs" in status
+        const_json = await ex.execute("x0x_node_status", {"action": "constitution"})
+        assert "error" not in const_json
         agent = await ex.execute("x0x_identity", {"action": "agent_info"})
         self_agent_id = agent["agent_id"]
         assert len(self_agent_id) == 64
         a2a = await ex.execute("x0x_identity", {"action": "a2a_card"})
         assert "name" in a2a
 
-        # Area 2: contacts/trust (add & trust a peer id)
+        # Area 2: contacts/trust (add, list & dry-run prune on 0.64)
         peer_id = "ab" * 32
         added_contact = await ex.execute("x0x_contacts_and_trust", {"action": "add", "agent_id": peer_id, "trust_level": "known", "label": "qa-peer"})
-        assert "error" not in added_contact
+        assert added_contact.get("ok") is True or "error" not in added_contact
         contacts = await ex.execute("x0x_contacts_and_trust", {"action": "list"})
-        assert "contacts" in contacts or isinstance(contacts, list)
+        contact_list = contacts["contacts"] if isinstance(contacts, dict) else contacts
+        assert any(c.get("agent_id") == peer_id for c in contact_list)
+        if "0.64" in ver_out:
+            pruned = await ex.execute("x0x_contacts_and_trust", {"action": "prune", "dry_run": True})
+            assert "error" not in pruned
 
         # Area 3: KV / Fae diary
         ev_res = await ex.execute("fae_diary", {"action": "add_event", "title": "0.63 Gate Check", "start_iso": "2026-12-14T10:00:00Z"})
         assert ev_res["event"]["title"] == "0.63 Gate Check"
         ev_list = await ex.execute("fae_diary", {"action": "list_events", "date_filter": "2026-12-14"})
-        assert len(ev_list["events"]) >= 1
+        assert any(ev.get("title") == "0.63 Gate Check" for ev in ev_list["events"])
 
         # Area 4: task lists
         tl = await ex.execute("x0x_tasks", {"action": "create_list", "name": "live-063-tasks", "topic": "live.tasks.063"})
@@ -140,22 +155,42 @@ async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
         assert list_id
         task_added = await ex.execute("x0x_tasks", {"action": "add_task", "list_id": list_id, "title": "Verify cross-area flow"})
         assert "error" not in task_added
+        tasks = await ex.execute("x0x_tasks", {"action": "show_tasks", "list_id": list_id})
+        task_rows = tasks["tasks"] if isinstance(tasks, dict) else tasks
+        assert any(t.get("title") == "Verify cross-area flow" for t in task_rows)
 
-        # Area 5: groups/named groups + riders/harnesses + DMs + websocket + history
+        # Area 5: groups/named groups (secure_encrypt + decrypt roundtrip) + discovery
         grp = await ex.execute("x0x_named_groups", {"action": "create", "name": "live-063-circle", "preset": "private_secure"})
         gid = grp.get("group_id") or grp.get("id")
         assert gid
-        sent = await ex.execute("x0x_named_groups", {"action": "secure_encrypt", "group_id": gid, "body": "Cross-area check green"})
-        assert "error" not in sent
+        enc = await ex.execute("x0x_named_groups", {"action": "secure_encrypt", "group_id": gid, "body": "Cross-area check green"})
+        assert "ciphertext_b64" in enc, enc
+        dec_args = {"action": "secure_decrypt", "group_id": gid, "ciphertext": enc["ciphertext_b64"]}
+        if "nonce_b64" in enc:
+            dec_args["nonce_b64"] = enc["nonce_b64"]
+        if "secret_epoch" in enc:
+            dec_args["secret_epoch"] = enc["secret_epoch"]
+        dec = await ex.execute("x0x_named_groups", dec_args)
+        assert "payload_b64" in dec or "error" not in dec
+        disc = await ex.execute("x0x_named_groups", {"action": "discover", "tag": "fae"})
+        assert "error" not in disc
 
+        # Area 6: riders/harnesses, bounded SSE streams, DMs (fail-closed #2469), websocket & history
         riders = await ex.execute("x0x_harness_and_riders", {"action": "riders_list"})
-        assert "error" not in riders
+        assert "riders" in riders or isinstance(riders, list)
         harnesses = await ex.execute("x0x_harness_and_riders", {"action": "harness_list"})
-        assert "error" not in harnesses
+        assert "harnesses" in harnesses or isinstance(harnesses, list)
+        sse_ev = await ex.execute("x0x_network_and_diagnostics", {"action": "events"})
+        assert sse_ev["ok"] is True
         conns = await ex.execute("x0x_direct_messaging", {"action": "connections"})
-        assert "error" not in conns
+        assert "connections" in conns or isinstance(conns, list)
+        dm_rider = await ex.execute(
+            "x0x_direct_messaging",
+            {"action": "send_to_rider", "agent_id": peer_id, "target_sub_agent_id": "cc" * 32, "payload": "UGluZw=="},
+        )
+        assert "error" in dm_rider
         ws_sess = await ex.execute("x0x_websocket", {"action": "sessions"})
-        assert "error" not in ws_sess
+        assert "sessions" in ws_sess or isinstance(ws_sess, list)
         hist_stats = await ex.execute("x0x_history", {"action": "stats"})
         assert "error" not in hist_stats
     finally:
@@ -166,3 +201,5 @@ async def test_live_cross_area_workflow_on_isolated_x0xd(tmp_path: Path):
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        stdout_log.close()
+        stderr_log.close()

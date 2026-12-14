@@ -12,7 +12,12 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
+import tempfile
+import tomllib
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -130,7 +135,7 @@ DAEMONLESS_CLI_PREFIXES: tuple[str, ...] = (
     "x0x purge",
 )
 
-# Companion CLI wrappers shipped for plugins/voice alongside x0x core CLI
+# Companion CLI wrapper specs (shipped outside core x0x CLI; never injected as native x0x CLI)
 COMPANION_CLI_COMMANDS: list[dict[str, Any]] = [
     {"cli": "x0x plugin install", "args": ["<NAME>", "--repo <REPO>", "--from-path <PATH>", "--skip-venv", "--model <ID>", "--adapter <PATH>"], "description": "Install an out-of-process x0x companion plugin such as fae", "plan_area": "ACP/harnesses", "daemonless": True},
     {"cli": "x0x plugin list", "args": ["--json"], "description": "List installed x0x plugins", "plan_area": "ACP/harnesses", "daemonless": True},
@@ -142,18 +147,41 @@ COMPANION_CLI_COMMANDS: list[dict[str, Any]] = [
     {"cli": "x0x fae", "args": ["start|stop|status"], "description": "Alias for x0x voice controlling the Fae assistant", "plan_area": "ACP/harnesses", "daemonless": True},
 ]
 
-# #2469 owner-to-rider DM specification (ensured in 0.63 surface even if upstream ref lags)
+# #2469 owner-to-rider DM specification (included ONLY when natively present in src/server/routes/direct.rs)
 OWNER_RIDER_DM_SPEC: dict[str, Any] = {
     "issue": "#2469",
-    "envelope_content_type": "application/x0x-owner-rider-dm+json",
-    "envelope_version": 1,
+    "envelope_prefix": "x0x-owner-rider-dm-v1\\0",
     "rest_endpoint": ("POST", "/direct/send"),
-    "body_field": "to_rider",
+    "body_field": "target_sub_agent_id",
     "cli_command": "x0x direct send --to-rider",
-    "cli_signature": "x0x direct send --to-rider <rider> <daemon> <msg>",
-    "description": "Send an owner-to-rider direct message wrapped in application/x0x-owner-rider-dm+json v1 envelope to a target rider on a destination daemon.",
+    "cli_signature": "x0x direct send --to-rider <target_sub_agent_id> <daemon> <msg>",
+    "description": "Send an owner-to-rider direct message wrapped by x0xd in the signed x0x-owner-rider-dm-v1 envelope to target_sub_agent_id.",
     "plan_area": "DMs",
 }
+
+
+@contextmanager
+def _checkout_ref_if_requested(x0x_repo: Path, git_ref: str | None) -> Iterator[Path]:
+    if not git_ref:
+        yield x0x_repo
+        return
+    with tempfile.TemporaryDirectory(prefix="x0x_ref_") as tmp:
+        wt_path = Path(tmp) / "repo"
+        subprocess.run(
+            ["git", "-C", str(x0x_repo), "worktree", "add", "--detach", str(wt_path), git_ref],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        try:
+            yield wt_path
+        finally:
+            subprocess.run(
+                ["git", "-C", str(x0x_repo), "worktree", "remove", "--force", str(wt_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
 
 
 def extract_path_params(path: str) -> list[str]:
@@ -762,17 +790,41 @@ FAE_SYNTHETIC_AND_NON_NATIVE_SURFACES: dict[str, Any] = {
         "implementation": "Multi-node cooperation across peer x0x-Fae assistants using x0x Named Groups (`/groups`), Direct Messages (`/direct/send`), Presence (`/presence/*`), Task Lists (`/task-lists`), KV Stores (`/stores`), and Harnesses (`/owner/harnesses`).",
         "operations": ["circle_status", "circle_broadcast", "delegate_task", "coordinate_meeting", "sync_diary"],
     },
+    "companion_cli": {
+        "native_x0x_endpoint": False,
+        "native_in_x0x_cli": False,
+        "plan_area": "ACP/harnesses",
+        "notes": "Non-native companion sidecar wrapper specs (x0x plugin / voice / fae); not shipped in core x0x CLI 0.63/0.64.",
+        "commands": [c["cli"] for c in COMPANION_CLI_COMMANDS],
+    },
 }
 
 
-def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_extensions: bool = True) -> dict[str, Any]:
+def extract_manifest(
+    x0x_repo: Path,
+    release: str | None = None,
+    git_ref: str | None = None,
+) -> dict[str, Any]:
+    with _checkout_ref_if_requested(x0x_repo, git_ref) as repo_root:
+        return _extract_manifest_from_dir(repo_root, release=release, git_ref=git_ref)
+
+
+def _extract_manifest_from_dir(
+    x0x_repo: Path,
+    release: str | None = None,
+    git_ref: str | None = None,
+) -> dict[str, Any]:
     api_manifest_path = x0x_repo / "docs" / "design" / "api-manifest.json"
     raw = json.loads(api_manifest_path.read_text(encoding="utf-8"))
     endpoints_raw = raw["endpoints"]
 
     cargo_toml = (x0x_repo / "Cargo.toml").read_text(encoding="utf-8")
-    ver_match = re.search(r'\[workspace\.package\]\s*version\s*=\s*"([^"]+)"', cargo_toml)
-    cargo_version = ver_match.group(1) if ver_match else "unknown"
+    cargo_data = tomllib.loads(cargo_toml)
+    cargo_version = str(
+        cargo_data.get("workspace", {}).get("package", {}).get("version")
+        or cargo_data.get("package", {}).get("version")
+        or "unknown"
+    )
     x0x_version = release or cargo_version
 
     router_routes = parse_router_routes(x0x_repo)
@@ -780,9 +832,9 @@ def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_ext
     router_only = sorted(router_routes - manifest_route_pairs)
     manifest_only = sorted(manifest_route_pairs - router_routes)
 
-    # Check if #2469 (`to_rider` / owner-rider-dm) is present natively in the checkout
+    # Check if #2469 (`target_sub_agent_id` / owner-rider-dm) is present natively in the checkout
     direct_rs = (x0x_repo / "src" / "server" / "routes" / "direct.rs").read_text(encoding="utf-8")
-    has_native_2469 = "to_rider" in direct_rs or "owner-rider-dm" in direct_rs
+    has_native_2469 = "target_sub_agent_id" in direct_rs and "owner-rider-dm" in direct_rs
 
     rest_endpoints: list[dict[str, Any]] = []
     categories: dict[str, int] = {}
@@ -810,18 +862,18 @@ def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_ext
             else:
                 optional_params.append(entry)
 
-        # #2469 owner-to-rider DM enrichment on POST /direct/send
+        # #2469 owner-to-rider DM enrichment ONLY when present natively in direct.rs
         extensions: dict[str, Any] = {}
-        if ep["method"] == "POST" and ep["path"] == "/direct/send" and (include_063_extensions or has_native_2469):
-            if "to_rider" not in {d["name"] for d in req_details}:
-                req_details.append({"name": "to_rider", "in": "body", "required": False, "cli": "--to-rider"})
-                optional_params.append({"name": "to_rider", "in": "body", "required": False, "cli": "--to-rider"})
+        if ep["method"] == "POST" and ep["path"] == "/direct/send" and has_native_2469:
+            if "target_sub_agent_id" not in {d["name"] for d in req_details}:
+                req_details.append({"name": "target_sub_agent_id", "in": "body", "required": False, "cli": "--to-rider"})
+                optional_params.append({"name": "target_sub_agent_id", "in": "body", "required": False, "cli": "--to-rider"})
             extensions["owner_rider_dm"] = {
                 "issue": "#2469",
-                "envelope_content_type": "application/x0x-owner-rider-dm+json",
-                "envelope_version": 1,
-                "cli": "x0x direct send --to-rider <rider> <daemon> <msg>",
-                "native_in_repo": has_native_2469,
+                "envelope_prefix": OWNER_RIDER_DM_SPEC["envelope_prefix"],
+                "body_field": "target_sub_agent_id",
+                "cli": OWNER_RIDER_DM_SPEC["cli_signature"],
+                "native_in_repo": True,
             }
 
         plan_area = classify_endpoint_plan_area(ep["method"], ep["path"], cat)
@@ -869,26 +921,19 @@ def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_ext
     cli_subcommands = parse_cli_subcommands(x0x_repo)
     existing_clis = {c["cli"] for c in cli_subcommands}
 
-    # Include companion CLI commands (plugin/voice/fae) if not present in x0x.rs
-    for comp in COMPANION_CLI_COMMANDS:
-        if comp["cli"] not in existing_clis:
-            cli_subcommands.append({**comp, "source": "companion_plugin"})
-            existing_clis.add(comp["cli"])
-
-    # Include #2469 explicit CLI entry
-    if (include_063_extensions or has_native_2469) and OWNER_RIDER_DM_SPEC["cli_command"] not in existing_clis:
+    # Include #2469 CLI entry ONLY when natively present in direct.rs
+    if has_native_2469 and OWNER_RIDER_DM_SPEC["cli_command"] not in existing_clis:
         cli_subcommands.append({
             "cli": OWNER_RIDER_DM_SPEC["cli_command"],
             "signature": OWNER_RIDER_DM_SPEC["cli_signature"],
-            "args": ["to_rider", "daemon_agent_id", "message"],
+            "args": ["target_sub_agent_id", "daemon_agent_id", "message"],
             "description": OWNER_RIDER_DM_SPEC["description"],
             "plan_area": OWNER_RIDER_DM_SPEC["plan_area"],
             "daemonless": False,
             "issue": "#2469",
-            "envelope_content_type": OWNER_RIDER_DM_SPEC["envelope_content_type"],
-            "envelope_version": OWNER_RIDER_DM_SPEC["envelope_version"],
-            "native_in_repo": has_native_2469,
-            "source": "0.63_extension" if not has_native_2469 else "x0x.rs",
+            "envelope_prefix": OWNER_RIDER_DM_SPEC["envelope_prefix"],
+            "native_in_repo": True,
+            "source": "x0x.rs",
         })
 
     daemonless_cli_commands = [
@@ -914,10 +959,17 @@ def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_ext
     for surf in FAE_SYNTHETIC_AND_NON_NATIVE_SURFACES.values():
         area_counts[surf["plan_area"]] += 1
 
+    owner_rider_highlight = (
+        OWNER_RIDER_DM_SPEC | {"native_in_repo": True}
+        if has_native_2469
+        else {"issue": "#2469", "native_in_repo": False}
+    )
+
     return {
         "schema_version": "1.1.0",
         "x0x_version": x0x_version,
         "cargo_version": cargo_version,
+        "git_ref": git_ref,
         "rest_endpoint_count": len(rest_endpoints),
         "extra_mounted_route_count": len(extra_mounted_routes),
         "cli_subcommand_count": len(cli_subcommands),
@@ -933,8 +985,8 @@ def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_ext
             "router_only": [f"{m} {p}" for m, p in router_only],
             "manifest_only": [f"{m} {p}" for m, p in manifest_only],
         },
-        "release_063_highlights": {
-            "owner_rider_dm_2469": OWNER_RIDER_DM_SPEC | {"native_in_repo": has_native_2469},
+        "release_highlights": {
+            "owner_rider_dm_2469": owner_rider_highlight,
             "rider_apis_2516": [
                 f"{ep['method']} {ep['path']}"
                 for ep in rest_endpoints
@@ -961,11 +1013,12 @@ def extract_manifest(x0x_repo: Path, release: str | None = None, include_063_ext
 def main() -> None:
     parser = argparse.ArgumentParser(description="Extract complete x0x capability manifest")
     parser.add_argument("--x0x-repo", "--x0x-root", dest="x0x_repo", type=Path, default=DEFAULT_X0X_REPO)
-    parser.add_argument("--release", type=str, default=None, help="Override release label (e.g. 0.63)")
+    parser.add_argument("--release", type=str, default=None, help="Override release label (defaults to Cargo.toml version)")
+    parser.add_argument("--git-ref", type=str, default=None, help="Optional git tag/commit inside x0x_repo (e.g. v0.63.0, v0.64.0)")
     parser.add_argument("--out", type=Path, default=Path("schemas/x0x_capability_manifest.json"))
     args = parser.parse_args()
 
-    manifest = extract_manifest(args.x0x_repo, release=args.release)
+    manifest = extract_manifest(args.x0x_repo, release=args.release, git_ref=args.git_ref)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
