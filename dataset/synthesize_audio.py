@@ -162,7 +162,12 @@ def prepare_jobs(
             row_copy["aug_preset"] = preset
             out_rows.append(row_copy)
 
-            raw_cache_path = str(raw_test_cache_dir / f"{row_id}.wav") if split_name == "test" else None
+            raw_cache_path = None
+            if split_name == "test":
+                cache_tag = hashlib.sha256(
+                    f"{spk.speaker_id}:{raw_seed}:{row_copy['user_text']}".encode("utf-8")
+                ).hexdigest()[:12]
+                raw_cache_path = str(raw_test_cache_dir / f"{row_id}.{cache_tag}.wav")
             jobs.append({
                 "id": row_id,
                 "split": split_name,
@@ -199,7 +204,7 @@ def prepare_jobs(
                 "split": "stress_10db_codec",
                 "user_text": base_row["user_text"],
                 "audio_path": str(out_wav),
-                "raw_cache_path": str(raw_test_cache_dir / f"{base_id}.wav"),
+                "raw_cache_path": base_job["raw_cache_path"],
                 "require_raw_cache": True,
                 "speaker": dict(base_job["speaker"]),
                 "seed": aug_seed,

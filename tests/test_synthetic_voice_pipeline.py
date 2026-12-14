@@ -261,11 +261,38 @@ def test_multiprocess_stress_pairing_with_workers(tmp_path: Path):
     run_stats = synth.run_synthesis_jobs(jobs, prepared_rows=prepared_rows, workers=2)
     assert run_stats["total_utterances"] == 12
     for row in prepared_rows["test"]:
-        raw_cache = out_root / "audio" / "_raw_test_cache" / f"{row['id']}.wav"
-        assert raw_cache.exists() and raw_cache.stat().st_size > 1000
+        matches = list((out_root / "audio" / "_raw_test_cache").glob(f"{row['id']}.*.wav"))
+        assert len(matches) == 1 and matches[0].stat().st_size > 1000
     for s_row in prepared_rows["stress_10db_codec"]:
         assert s_row["aug_spec"]["snr_db"] == 10.0
         assert Path(s_row["audio_path"]).exists()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required for raw cache invalidation test")
+def test_raw_test_cache_keyed_by_speaker_on_catalogue_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(tts.WorkerTtsPool, "synthesize_raw_16k", _fake_synth_deterministic)
+    rows_by_split = {"test": _make_rows("test", 4)}
+    out_root = tmp_path / "rerun_ds"
+
+    cat1 = {"espeak_ng": tts.build_espeak_ng_speakers() or _mock_catalog()["espeak_ng"]}
+    plan1 = tts.partition_speakers_and_engines(cat1, held_out_engine="espeak_ng", speaker_holdout_frac=0.20, seed=42)
+    prep1, jobs1 = synth.prepare_jobs(rows_by_split, audio_dir=out_root / "audio", plan=plan1, seed=42)
+    synth.run_synthesis_jobs(jobs1, prepared_rows=prep1, workers=1)
+
+    # Re-run in the same out_root with a different speaker catalogue (piper_vctk held out)
+    cat2 = _mock_catalog()
+    plan2 = tts.partition_speakers_and_engines(cat2, held_out_engine="piper_vctk", speaker_holdout_frac=0.20, seed=42)
+    prep2, jobs2 = synth.prepare_jobs(rows_by_split, audio_dir=out_root / "audio", plan=plan2, seed=42)
+    synth.run_synthesis_jobs(jobs2, prepared_rows=prep2, workers=1)
+
+    test_jobs1 = {j["id"]: j["raw_cache_path"] for j in jobs1 if j["split"] == "test"}
+    test_jobs2 = {j["id"]: j["raw_cache_path"] for j in jobs2 if j["split"] == "test"}
+    stress_jobs2 = {j["id"]: j["raw_cache_path"] for j in jobs2 if j["split"] == "stress_10db_codec"}
+    for tid in test_jobs2:
+        if prep1["test"][int(tid.split("_")[1])]["speaker_id"] != prep2["test"][int(tid.split("_")[1])]["speaker_id"]:
+            assert test_jobs1[tid] != test_jobs2[tid]
+        assert stress_jobs2[f"stress_{tid}"] == test_jobs2[tid]
+        assert Path(test_jobs2[tid]).exists()
 
 
 def test_verifier_fails_when_plan_area_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

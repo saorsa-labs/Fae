@@ -195,8 +195,9 @@ def verify_dataset(
     unseen_speaker_test = sum(1 for r in test_rows if r["speaker_id"] not in train_val_speakers)
     held_out_engine_test = sum(1 for r in test_rows if r["tts_engine"] in held_out_engines_actual)
 
-    # Plan-area coverage on TEST ONLY (never passes when plan_area is missing)
+    # Plan-area coverage on TEST ONLY (never passes when plan_area is missing on any test row)
     area_test = Counter(r.get("plan_area", "") for r in test_rows if r.get("plan_area"))
+    missing_plan_area_test = sum(1 for r in test_rows if not r.get("plan_area"))
     areas_below_floor = {k: v for k, v in sorted(area_test.items()) if v < min_heldout_area_turns}
     weak_area_counts = {a: int(area_test.get(a, 0)) for a in BENCHMARK_WEAK_AREAS}
     weak_areas_below_floor = {a: c for a, c in weak_area_counts.items() if c < min_heldout_area_turns}
@@ -232,7 +233,12 @@ def verify_dataset(
         "stress_10db_codec_valid": stress_ok,
         "unseen_speaker_test_ge_min": unseen_speaker_test >= min_unseen_eval,
         "held_out_engine_test_ge_min": held_out_engine_test >= min_unseen_eval,
-        "heldout_plan_areas_ge_floor": len(area_test) > 0 and len(areas_below_floor) == 0 and len(weak_areas_below_floor) == 0,
+        "heldout_plan_areas_ge_floor": (
+            len(area_test) > 0
+            and missing_plan_area_test == 0
+            and len(areas_below_floor) == 0
+            and len(weak_areas_below_floor) == 0
+        ),
         "wav_integrity_ok": wav_integrity["bad_wavs"] == 0 and wav_integrity["checked_wavs"] > 0,
         "hf_dataset_saved": hf_exists,
     }
@@ -290,6 +296,7 @@ def verify_dataset(
             "noise_types": dict(sorted(noises.items())),
         },
         "test_plan_areas": dict(sorted(area_test.items())),
+        "missing_plan_area_test": missing_plan_area_test,
         "weak_area_test_counts": weak_area_counts,
         "areas_below_floor": areas_below_floor,
         "weak_areas_below_floor": weak_areas_below_floor,
