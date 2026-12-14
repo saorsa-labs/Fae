@@ -1163,7 +1163,7 @@ class MlxOmniEngine:
         thinker_token_iter: Iterator[int],
         max_talker_frames: int = 400,
         temperature: float = 0.0,
-    ) -> tuple[list[int], np.ndarray, float, float, float]:
+    ) -> tuple[list[int], np.ndarray, float, float, int, float]:
         """Step 2+3+5: Stream Talker overlapped with Thinker token 1->N + chunked Code2Wav."""
         from mlx_vlm.models.cache import KVCache
         from mlx_vlm.sample_utils import top_p_sampling
@@ -1313,7 +1313,7 @@ class MlxOmniEngine:
         history: list[dict[str, Any]] | None = None,
         precomputed_audio_features: mx.array | None = None,
         audio_encode_ms_override: float | None = None,
-        tool_response_override: list[dict[str, Any]] | None = None,
+        tool_response_override: list[str | dict[str, Any]] | None = None,
     ) -> Any:
         """Execute a full Thinker -> (<tool_call> gate) -> Talker -> Code2Wav turn with telemetry."""
         from bridge.omni_engine import TurnResult

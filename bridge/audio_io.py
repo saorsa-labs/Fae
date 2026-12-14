@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 import math
-import struct
 import threading
 import wave
 from dataclasses import dataclass
