@@ -54,13 +54,24 @@ def _synth_and_augment_one(job: dict[str, Any]) -> dict[str, Any]:
 
     out_wav = Path(job["audio_path"])
     meta_path = out_wav.with_suffix(".meta.json")
-    if out_wav.exists() and out_wav.stat().st_size > 1000 and meta_path.exists():
-        return json.loads(meta_path.read_text(encoding="utf-8"))
-
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
     speaker = SpeakerSpec(**job["speaker"])
     seed = int(job["seed"])
+    raw_seed = int(job.get("raw_seed", seed))
 
+    if out_wav.exists() and out_wav.stat().st_size > 1000 and meta_path.exists():
+        try:
+            cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                cached_meta.get("speaker_id") == speaker.speaker_id
+                and cached_meta.get("aug_preset") == job["aug_preset"]
+                and cached_meta.get("seed") == seed
+                and cached_meta.get("raw_seed") == raw_seed
+            ):
+                return cached_meta
+        except Exception:
+            pass
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
     raw_cache_wav = Path(job["raw_cache_path"]) if job.get("raw_cache_path") else None
     if raw_cache_wav and raw_cache_wav.exists() and raw_cache_wav.stat().st_size > 1000:
         raw_wav, raw_sr = sf.read(str(raw_cache_wav), dtype="float32")
@@ -69,12 +80,20 @@ def _synth_and_augment_one(job: dict[str, Any]) -> dict[str, Any]:
 
             raw_wav = _resample_to_16k(raw_wav, raw_sr)
     else:
-        raw_wav = _WORKER_TTS.synthesize_raw_16k(job["user_text"], speaker=speaker, seed=seed)
+        if job.get("require_raw_cache"):
+            raise FileNotFoundError(
+                f"Paired raw test recording missing for stress job {job['id']}: {raw_cache_wav}"
+            )
+        raw_wav = _WORKER_TTS.synthesize_raw_16k(job["user_text"], speaker=speaker, seed=raw_seed)
         if len(raw_wav) < 320:
-            raw_wav = np.zeros(TARGET_SR // 2, dtype=np.float32)
+            raise RuntimeError(
+                f"TTS synthesis produced <320 samples ({len(raw_wav)}) for {job['id']} ({speaker.speaker_id})"
+            )
         if raw_cache_wav is not None:
             raw_cache_wav.parent.mkdir(parents=True, exist_ok=True)
-            sf.write(str(raw_cache_wav), np.clip(raw_wav, -0.98, 0.98), TARGET_SR, subtype="PCM_16")
+            tmp_cache = raw_cache_wav.with_name(f".{raw_cache_wav.name}.{os.getpid()}.tmp.wav")
+            sf.write(str(tmp_cache), np.clip(raw_wav, -0.98, 0.98), TARGET_SR, subtype="PCM_16")
+            os.replace(tmp_cache, raw_cache_wav)
 
     aug_wav, aug_spec = augment_audio(
         raw_wav,
@@ -82,13 +101,17 @@ def _synth_and_augment_one(job: dict[str, Any]) -> dict[str, Any]:
         sr=TARGET_SR,
         preset=job["aug_preset"],
     )
-    sf.write(str(out_wav), aug_wav, TARGET_SR, subtype="PCM_16")
+    tmp_out = out_wav.with_name(f".{out_wav.name}.{os.getpid()}.tmp.wav")
+    sf.write(str(tmp_out), aug_wav, TARGET_SR, subtype="PCM_16")
+    os.replace(tmp_out, out_wav)
 
     result = {
         "id": job["id"],
         "split": job["split"],
         "audio_path": str(out_wav),
         "duration_s": round(len(aug_wav) / TARGET_SR, 3),
+        "seed": seed,
+        "raw_seed": raw_seed,
         "tts_engine": speaker.engine,
         "tts_engine_family": speaker.engine_family,
         "speaker_id": speaker.speaker_id,
@@ -98,7 +121,9 @@ def _synth_and_augment_one(job: dict[str, Any]) -> dict[str, Any]:
         "aug_preset": job["aug_preset"],
         "aug_spec": aug_spec.to_dict(),
     }
-    meta_path.write_text(json.dumps(result) + "\n", encoding="utf-8")
+    tmp_meta = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
+    tmp_meta.write_text(json.dumps(result) + "\n", encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
     return result
 
 
@@ -144,8 +169,10 @@ def prepare_jobs(
                 "user_text": row_copy["user_text"],
                 "audio_path": str(out_wav),
                 "raw_cache_path": raw_cache_path,
+                "require_raw_cache": False,
                 "speaker": spk.to_dict(),
                 "seed": raw_seed,
+                "raw_seed": raw_seed,
                 "aug_preset": preset,
                 "is_held_out_engine": spk.engine == plan.held_out_engine,
                 "is_held_out_speaker": spk.speaker_id in heldout_sids,
@@ -165,16 +192,18 @@ def prepare_jobs(
             s_row["audio_path"] = str(out_wav)
             stress_rows.append(s_row)
 
-            raw_seed = _deterministic_seed(f"{seed}:stress_10db_codec:{base_id}")
-            base_spk_dict = dict(test_jobs_by_id[base_id]["speaker"])
+            aug_seed = _deterministic_seed(f"{seed}:stress_10db_codec:{base_id}")
+            base_job = test_jobs_by_id[base_id]
             jobs.append({
                 "id": s_id,
                 "split": "stress_10db_codec",
                 "user_text": base_row["user_text"],
                 "audio_path": str(out_wav),
                 "raw_cache_path": str(raw_test_cache_dir / f"{base_id}.wav"),
-                "speaker": base_spk_dict,
-                "seed": raw_seed,
+                "require_raw_cache": True,
+                "speaker": dict(base_job["speaker"]),
+                "seed": aug_seed,
+                "raw_seed": int(base_job["raw_seed"]),
                 "aug_preset": "stress_10db_codec",
                 "is_held_out_engine": base_row["is_held_out_engine"],
                 "is_held_out_speaker": base_row["is_held_out_speaker"],
@@ -190,35 +219,44 @@ def run_synthesis_jobs(
     workers: int = 8,
     sherpa_threads: int = 2,
 ) -> dict[str, Any]:
-    """Execute synthesis + augmentation jobs in parallel and attach aug_spec metadata."""
+    """Execute primary synthesis first, then paired stress jobs using the cached test WAVs."""
     t0 = time.perf_counter()
     results_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    primary_jobs = [j for j in jobs if j["split"] != "stress_10db_codec"]
+    stress_jobs = [j for j in jobs if j["split"] == "stress_10db_codec"]
+    total = len(jobs)
 
     if workers <= 1:
         _init_worker(sherpa_threads)
-        for idx, job in enumerate(jobs, start=1):
-            res = _synth_and_augment_one(job)
-            results_by_key[(res["split"], res["id"])] = res
-            if idx % 200 == 0 or idx == len(jobs):
-                elapsed = max(0.01, time.perf_counter() - t0)
-                print(
-                    f"[synth] {idx}/{len(jobs)} wavs ({idx/elapsed:.2f} utt/s, elapsed {elapsed:.1f}s)",
-                    flush=True,
-                )
-    else:
-        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(sherpa_threads,)) as pool:
-            futs = [pool.submit(_synth_and_augment_one, j) for j in jobs]
-            done = 0
-            for fut in as_completed(futs):
-                res = fut.result()
+        done = 0
+        for batch in (primary_jobs, stress_jobs):
+            for job in batch:
+                res = _synth_and_augment_one(job)
                 results_by_key[(res["split"], res["id"])] = res
                 done += 1
-                if done % 250 == 0 or done == len(jobs):
+                if done % 200 == 0 or done == total:
                     elapsed = max(0.01, time.perf_counter() - t0)
                     print(
-                        f"[synth] {done}/{len(jobs)} wavs ({done/elapsed:.2f} utt/s, elapsed {elapsed:.1f}s)",
+                        f"[synth] {done}/{total} wavs ({done/elapsed:.2f} utt/s, elapsed {elapsed:.1f}s)",
                         flush=True,
                     )
+    else:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(sherpa_threads,)) as pool:
+            done = 0
+            for batch in (primary_jobs, stress_jobs):
+                if not batch:
+                    continue
+                futs = [pool.submit(_synth_and_augment_one, j) for j in batch]
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    results_by_key[(res["split"], res["id"])] = res
+                    done += 1
+                    if done % 250 == 0 or done == total:
+                        elapsed = max(0.01, time.perf_counter() - t0)
+                        print(
+                            f"[synth] {done}/{total} wavs ({done/elapsed:.2f} utt/s, elapsed {elapsed:.1f}s)",
+                            flush=True,
+                        )
 
     for split_name, rows in prepared_rows.items():
         for row in rows:

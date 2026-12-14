@@ -13,11 +13,55 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+# Explicit PLAN-v3 weak/core areas derived from BENCHMARKS.md and PLAN-v3.md
+PLAN_V3_AREAS: tuple[str, ...] = (
+    "identity",
+    "contacts/trust",
+    "names",
+    "DMs",
+    "groups/named groups",
+    "presence",
+    "KV",
+    "task lists",
+    "files",
+    "calls/GUI",
+    "riders",
+    "ACP/harnesses",
+    "ShareGrants",
+    "machines/exec",
+    "network/discovery",
+    "config/ACL",
+    "upgrade",
+    "history",
+    "websocket",
+    "AI gateway",
+    "MCP tools",
+    "multi-step",
+)
+
+BENCHMARK_WEAK_AREAS: tuple[str, ...] = (
+    "presence",
+    "KV",
+    "ShareGrants",
+    "DMs",
+    "calls/GUI",
+    "config/ACL",
+    "contacts/trust",
+    "identity",
+)
+
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _speaker_group(row: dict[str, Any]) -> str:
+    sid = str(row.get("speaker_id", ""))
+    if row.get("tts_engine") == "macos_say" and sid.startswith("macos_say:"):
+        return "macos_say:" + sid.split(":", 1)[1].split(" (", 1)[0].strip()
+    return sid
 
 
 def _check_wav_integrity(
@@ -81,12 +125,20 @@ def verify_dataset(
     val_rows = splits.get("val", [])
     test_rows = splits.get("test", [])
     stress_rows = splits.get("stress_10db_codec", [])
-    eval_rows = val_rows + test_rows
-    all_rows = train_rows + eval_rows + stress_rows
+    all_rows = train_rows + val_rows + test_rows + stress_rows
+
+    train_val_rows = train_rows + val_rows
+    test_eval_rows = test_rows + stress_rows
 
     train_speakers = {r["speaker_id"] for r in train_rows}
-    eval_speakers = {r["speaker_id"] for r in eval_rows + stress_rows}
-    speaker_overlap = sorted(train_speakers & eval_speakers)
+    val_speakers = {r["speaker_id"] for r in val_rows}
+    train_val_speakers = train_speakers | val_speakers
+    test_speakers = {r["speaker_id"] for r in test_eval_rows}
+    speaker_overlap = sorted(train_val_speakers & test_speakers)
+
+    train_val_groups = {_speaker_group(r) for r in train_val_rows}
+    test_groups = {_speaker_group(r) for r in test_eval_rows}
+    speaker_group_overlap = sorted(train_val_groups & test_groups)
 
     all_engines = sorted({r["tts_engine"] for r in all_rows})
     all_families = sorted({r["tts_engine_family"] for r in all_rows})
@@ -95,46 +147,66 @@ def verify_dataset(
 
     held_out_engine = manifest.get("held_out_engine", "")
     train_engines = sorted({r["tts_engine"] for r in train_rows})
-    eval_engines = sorted({r["tts_engine"] for r in eval_rows})
-    held_out_engines_actual = sorted(set(eval_engines) - set(train_engines))
-    if held_out_engine and held_out_engine not in held_out_engines_actual:
-        held_out_engine_ok = False
+    val_engines = sorted({r["tts_engine"] for r in val_rows})
+    test_engines = sorted({r["tts_engine"] for r in test_rows})
+    held_out_engines_actual = sorted(set(test_engines) - set(train_engines) - set(val_engines))
+
+    if held_out_engine:
+        held_out_engine_ok = (
+            held_out_engine in held_out_engines_actual
+            and held_out_engine not in train_engines
+            and held_out_engine not in val_engines
+        )
     else:
         held_out_engine_ok = len(held_out_engines_actual) >= 1
+
+    val_leakage_free = (
+        (held_out_engine not in val_engines if held_out_engine else True)
+        and val_speakers.isdisjoint(test_speakers)
+    )
 
     # Augmentation coverage across train + test
     aug_rows = train_rows + test_rows
     speeds = [float(r["aug_spec"]["speed"]) for r in aug_rows if r.get("aug_spec")]
     pitches = [float(r["aug_spec"]["pitch_semitones"]) for r in aug_rows if r.get("aug_spec")]
-    snrs = [float(r["aug_spec"]["snr_db"]) for r in aug_rows if r.get("aug_spec") and r["aug_spec"].get("snr_db") is not None]
+    snrs = [
+        float(r["aug_spec"]["snr_db"])
+        for r in aug_rows
+        if r.get("aug_spec") and r["aug_spec"].get("snr_db") is not None
+    ]
     rirs = [r for r in aug_rows if r.get("aug_spec") and r["aug_spec"].get("rir_rt60_s") is not None]
     mics = Counter(r["aug_spec"]["mic_profile"] for r in aug_rows if r.get("aug_spec") and r["aug_spec"].get("mic_profile"))
     codecs = Counter(r["aug_spec"]["codec"] for r in aug_rows if r.get("aug_spec") and r["aug_spec"].get("codec"))
     noises = Counter(r["aug_spec"]["noise_type"] for r in aug_rows if r.get("aug_spec") and r["aug_spec"].get("noise_type"))
 
-    # Stress split validation
+    # Stress split validation (safe against missing snr_db)
     stress_ok = (
         len(stress_rows) >= min_unseen_eval
         and all(r.get("aug_preset") == "stress_10db_codec" for r in stress_rows)
-        and all(abs(float(r["aug_spec"]["snr_db"]) - 10.0) < 1e-3 for r in stress_rows)
-        and all(r["aug_spec"].get("codec") in ("opus", "aac", "narrowband_8k") for r in stress_rows)
+        and all(
+            r.get("aug_spec", {}).get("snr_db") is not None
+            and abs(float(r["aug_spec"]["snr_db"]) - 10.0) < 1e-3
+            for r in stress_rows
+        )
+        and all(r.get("aug_spec", {}).get("codec") in ("opus", "aac", "narrowband_8k") for r in stress_rows)
     )
 
     # Unseen-speaker & held-out-engine counts on test
-    unseen_speaker_test = sum(1 for r in test_rows if r["speaker_id"] not in train_speakers)
+    unseen_speaker_test = sum(1 for r in test_rows if r["speaker_id"] not in train_val_speakers)
     held_out_engine_test = sum(1 for r in test_rows if r["tts_engine"] in held_out_engines_actual)
 
-    # Plan-area coverage across held-out (val + test) and test-only
-    area_heldout = Counter(r.get("plan_area", "") for r in eval_rows if r.get("plan_area"))
+    # Plan-area coverage on TEST ONLY (never passes when plan_area is missing)
     area_test = Counter(r.get("plan_area", "") for r in test_rows if r.get("plan_area"))
-    areas_below_floor = {k: v for k, v in sorted(area_heldout.items()) if v < min_heldout_area_turns}
+    areas_below_floor = {k: v for k, v in sorted(area_test.items()) if v < min_heldout_area_turns}
+    weak_area_counts = {a: int(area_test.get(a, 0)) for a in BENCHMARK_WEAK_AREAS}
+    weak_areas_below_floor = {a: c for a, c in weak_area_counts.items() if c < min_heldout_area_turns}
 
-    # Check speaker holdout per train engine
+    # Check speaker holdout per train engine (train vs test)
     per_engine_holdout: dict[str, dict[str, int]] = {}
     for eng in train_engines:
         trn_e = {r["speaker_id"] for r in train_rows if r["tts_engine"] == eng}
-        evl_e = {r["speaker_id"] for r in eval_rows if r["tts_engine"] == eng}
-        per_engine_holdout[eng] = {"train_speakers": len(trn_e), "heldout_speakers": len(evl_e)}
+        tst_e = {r["speaker_id"] for r in test_rows if r["tts_engine"] == eng}
+        per_engine_holdout[eng] = {"train_speakers": len(trn_e), "heldout_speakers": len(tst_e)}
 
     wav_integrity = _check_wav_integrity(all_rows, sample_limit=wav_sample_limit)
 
@@ -148,7 +220,8 @@ def verify_dataset(
         "distinct_speakers_ge_min": len(all_speakers) >= min_speakers,
         "distinct_accents_ge_min": len(all_accents) >= min_accents,
         "full_engine_held_out": held_out_engine_ok,
-        "zero_speaker_overlap": len(speaker_overlap) == 0,
+        "val_leakage_free": val_leakage_free,
+        "zero_speaker_overlap": len(speaker_overlap) == 0 and len(speaker_group_overlap) == 0,
         "per_train_engine_has_heldout_speakers": all(v["heldout_speakers"] >= 1 for v in per_engine_holdout.values()),
         "speed_range_covered": bool(speeds) and min(speeds) <= 0.85 and max(speeds) >= 1.20,
         "pitch_range_covered": bool(pitches) and min(pitches) <= -2.5 and max(pitches) >= 2.5,
@@ -159,7 +232,7 @@ def verify_dataset(
         "stress_10db_codec_valid": stress_ok,
         "unseen_speaker_test_ge_min": unseen_speaker_test >= min_unseen_eval,
         "held_out_engine_test_ge_min": held_out_engine_test >= min_unseen_eval,
-        "heldout_plan_areas_ge_floor": (len(area_heldout) > 0 and len(areas_below_floor) == 0) if area_heldout else True,
+        "heldout_plan_areas_ge_floor": len(area_test) > 0 and len(areas_below_floor) == 0 and len(weak_areas_below_floor) == 0,
         "wav_integrity_ok": wav_integrity["bad_wavs"] == 0 and wav_integrity["checked_wavs"] > 0,
         "hf_dataset_saved": hf_exists,
     }
@@ -167,6 +240,16 @@ def verify_dataset(
     all_passed = all(gates.values())
     return {
         "all_gates_passed": all_passed,
+        "thresholds": {
+            "min_train_count": min_train_count,
+            "min_engines": min_engines,
+            "min_engine_families": min_engine_families,
+            "min_speakers": min_speakers,
+            "min_accents": min_accents,
+            "min_unseen_eval": min_unseen_eval,
+            "min_heldout_area_turns": min_heldout_area_turns,
+            "wav_sample_limit": wav_sample_limit,
+        },
         "gates": gates,
         "counts": {
             "train": len(train_rows),
@@ -183,8 +266,10 @@ def verify_dataset(
             "held_out_engines": held_out_engines_actual,
             "total_speakers": len(all_speakers),
             "train_speakers": len(train_speakers),
-            "eval_speakers": len(eval_speakers),
+            "val_speakers": len(val_speakers),
+            "eval_speakers": len(test_speakers),
             "speaker_overlap": speaker_overlap,
+            "speaker_group_overlap": speaker_group_overlap,
             "per_engine_holdout": per_engine_holdout,
             "accents": all_accents,
             "engine_counts_by_split": {
@@ -204,9 +289,10 @@ def verify_dataset(
             "codecs": dict(sorted(codecs.items())),
             "noise_types": dict(sorted(noises.items())),
         },
-        "heldout_plan_areas": dict(sorted(area_heldout.items())),
-        "test_only_plan_areas": dict(sorted(area_test.items())),
+        "test_plan_areas": dict(sorted(area_test.items())),
+        "weak_area_test_counts": weak_area_counts,
         "areas_below_floor": areas_below_floor,
+        "weak_areas_below_floor": weak_areas_below_floor,
         "wav_integrity": wav_integrity,
     }
 

@@ -1,5 +1,15 @@
 {
   "all_gates_passed": false,
+  "thresholds": {
+    "min_train_count": 70,
+    "min_engines": 4,
+    "min_engine_families": 4,
+    "min_speakers": 60,
+    "min_accents": 6,
+    "min_unseen_eval": 20,
+    "min_heldout_area_turns": 1,
+    "wav_sample_limit": 500
+  },
   "gates": {
     "train_count_ge_min": true,
     "distinct_engines_ge_min": false,
@@ -7,6 +17,7 @@
     "distinct_speakers_ge_min": false,
     "distinct_accents_ge_min": true,
     "full_engine_held_out": true,
+    "val_leakage_free": true,
     "zero_speaker_overlap": true,
     "per_train_engine_has_heldout_speakers": true,
     "speed_range_covered": true,
@@ -18,7 +29,7 @@
     "stress_10db_codec_valid": true,
     "unseen_speaker_test_ge_min": true,
     "held_out_engine_test_ge_min": false,
-    "heldout_plan_areas_ge_floor": true,
+    "heldout_plan_areas_ge_floor": false,
     "wav_integrity_ok": true,
     "hf_dataset_saved": true
   },
@@ -47,8 +58,10 @@
     ],
     "total_speakers": 59,
     "train_speakers": 44,
+    "val_speakers": 0,
     "eval_speakers": 15,
     "speaker_overlap": [],
+    "speaker_group_overlap": [],
     "per_engine_holdout": {
       "kokoro": {
         "train_speakers": 22,
@@ -85,10 +98,10 @@
     },
     "accent_counts": {
       "en_AU": 1,
-      "en_GB": 41,
+      "en_GB": 39,
       "en_IE": 2,
       "en_IN": 7,
-      "en_US": 78,
+      "en_US": 80,
       "en_ZA": 1
     }
   },
@@ -107,9 +120,9 @@
       "smartphone": 12
     },
     "codecs": {
-      "aac": 14,
-      "narrowband_8k": 9,
-      "opus": 20
+      "aac": 19,
+      "narrowband_8k": 8,
+      "opus": 18
     },
     "noise_types": {
       "babble": 16,
@@ -119,7 +132,7 @@
       "white": 19
     }
   },
-  "heldout_plan_areas": {
+  "test_plan_areas": {
     "AI gateway": 1,
     "DMs": 1,
     "KV": 3,
@@ -132,26 +145,26 @@
     "network/discovery": 5,
     "presence": 1
   },
-  "test_only_plan_areas": {
-    "AI gateway": 1,
-    "DMs": 1,
+  "weak_area_test_counts": {
+    "presence": 1,
     "KV": 3,
     "ShareGrants": 1,
+    "DMs": 1,
     "calls/GUI": 1,
     "config/ACL": 2,
-    "groups/named groups": 5,
-    "history": 5,
-    "identity": 5,
-    "network/discovery": 5,
-    "presence": 1
+    "contacts/trust": 0,
+    "identity": 5
   },
   "areas_below_floor": {},
+  "weak_areas_below_floor": {
+    "contacts/trust": 0
+  },
   "wav_integrity": {
     "checked_wavs": 130,
     "bad_wavs": 0,
     "bad_examples": [],
-    "mean_duration_s": 3.6,
-    "min_duration_s": 0.17,
-    "max_duration_s": 6.611
+    "mean_duration_s": 3.617,
+    "min_duration_s": 1.988,
+    "max_duration_s": 6.406
   }
 }

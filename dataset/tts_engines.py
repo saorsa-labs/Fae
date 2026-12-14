@@ -58,7 +58,7 @@ EVAL_ENGINE_WEIGHTS: dict[str, float] = {
     "espeak_ng": 0.03,
 }
 
-# Curated non-novelty macOS English voice base names (excludes novelty effects like Albert/Zarvox/Whisper).
+# Curated built-in macOS English voice base names (includes MacinTalk & Eloquence; excludes novelty effects).
 CURATED_MACOS_BASE_NAMES: frozenset[str] = frozenset({
     "Aman",
     "Daniel",
@@ -319,13 +319,20 @@ def build_speaker_catalog(
     return catalog
 
 
+def speaker_group_key(spec: SpeakerSpec) -> str:
+    """Group locale variants of the same underlying voice so they stay on one side of holdout."""
+    if spec.engine == "macos_say":
+        return f"macos_say:{spec.voice_ref.split(' (', 1)[0].strip()}"
+    return spec.speaker_id
+
+
 def partition_speakers_and_engines(
     catalog: dict[str, list[SpeakerSpec]],
     held_out_engine: str = HELD_OUT_ENGINE,
     speaker_holdout_frac: float = 0.20,
     seed: int = 42,
 ) -> SplitSpeakerPlan:
-    """Hold out 1 full TTS engine + 20% of speakers from every remaining engine."""
+    """Hold out 1 full TTS engine + ~20% of voice groups from every remaining engine."""
     if held_out_engine not in catalog or not catalog[held_out_engine]:
         raise ValueError(f"Held-out engine {held_out_engine!r} is missing from catalog: {sorted(catalog)}")
 
@@ -336,54 +343,55 @@ def partition_speakers_and_engines(
     for engine, specs in sorted(catalog.items()):
         if engine == held_out_engine:
             continue
-        if len(specs) < 2:
-            raise ValueError(f"Train engine {engine!r} needs >=2 speakers to allow speaker holdout")
+        grouped_map: dict[str, list[SpeakerSpec]] = defaultdict(list)
+        for s in specs:
+            grouped_map[speaker_group_key(s)].append(s)
+        groups = [sorted(g, key=lambda x: x.speaker_id) for _, g in sorted(grouped_map.items())]
+        if len(groups) < 2:
+            raise ValueError(f"Train engine {engine!r} needs >=2 speaker groups to allow speaker holdout")
 
         target_holdout = max(1, int(round(len(specs) * speaker_holdout_frac)))
-        # Keep singleton accents in train so train retains full accent breadth; draw held-out from multi-speaker accents.
-        by_accent: dict[str, list[SpeakerSpec]] = defaultdict(list)
-        for s in specs:
-            by_accent[s.accent].append(s)
 
-        multi_pool: list[SpeakerSpec] = []
-        singleton_train: list[SpeakerSpec] = []
-        for accent, group in sorted(by_accent.items()):
-            g_copy = list(group)
-            rng.shuffle(g_copy)
-            if len(g_copy) == 1:
-                singleton_train.extend(g_copy)
+        # Keep singleton-accent groups in train so train retains full accent breadth.
+        accent_group_counts: dict[str, int] = defaultdict(int)
+        for g in groups:
+            for acc in {s.accent for s in g}:
+                accent_group_counts[acc] += 1
+
+        multi_groups: list[list[SpeakerSpec]] = []
+        trn: list[SpeakerSpec] = []
+        for g in groups:
+            g_accents = {s.accent for s in g}
+            if len(g_accents) == 1 and accent_group_counts[next(iter(g_accents))] == 1:
+                trn.extend(g)
             else:
-                multi_pool.extend(g_copy)
+                multi_groups.append(g)
 
-        if len(multi_pool) < target_holdout:
-            multi_pool = list(specs)
-            rng.shuffle(multi_pool)
-            singleton_train = []
+        if sum(len(g) for g in multi_groups) < target_holdout:
+            multi_groups = list(groups)
+            trn = []
 
-        # Stratified pick across multi-speaker accents
-        held: list[SpeakerSpec] = []
-        trn: list[SpeakerSpec] = list(singleton_train)
-        multi_by_accent: dict[str, list[SpeakerSpec]] = defaultdict(list)
-        for s in multi_pool:
-            multi_by_accent[s.accent].append(s)
+        rng.shuffle(multi_groups)
+        held_groups: list[list[SpeakerSpec]] = []
+        trn_groups: list[list[SpeakerSpec]] = []
+        held_count = 0
+        for g in multi_groups:
+            if held_count < target_holdout and (len(trn) + sum(len(x) for x in trn_groups) + len(multi_groups) - len(held_groups) > 1):
+                held_groups.append(g)
+                held_count += len(g)
+            else:
+                trn_groups.append(g)
 
-        remaining: list[SpeakerSpec] = []
-        for accent, group in sorted(multi_by_accent.items()):
-            n_take = max(1, int(round(len(group) * speaker_holdout_frac)))
-            # Never drain an accent completely when holding out
-            n_take = min(n_take, len(group) - 1)
-            held.extend(group[:n_take])
-            remaining.extend(group[n_take:])
+        # Guarantee at least one train group remains
+        if not trn and not trn_groups and len(held_groups) > 1:
+            trn_groups.append(held_groups.pop())
 
-        # Adjust exact count if rounding drifted
-        rng.shuffle(remaining)
-        while len(held) < target_holdout and remaining:
-            held.append(remaining.pop())
-        while len(held) > target_holdout and len(held) > 1:
-            remaining.append(held.pop())
-        trn.extend(remaining)
+        held = [s for g in held_groups for s in g]
+        for g in trn_groups:
+            trn.extend(g)
 
         assert {s.speaker_id for s in trn}.isdisjoint({s.speaker_id for s in held})
+        assert {speaker_group_key(s) for s in trn}.isdisjoint({speaker_group_key(s) for s in held})
         train_speakers[engine] = sorted(trn, key=lambda s: s.speaker_id)
         heldout_speakers[engine] = sorted(held, key=lambda s: s.speaker_id)
 
@@ -436,9 +444,14 @@ def assign_speakers_for_split(
     plan: SplitSpeakerPlan,
     seed: int = 42,
 ) -> list[SpeakerSpec]:
-    """Assign a SpeakerSpec to each utterance index in `split_name` respecting holdouts."""
+    """Assign a SpeakerSpec to each utterance index in `split_name` respecting holdouts.
+
+    `train` and `val` use train engines & train speakers only so checkpoint selection
+    never leaks held-out speakers or the held-out engine. `test` and `stress_10db_codec`
+    use the held-out pool (`held_out_engine` + 20% held-out speakers).
+    """
     rng = random.Random(f"{seed}:{split_name}")
-    if split_name == "train":
+    if split_name in ("train", "val"):
         pool_map = {k: v for k, v in plan.train_speakers.items() if v}
         weights = TRAIN_ENGINE_WEIGHTS
     else:
