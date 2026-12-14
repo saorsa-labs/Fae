@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthesize 16 kHz mono WAV audio inputs for all ChatML trajectories & save HF DatasetDict."""
+"""Multi-engine synthetic 16 kHz mono WAV pipeline, augmentation, holdout splits, and HF DatasetDict builder."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ import argparse
 import hashlib
 import json
 import os
-import subprocess
-import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -16,143 +15,254 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from dataset.audio_augment import TARGET_SR, augment_audio
+from dataset.tts_engines import (
+    HELD_OUT_ENGINE,
+    SpeakerSpec,
+    SplitSpeakerPlan,
+    WorkerTtsPool,
+    assign_speakers_for_split,
+    build_speaker_catalog,
+    partition_speakers_and_engines,
+)
 
-MACOS_VOICES = [
-    "Samantha",
-    "Daniel",
-    "Karen",
-    "Moira",
-    "Rishi",
-    "Tessa",
-    "Eddy (English (UK))",
-    "Reed (English (US))",
-]
-
-KOKORO_VOICES = [
-    "af_heart",
-    "af_bella",
-    "af_nicole",
-    "af_sarah",
-    "am_adam",
-    "am_michael",
-    "bf_emma",
-    "bm_george",
-]
+_WORKER_TTS: WorkerTtsPool | None = None
 
 
-def augment_audio(wav: np.ndarray, seed: int, sr: int = 16000) -> np.ndarray:
-    """Apply speaking-rate variation / light room noise augmentation (24-38 dB SNR)."""
-    rng = np.random.default_rng(seed)
-    wav = wav.astype(np.float32)
-    rms = float(np.sqrt(np.mean(wav**2))) if len(wav) > 0 else 0.0
-    if rms < 1e-5:
-        return wav
-    snr_db = float(rng.uniform(24.0, 38.0))
-    noise_rms = rms / (10.0 ** (snr_db / 20.0))
-    noise = rng.normal(0.0, noise_rms, size=len(wav)).astype(np.float32)
-    gain = float(rng.uniform(0.80, 1.05))
-    out = np.clip((wav + noise) * gain, -0.98, 0.98)
-    return out
+def _init_worker(sherpa_threads: int) -> None:
+    global _WORKER_TTS
+    _WORKER_TTS = WorkerTtsPool(sherpa_threads=sherpa_threads)
 
 
-def _synth_one_macos(args: tuple[str, str, str, int, Path]) -> str:
-    row_id, text, voice, rate_wpm, out_wav = args
-    if out_wav.exists() and out_wav.stat().st_size > 1000:
-        return str(out_wav)
+def _deterministic_seed(key: str) -> int:
+    return int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
+
+
+def _pick_aug_preset(split_name: str, row_id: str, raw_seed: int) -> str:
+    if split_name == "stress_10db_codec":
+        return "stress_10db_codec"
+    if split_name == "test":
+        return "standard"
+    # train and val: 90% full PLAN-v3 standard, 10% clean_light baseline
+    return "clean_light" if (raw_seed % 10 == 0) else "standard"
+
+
+def _synth_and_augment_one(job: dict[str, Any]) -> dict[str, Any]:
+    global _WORKER_TTS
+    if _WORKER_TTS is None:
+        _WORKER_TTS = WorkerTtsPool(sherpa_threads=2)
+
+    out_wav = Path(job["audio_path"])
+    meta_path = out_wav.with_suffix(".meta.json")
+    if out_wav.exists() and out_wav.stat().st_size > 1000 and meta_path.exists():
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(suffix=".aiff", delete=True) as tmp:
-        subprocess.run(
-            ["say", "-v", voice, "-r", str(rate_wpm), "-o", tmp.name, text],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        raw_wav_tmp = tmp.name + ".wav"
-        subprocess.run(
-            ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", tmp.name, raw_wav_tmp],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        data, sr = sf.read(raw_wav_tmp, dtype="float32")
-        Path(raw_wav_tmp).unlink(missing_ok=True)
-    seed = int(hashlib.sha256(row_id.encode()).hexdigest()[:8], 16)
-    aug = augment_audio(data, seed=seed, sr=sr)
-    sf.write(str(out_wav), aug, 16000, subtype="PCM_16")
-    return str(out_wav)
+    speaker = SpeakerSpec(**job["speaker"])
+    seed = int(job["seed"])
+
+    raw_cache_wav = Path(job["raw_cache_path"]) if job.get("raw_cache_path") else None
+    if raw_cache_wav and raw_cache_wav.exists() and raw_cache_wav.stat().st_size > 1000:
+        raw_wav, raw_sr = sf.read(str(raw_cache_wav), dtype="float32")
+        if raw_sr != TARGET_SR:
+            from dataset.tts_engines import _resample_to_16k
+
+            raw_wav = _resample_to_16k(raw_wav, raw_sr)
+    else:
+        raw_wav = _WORKER_TTS.synthesize_raw_16k(job["user_text"], speaker=speaker, seed=seed)
+        if len(raw_wav) < 320:
+            raw_wav = np.zeros(TARGET_SR // 2, dtype=np.float32)
+        if raw_cache_wav is not None:
+            raw_cache_wav.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(raw_cache_wav), np.clip(raw_wav, -0.98, 0.98), TARGET_SR, subtype="PCM_16")
+
+    aug_wav, aug_spec = augment_audio(
+        raw_wav,
+        seed=seed ^ 0xA5A5A5A5,
+        sr=TARGET_SR,
+        preset=job["aug_preset"],
+    )
+    sf.write(str(out_wav), aug_wav, TARGET_SR, subtype="PCM_16")
+
+    result = {
+        "id": job["id"],
+        "split": job["split"],
+        "audio_path": str(out_wav),
+        "duration_s": round(len(aug_wav) / TARGET_SR, 3),
+        "tts_engine": speaker.engine,
+        "tts_engine_family": speaker.engine_family,
+        "speaker_id": speaker.speaker_id,
+        "accent": speaker.accent,
+        "is_held_out_engine": bool(job["is_held_out_engine"]),
+        "is_held_out_speaker": bool(job["is_held_out_speaker"]),
+        "aug_preset": job["aug_preset"],
+        "aug_spec": aug_spec.to_dict(),
+    }
+    meta_path.write_text(json.dumps(result) + "\n", encoding="utf-8")
+    return result
 
 
-_WORKER_PIPELINES: dict[str, Any] | None = None
+def prepare_jobs(
+    rows_by_split: dict[str, list[dict[str, Any]]],
+    audio_dir: Path,
+    plan: SplitSpeakerPlan,
+    seed: int = 42,
+    include_stress_split: bool = True,
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Attach speaker, engine, and augmentation specs to every row across all splits."""
+    prepared_rows: dict[str, list[dict[str, Any]]] = {}
+    jobs: list[dict[str, Any]] = []
+    heldout_sids = plan.all_heldout_speaker_ids()
+
+    raw_test_cache_dir = audio_dir / "_raw_test_cache"
+
+    for split_name, rows in rows_by_split.items():
+        speakers = assign_speakers_for_split(split_name, len(rows), plan=plan, seed=seed)
+        out_rows: list[dict[str, Any]] = []
+        for idx, (row, spk) in enumerate(zip(rows, speakers)):
+            row_copy = dict(row)
+            row_id = str(row_copy.get("id") or f"{split_name}_{idx:05d}")
+            row_copy["id"] = row_id
+            out_wav = audio_dir / split_name / f"{row_id}.wav"
+            raw_seed = _deterministic_seed(f"{seed}:{split_name}:{row_id}")
+            preset = _pick_aug_preset(split_name, row_id, raw_seed)
+
+            row_copy["audio_path"] = str(out_wav)
+            row_copy["tts_engine"] = spk.engine
+            row_copy["tts_engine_family"] = spk.engine_family
+            row_copy["speaker_id"] = spk.speaker_id
+            row_copy["accent"] = spk.accent
+            row_copy["is_held_out_engine"] = spk.engine == plan.held_out_engine
+            row_copy["is_held_out_speaker"] = spk.speaker_id in heldout_sids
+            row_copy["aug_preset"] = preset
+            out_rows.append(row_copy)
+
+            raw_cache_path = str(raw_test_cache_dir / f"{row_id}.wav") if split_name == "test" else None
+            jobs.append({
+                "id": row_id,
+                "split": split_name,
+                "user_text": row_copy["user_text"],
+                "audio_path": str(out_wav),
+                "raw_cache_path": raw_cache_path,
+                "speaker": spk.to_dict(),
+                "seed": raw_seed,
+                "aug_preset": preset,
+                "is_held_out_engine": spk.engine == plan.held_out_engine,
+                "is_held_out_speaker": spk.speaker_id in heldout_sids,
+            })
+        prepared_rows[split_name] = out_rows
+
+    if include_stress_split and "test" in prepared_rows:
+        test_jobs_by_id = {j["id"]: j for j in jobs if j["split"] == "test"}
+        stress_rows: list[dict[str, Any]] = []
+        for base_row in prepared_rows["test"]:
+            s_row = dict(base_row)
+            base_id = base_row["id"]
+            s_id = f"stress_{base_id}"
+            s_row["id"] = s_id
+            s_row["aug_preset"] = "stress_10db_codec"
+            out_wav = audio_dir / "stress_10db_codec" / f"{s_id}.wav"
+            s_row["audio_path"] = str(out_wav)
+            stress_rows.append(s_row)
+
+            raw_seed = _deterministic_seed(f"{seed}:stress_10db_codec:{base_id}")
+            base_spk_dict = dict(test_jobs_by_id[base_id]["speaker"])
+            jobs.append({
+                "id": s_id,
+                "split": "stress_10db_codec",
+                "user_text": base_row["user_text"],
+                "audio_path": str(out_wav),
+                "raw_cache_path": str(raw_test_cache_dir / f"{base_id}.wav"),
+                "speaker": base_spk_dict,
+                "seed": raw_seed,
+                "aug_preset": "stress_10db_codec",
+                "is_held_out_engine": base_row["is_held_out_engine"],
+                "is_held_out_speaker": base_row["is_held_out_speaker"],
+            })
+        prepared_rows["stress_10db_codec"] = stress_rows
+
+    return prepared_rows, jobs
 
 
-def _init_kokoro_worker() -> None:
-    global _WORKER_PIPELINES
-    from kokoro import KPipeline
+def run_synthesis_jobs(
+    jobs: list[dict[str, Any]],
+    prepared_rows: dict[str, list[dict[str, Any]]],
+    workers: int = 8,
+    sherpa_threads: int = 2,
+) -> dict[str, Any]:
+    """Execute synthesis + augmentation jobs in parallel and attach aug_spec metadata."""
+    t0 = time.perf_counter()
+    results_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
-    _WORKER_PIPELINES = {
-        "a": KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M"),
-        "b": KPipeline(lang_code="b", repo_id="hexgrad/Kokoro-82M"),
+    if workers <= 1:
+        _init_worker(sherpa_threads)
+        for idx, job in enumerate(jobs, start=1):
+            res = _synth_and_augment_one(job)
+            results_by_key[(res["split"], res["id"])] = res
+            if idx % 200 == 0 or idx == len(jobs):
+                elapsed = max(0.01, time.perf_counter() - t0)
+                print(
+                    f"[synth] {idx}/{len(jobs)} wavs ({idx/elapsed:.2f} utt/s, elapsed {elapsed:.1f}s)",
+                    flush=True,
+                )
+    else:
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(sherpa_threads,)) as pool:
+            futs = [pool.submit(_synth_and_augment_one, j) for j in jobs]
+            done = 0
+            for fut in as_completed(futs):
+                res = fut.result()
+                results_by_key[(res["split"], res["id"])] = res
+                done += 1
+                if done % 250 == 0 or done == len(jobs):
+                    elapsed = max(0.01, time.perf_counter() - t0)
+                    print(
+                        f"[synth] {done}/{len(jobs)} wavs ({done/elapsed:.2f} utt/s, elapsed {elapsed:.1f}s)",
+                        flush=True,
+                    )
+
+    for split_name, rows in prepared_rows.items():
+        for row in rows:
+            res = results_by_key[(split_name, row["id"])]
+            row["duration_s"] = res["duration_s"]
+            row["aug_spec"] = res["aug_spec"]
+
+    elapsed = max(0.01, time.perf_counter() - t0)
+    return {
+        "total_utterances": len(jobs),
+        "elapsed_s": round(elapsed, 2),
+        "throughput_utt_per_s": round(len(jobs) / elapsed, 3),
     }
 
 
-def _synth_one_kokoro(job: tuple[str, str, str, float, str]) -> str:
-    row_id, text, voice, speed, out_wav_str = job
-    out_wav = Path(out_wav_str)
-    if out_wav.exists() and out_wav.stat().st_size > 1000:
-        return out_wav_str
-    assert _WORKER_PIPELINES is not None
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    lang = "b" if voice.startswith("b") else "a"
-    chunks = [audio for _, _, audio in _WORKER_PIPELINES[lang](text, voice=voice, speed=speed)]
-    wav24 = np.concatenate(chunks) if chunks else np.zeros(24000, dtype=np.float32)
-    target_len = max(1, int(len(wav24) * 16000 / 24000))
-    wav16 = np.interp(np.linspace(0, len(wav24) - 1, target_len), np.arange(len(wav24)), wav24).astype(np.float32)
-    seed = int(hashlib.sha256(row_id.encode()).hexdigest()[:8], 16)
-    sf.write(str(out_wav), augment_audio(wav16, seed=seed, sr=16000), 16000, subtype="PCM_16")
-    return out_wav_str
+def write_metadata_manifests(
+    prepared_rows: dict[str, list[dict[str, Any]]],
+    plan: SplitSpeakerPlan,
+    out_root: Path,
+    run_stats: dict[str, Any],
+) -> None:
+    """Persist per-split JSONL metadata and holdout plan summary."""
+    meta_dir = out_root / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    for split_name, rows in prepared_rows.items():
+        out_jsonl = meta_dir / f"{split_name}.jsonl"
+        with out_jsonl.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
 
-
-def synthesize_with_kokoro(rows_by_split: dict[str, list[dict[str, Any]]], audio_dir: Path, workers: int = 6) -> None:
-    jobs: list[tuple[str, str, str, float, str]] = []
-    for split, rows in rows_by_split.items():
-        for idx, row in enumerate(rows):
-            out_wav = audio_dir / split / f"{row['id']}.wav"
-            row["audio_path"] = str(out_wav)
-            voice = KOKORO_VOICES[idx % len(KOKORO_VOICES)]
-            speed = 0.90 + ((idx % 7) * 0.04)
-            jobs.append((row["id"], row["user_text"], voice, speed, str(out_wav)))
-
-    done = 0
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init_kokoro_worker) as pool:
-        futs = [pool.submit(_synth_one_kokoro, j) for j in jobs]
-        for f in as_completed(futs):
-            f.result()
-            done += 1
-            if done % 500 == 0 or done == len(jobs):
-                print(f"[kokoro] synthesized {done}/{len(jobs)} 16kHz mono wavs", flush=True)
-
-
-def synthesize_with_macos(rows_by_split: dict[str, list[dict[str, Any]]], audio_dir: Path, workers: int) -> None:
-    jobs = []
-    for split, rows in rows_by_split.items():
-        for idx, row in enumerate(rows):
-            out_wav = audio_dir / split / f"{row['id']}.wav"
-            row["audio_path"] = str(out_wav)
-            voice = MACOS_VOICES[idx % len(MACOS_VOICES)]
-            rate = 165 + ((idx % 6) * 12)  # 165..225 wpm (~0.88x..1.18x)
-            jobs.append((row["id"], row["user_text"], voice, rate, out_wav))
-
-    done = 0
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(_synth_one_macos, j) for j in jobs]
-        for f in as_completed(futs):
-            f.result()
-            done += 1
-            if done % 500 == 0 or done == len(jobs):
-                print(f"[tts] synthesized {done}/{len(jobs)} 16kHz mono wavs")
+    plan_doc = {
+        "held_out_engine": plan.held_out_engine,
+        "speaker_holdout_frac": plan.speaker_holdout_frac,
+        "train_speaker_counts": {k: len(v) for k, v in sorted(plan.train_speakers.items())},
+        "heldout_speaker_counts": {k: len(v) for k, v in sorted(plan.heldout_speakers.items())},
+        "train_speakers": sorted(plan.all_train_speaker_ids()),
+        "heldout_speakers": sorted(plan.all_heldout_speaker_ids()),
+        "run_stats": run_stats,
+    }
+    (meta_dir / "synthesis_manifest.json").write_text(json.dumps(plan_doc, indent=2) + "\n", encoding="utf-8")
 
 
 def build_hf_dataset_dict(rows_by_split: dict[str, list[dict[str, Any]]], out_dataset_dir: Path) -> None:
+    """Save 16 kHz mono audio + ChatML trajectories + provenance as an HF DatasetDict."""
     from datasets import Audio, Dataset, DatasetDict
 
     ds_dict: dict[str, Dataset] = {}
@@ -162,10 +272,15 @@ def build_hf_dataset_dict(rows_by_split: dict[str, list[dict[str, Any]]], out_da
             msgs = []
             for m in r["messages"]:
                 if m["role"] == "user":
-                    msgs.append(json.dumps({
-                        "role": "user",
-                        "content": [{"type": "audio", "audio": r["audio_path"]}, {"type": "text", "text": r["user_text"]}],
-                    }))
+                    msgs.append(
+                        json.dumps({
+                            "role": "user",
+                            "content": [
+                                {"type": "audio", "audio": r["audio_path"]},
+                                {"type": "text", "text": r["user_text"]},
+                            ],
+                        })
+                    )
                 else:
                     msgs.append(json.dumps(m))
             records.append({
@@ -173,49 +288,107 @@ def build_hf_dataset_dict(rows_by_split: dict[str, list[dict[str, Any]]], out_da
                 "audio": r["audio_path"],
                 "messages": msgs,
                 "user_text": r["user_text"],
-                "category": r["category"],
-                "difficulty": r["difficulty"],
+                "category": r.get("category", ""),
+                "plan_area": r.get("plan_area", ""),
+                "difficulty": r.get("difficulty", ""),
                 "expected_tool_calls": json.dumps(r["expected_tool_calls"]),
                 "spoken_reply": r["spoken_reply"],
+                "tts_engine": r["tts_engine"],
+                "tts_engine_family": r["tts_engine_family"],
+                "speaker_id": r["speaker_id"],
+                "accent": r["accent"],
+                "is_held_out_engine": bool(r["is_held_out_engine"]),
+                "is_held_out_speaker": bool(r["is_held_out_speaker"]),
+                "aug_preset": r["aug_preset"],
+                "aug_spec": json.dumps(r["aug_spec"]),
             })
-        ds = Dataset.from_list(records).cast_column("audio", Audio(sampling_rate=16000))
+        ds = Dataset.from_list(records).cast_column("audio", Audio(sampling_rate=TARGET_SR))
         ds_dict[split] = ds
 
     dd = DatasetDict(ds_dict)
     out_dataset_dir.parent.mkdir(parents=True, exist_ok=True)
     dd.save_to_disk(str(out_dataset_dir))
-    print(f"Saved Hugging Face DatasetDict to {out_dataset_dir}: { {k: len(v) for k, v in dd.items()} }")
+    print(f"Saved Hugging Face DatasetDict to {out_dataset_dir}: { {k: len(v) for k, v in dd.items()} }", flush=True)
+
+
+def _load_trajectories(traj_dir: Path, splits: tuple[str, ...]) -> dict[str, list[dict[str, Any]]]:
+    rows_by_split: dict[str, list[dict[str, Any]]] = {}
+    for split in splits:
+        p = traj_dir / f"{split}.jsonl"
+        if p.exists():
+            rows_by_split[split] = [
+                json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+    return rows_by_split
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Synthesize 16kHz mono audio & build HF DatasetDict")
+    parser = argparse.ArgumentParser(description="Multi-engine synthetic voice pipeline for x0x-Fae")
     parser.add_argument("--traj-dir", type=Path, default=Path("data/trajectories"))
-    parser.add_argument("--audio-dir", type=Path, default=Path("data/audio"))
-    parser.add_argument("--dataset-dir", type=Path, default=Path("data/x0x_fae_voice_dataset"))
-    parser.add_argument("--tts-backend", choices=["auto", "kokoro", "macos"], default="auto")
-    parser.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 8))
+    parser.add_argument("--out-dir", type=Path, default=Path("data/r3_voice_dataset"))
+    parser.add_argument("--audio-dir", type=Path, default=None)
+    parser.add_argument("--dataset-dir", type=Path, default=None)
+    parser.add_argument("--held-out-engine", default=HELD_OUT_ENGINE)
+    parser.add_argument("--speaker-holdout-frac", type=float, default=0.20)
+    parser.add_argument("--piper-libritts-speakers", type=int, default=120)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--workers", type=int, default=min(10, os.cpu_count() or 8))
+    parser.add_argument("--sherpa-threads", type=int, default=2)
+    parser.add_argument("--benchmark-n", type=int, default=0, help="If >0, synthesize only N utterances for throughput benchmark")
+    parser.add_argument("--skip-stress-split", action="store_true")
+    parser.add_argument("--skip-hf-dataset", action="store_true")
     args = parser.parse_args()
 
-    rows_by_split: dict[str, list[dict[str, Any]]] = {}
-    for split in ("train", "val", "test"):
-        p = args.traj_dir / f"{split}.jsonl"
-        rows_by_split[split] = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    audio_dir = args.audio_dir or (args.out_dir / "audio")
+    dataset_dir = args.dataset_dir or (args.out_dir / "hf_dataset")
 
-    backend = args.tts_backend
-    if backend == "auto":
-        try:
-            import kokoro  # noqa: F401
-            backend = "kokoro"
-        except Exception:
-            backend = "macos"
+    catalog = build_speaker_catalog(piper_libritts_max_speakers=args.piper_libritts_speakers)
+    plan = partition_speakers_and_engines(
+        catalog,
+        held_out_engine=args.held_out_engine,
+        speaker_holdout_frac=args.speaker_holdout_frac,
+        seed=args.seed,
+    )
+    print(
+        f"Discovered {len(catalog)} TTS engines, "
+        f"{sum(len(v) for v in catalog.values())} speakers; "
+        f"held-out engine={plan.held_out_engine}",
+        flush=True,
+    )
 
-    print(f"Using TTS backend: {backend}")
-    if backend == "kokoro":
-        synthesize_with_kokoro(rows_by_split, args.audio_dir, workers=min(6, args.workers))
-    else:
-        synthesize_with_macos(rows_by_split, args.audio_dir, workers=args.workers)
+    rows_by_split = _load_trajectories(args.traj_dir, ("train", "val", "test"))
+    if not rows_by_split:
+        raise FileNotFoundError(f"No trajectory JSONL files found in {args.traj_dir}")
 
-    build_hf_dataset_dict(rows_by_split, args.dataset_dir)
+    if args.benchmark_n > 0:
+        # Stratified sample from train + test so benchmark exercises all 5 engines + stress preset
+        n_train = max(1, int(round(args.benchmark_n * 0.7)))
+        n_test = max(1, args.benchmark_n - n_train)
+        rows_by_split = {
+            "train": rows_by_split.get("train", [])[:n_train],
+            "test": rows_by_split.get("test", [])[:n_test],
+        }
+
+    prepared_rows, jobs = prepare_jobs(
+        rows_by_split,
+        audio_dir=audio_dir,
+        plan=plan,
+        seed=args.seed,
+        include_stress_split=not args.skip_stress_split,
+    )
+    print(f"Prepared {len(jobs)} synthesis+augmentation jobs across {sorted(prepared_rows)}", flush=True)
+
+    run_stats = run_synthesis_jobs(
+        jobs,
+        prepared_rows=prepared_rows,
+        workers=args.workers,
+        sherpa_threads=args.sherpa_threads,
+    )
+    write_metadata_manifests(prepared_rows, plan=plan, out_root=args.out_dir, run_stats=run_stats)
+    print(f"Synthesis stats: {json.dumps(run_stats)}", flush=True)
+
+    if not args.skip_hf_dataset:
+        build_hf_dataset_dict(prepared_rows, dataset_dir)
 
 
 if __name__ == "__main__":

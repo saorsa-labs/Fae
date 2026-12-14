@@ -1,0 +1,18 @@
+# TTS Engine Licences (x0x-Fae Phase 3 Synthetic Voice Data)
+
+Every TTS engine and acoustic model/corpus used to generate the Phase 3 synthetic voice training and evaluation dataset is listed below with its code licence, weights/corpus licence, and commercial-use / distribution notes for David's sign-off (`DAVID-FAE.md`).
+
+| Engine ID | Engine Family | Code Licence | Weights / Corpus / Voices Licence | Commercial Use & Copyleft Notes | Redistribution / Runtime Status |
+|---|---|---|---|---|---|
+| `kokoro` | StyleTTS2 / ISTFTNet (`kokoro` 0.9.4 + `hexgrad/Kokoro-82M` / `prince-canuma/Kokoro-82M` safetensors) | **Apache-2.0** (`kokoro`, `misaki`); **GPL-3.0-or-later** (`phonemizer-fork` / `espeak-ng` OOD fallback via `espeakng-loader`) | **Apache-2.0** (Kokoro-82M weights) | Permissive Apache-2.0 weights & pipeline; note OOD phonemizer fallback uses `espeak-ng` (GPL-3.0-or-later) via CLI/loader | Offline generation only (`x0x` / `x0xd` ship 0 ML/TTS dependencies; Qwen3-Omni Talker/Code2Wav handles runtime TTS) |
+| `piper_vctk` (**HELD-OUT**) | VITS (`sherpa-onnx` 1.13.2 + Piper `csukuangfj/vits-piper-en_GB-vctk-medium`) | **Apache-2.0** (`sherpa-onnx`), **MIT** (Piper) | **CC-BY-4.0** (per HF `MODEL_CARD`, derived from CSTR VCTK Corpus `datashare.ed.ac.uk/handle/10283/3443`, also published under ODC-By v1.0) | Commercial use permitted with attribution (CC-BY-4.0 / ODC-By). Used **only in held-out `val`/`test`/`stress_10db_codec` splits** (0% in `train`) | Local eval-audio synthesis only; weights not shipped in `x0x-Fae` repo or product |
+| `piper_libritts` | VITS (`sherpa-onnx` 1.13.2 + Piper `csukuangfj/vits-piper-en_US-libritts_r-medium`) | **Apache-2.0** (`sherpa-onnx`), **MIT** (Piper) | **CC-BY-4.0** (per HF `MODEL_CARD`, LibriTTS-R `openslr.org/141`) | Commercial use permitted with attribution (CC-BY-4.0). 120 speakers used (80% train / 20% held-out) | Local training/eval synthesis only; weights not shipped in `x0x-Fae` repo or product |
+| `macos_say` | Apple macOS Speech Synthesis (`/usr/bin/say` + `afconvert`) | **Proprietary** (Apple macOS Software License Agreement) | **Proprietary** (macOS system voices, 27 curated English voices across 6 locales) | Voices cannot be redistributed; **requires David's policy confirmation** for commercial LoRA training on macOS-synthesized WAV inputs | Local Mac synthesis only; never redistributed |
+| `espeak_ng` | Formant synthesis (`espeak-ng` 1.52.0 CLI) | **GPL-3.0-or-later** (Homebrew `espeak-ng`) | **GPL-3.0-or-later** (built-in voice/phoneme data) | Copyleft GPLv3+ applies to code/binaries; invoked strictly as an isolated CLI subprocess (`espeak-ng -w`) to generate synthetic WAV training inputs (6% of train, 3% of eval) without linking into `x0x` or `x0x-Fae`. **Requires David's policy confirmation** for GPLv3+-synthesized training WAVs | Local Mac synthesis only; not linked or shipped |
+
+## Summary for `DAVID-FAE.md`
+1. **Fully permissive (Apache-2.0 / MIT / CC-BY-4.0)**: `kokoro` (Apache-2.0 weights; GPL-3.0-or-later OOD `espeak-ng` phonemizer fallback), `piper_vctk` (CC-BY-4.0 attribution; held-out eval only), `piper_libritts` (CC-BY-4.0 attribution).
+2. **Needs David's explicit sign-off**:
+   - `macos_say`: Apple macOS SLA for synthetic training audio generated on-Mac (never redistributed).
+   - `espeak_ng` (and `espeak-ng` OOD fallback inside `kokoro`/`piper`): GPL-3.0-or-later CLI tool used solely at offline dataset-generation time.
+3. **Zero runtime redistribution**: None of these TTS engines or weights are shipped inside `x0x`, `x0xd`, or the Qwen3-Omni-30B-A3B-Instruct Fae model (runtime speech generation uses Qwen3-Omni's frozen Talker + Code2Wav).

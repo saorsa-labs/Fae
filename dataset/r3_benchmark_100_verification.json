@@ -1,0 +1,157 @@
+{
+  "all_gates_passed": false,
+  "gates": {
+    "train_count_ge_min": true,
+    "distinct_engines_ge_min": false,
+    "distinct_engine_families_ge_min": false,
+    "distinct_speakers_ge_min": false,
+    "distinct_accents_ge_min": true,
+    "full_engine_held_out": true,
+    "zero_speaker_overlap": true,
+    "per_train_engine_has_heldout_speakers": true,
+    "speed_range_covered": true,
+    "pitch_range_covered": true,
+    "noise_snr_range_covered": true,
+    "rir_present": true,
+    "mic_profiles_covered": true,
+    "codecs_all_present": true,
+    "stress_10db_codec_valid": true,
+    "unseen_speaker_test_ge_min": true,
+    "held_out_engine_test_ge_min": false,
+    "heldout_plan_areas_ge_floor": true,
+    "wav_integrity_ok": true,
+    "hf_dataset_saved": true
+  },
+  "counts": {
+    "train": 70,
+    "val": 0,
+    "test": 30,
+    "stress_10db_codec": 30,
+    "total": 130,
+    "unseen_speaker_test_turns": 30,
+    "held_out_engine_test_turns": 3
+  },
+  "diversity": {
+    "engines": [
+      "espeak_ng",
+      "kokoro",
+      "macos_say"
+    ],
+    "engine_families": [
+      "espeak_ng",
+      "kokoro",
+      "macos_say"
+    ],
+    "held_out_engines": [
+      "espeak_ng"
+    ],
+    "total_speakers": 59,
+    "train_speakers": 44,
+    "eval_speakers": 15,
+    "speaker_overlap": [],
+    "per_engine_holdout": {
+      "kokoro": {
+        "train_speakers": 22,
+        "heldout_speakers": 6
+      },
+      "macos_say": {
+        "train_speakers": 22,
+        "heldout_speakers": 6
+      }
+    },
+    "accents": [
+      "en_AU",
+      "en_GB",
+      "en_IE",
+      "en_IN",
+      "en_US",
+      "en_ZA"
+    ],
+    "engine_counts_by_split": {
+      "train": {
+        "kokoro": 42,
+        "macos_say": 28
+      },
+      "test": {
+        "espeak_ng": 3,
+        "kokoro": 17,
+        "macos_say": 10
+      },
+      "stress_10db_codec": {
+        "espeak_ng": 3,
+        "kokoro": 17,
+        "macos_say": 10
+      }
+    },
+    "accent_counts": {
+      "en_AU": 1,
+      "en_GB": 41,
+      "en_IE": 2,
+      "en_IN": 7,
+      "en_US": 78,
+      "en_ZA": 1
+    }
+  },
+  "augmentation_summary": {
+    "speed_min": 0.805,
+    "speed_max": 1.2428,
+    "pitch_min": -2.913,
+    "pitch_max": 2.986,
+    "snr_min": 5.09,
+    "snr_max": 29.73,
+    "rir_count": 66,
+    "mic_profiles": {
+      "far_field_conference": 19,
+      "headset": 12,
+      "laptop_internal": 22,
+      "smartphone": 12
+    },
+    "codecs": {
+      "aac": 14,
+      "narrowband_8k": 9,
+      "opus": 20
+    },
+    "noise_types": {
+      "babble": 16,
+      "brown": 25,
+      "pink": 18,
+      "room_hum": 22,
+      "white": 19
+    }
+  },
+  "heldout_plan_areas": {
+    "AI gateway": 1,
+    "DMs": 1,
+    "KV": 3,
+    "ShareGrants": 1,
+    "calls/GUI": 1,
+    "config/ACL": 2,
+    "groups/named groups": 5,
+    "history": 5,
+    "identity": 5,
+    "network/discovery": 5,
+    "presence": 1
+  },
+  "test_only_plan_areas": {
+    "AI gateway": 1,
+    "DMs": 1,
+    "KV": 3,
+    "ShareGrants": 1,
+    "calls/GUI": 1,
+    "config/ACL": 2,
+    "groups/named groups": 5,
+    "history": 5,
+    "identity": 5,
+    "network/discovery": 5,
+    "presence": 1
+  },
+  "areas_below_floor": {},
+  "wav_integrity": {
+    "checked_wavs": 130,
+    "bad_wavs": 0,
+    "bad_examples": [],
+    "mean_duration_s": 3.6,
+    "min_duration_s": 0.17,
+    "max_duration_s": 6.611
+  }
+}
