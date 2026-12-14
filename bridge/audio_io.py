@@ -174,6 +174,7 @@ async def start_portaudio_duplex(
     sample_rate_out: int,
     playback: AudioPlaybackBuffer,
     on_utterance: Callable[[np.ndarray], asyncio.Future | None],
+    on_barge_in: Callable[[], int] | None = None,
     input_device: str | None = None,
     output_device: str | None = None,
     barge_in: bool = True,
@@ -183,12 +184,13 @@ async def start_portaudio_duplex(
 
     loop = asyncio.get_running_loop()
     vad = EnergyVADDetector(sample_rate=sample_rate_in)
+    barge_cb = on_barge_in or playback.interrupt
 
     def in_cb(indata, frames, time_info, status):
         mono = indata[:, 0].copy()
         utt = vad.push(
             mono,
-            on_speech_start=(playback.interrupt if barge_in and playback.is_speaking else None),
+            on_speech_start=(barge_cb if barge_in and playback.is_speaking else None),
         )
         if utt is not None:
             loop.call_soon_threadsafe(on_utterance, utt)

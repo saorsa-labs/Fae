@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import numpy as np
 
-from bridge.audio_io import synthesize_mock_tone, wav_bytes_to_float32
+from bridge.audio_io import AudioPlaybackBuffer, synthesize_mock_tone, wav_bytes_to_float32
 from bridge.config import FaeConfig
 from bridge.tool_executor import X0xToolExecutor, extract_tool_calls, strip_tool_calls
 
@@ -40,9 +40,16 @@ class TurnResult:
 class OmniEngine:
     """Runs Thinker -> tool interception -> Talker+Code2Wav across backends."""
 
-    def __init__(self, cfg: FaeConfig, executor: X0xToolExecutor, tools_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        cfg: FaeConfig,
+        executor: X0xToolExecutor,
+        tools_path: Path | None = None,
+        playback: AudioPlaybackBuffer | None = None,
+    ) -> None:
         self.cfg = cfg
         self.executor = executor
+        self.playback = playback
         default_tools = Path(__file__).resolve().parent.parent / "schemas" / "x0x_tools.json"
         self.tools = json.loads((tools_path or default_tools).read_text(encoding="utf-8"))
         self._model = None
@@ -55,7 +62,7 @@ class OmniEngine:
             return self._mlx_engine.interrupt()
         return 0
 
-    async def _build_node_context_prompt(self) -> str:
+    async def _build_node_context_suffix(self) -> str:
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         contacts_line = "none"
         groups_line = "none"
@@ -82,11 +89,15 @@ class OmniEngine:
         except Exception:
             pass
         return (
-            f"{FAE_SYSTEM_PROMPT}\n\nNode Context:\n"
+            "Node Context:\n"
             f"- Reference UTC time: {now_utc}\n"
             f"- Contacts: {contacts_line}\n"
             f"- Groups: {groups_line}"
         )
+
+    async def _build_node_context_prompt(self) -> str:
+        ctx = await self._build_node_context_suffix()
+        return f"{FAE_SYSTEM_PROMPT}\n\n{ctx}"
 
     def _ensure_transformers_loaded(self) -> None:
         if self._model is not None:
@@ -158,11 +169,16 @@ class OmniEngine:
                 self.executor,
                 tools=self.tools,
                 flags=flags,
+                playback=self.playback,
             )
-        sys_prompt = await self._build_node_context_prompt()
+        elif self.playback is not None and self._mlx_engine.barge_in._playback is None:
+            self._mlx_engine.barge_in._playback = self.playback
+        # Keep system+tools prefix invariant so Step 1 KV cache hits on every turn; pass volatile context in user turn.
+        node_ctx = await self._build_node_context_suffix()
         return await self._mlx_engine.process_audio_turn(
             audio_arr,
-            system_prompt=sys_prompt,
+            system_prompt=FAE_SYSTEM_PROMPT,
+            node_context=node_ctx,
             hint_text=hint_text,
             confirmed=confirmed,
             history=history,

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import math
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -19,13 +22,6 @@ from bridge.audio_io import AudioPlaybackBuffer
 from bridge.config import FaeConfig
 from bridge.tool_executor import X0xToolExecutor, extract_tool_calls, strip_tool_calls
 
-
-FAE_CONCISE_SYSTEM_PROMPT = (
-    "You are Fae, the user's local voice spirit on x0x. Linked helpers act as 'the Fae' circle. "
-    "Rules: 1) Use tools to inspect state, configure, manage Fae diary, coordinate Fae circle, call, or message. "
-    "2) Never fabricate IDs, balances, or tool outputs; x0x has no native wallet/payments endpoint—say so honestly and suggest trusted introductions, ShareGrants, or signed attestations. "
-    "3) Reply in 1-2 warm, concise spoken sentences with no raw JSON, tables, or long hex strings unless asked."
-)
 
 # Thinker token IDs in Qwen3-Omni-30B-A3B-Instruct
 TOOL_CALL_OPEN_ID = 151657
@@ -43,7 +39,7 @@ class MlxOptimizationFlags:
     """Composable flags enabling PLAN-v3 Steps 1-7 cleanly for benchmarking and runtime."""
 
     step: int = 7
-    # Step 1: Native MLX + pre-warmed prompt KV cache + compiled graph + concise prompt
+    # Step 1: Native MLX + pre-warmed prompt KV cache + concise prompt (compile_graph reserved for future mx.compile integration)
     prewarm_kv_cache: bool = True
     compile_graph: bool = True
     concise_prompt: bool = True
@@ -101,6 +97,7 @@ class TurnTimings:
     rtf: float = 0.0
     barge_in_ms: float | None = None
     ack_triggered: bool = False
+    ack_played: bool = False
     ack_latency_ms: float | None = None
     talker_frames: int = 0
     prompt_prefix_cached_tokens: int = 0
@@ -137,7 +134,7 @@ def normalize_qwen3_omni_config(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_concise_tools(tools: list[dict[str, Any]], max_desc_chars: int = 240) -> list[dict[str, Any]]:
-    """Compact tool schemas by trimming redundant JSON boilerplate while preserving all descriptions/enums."""
+    """Compact tool schemas by trimming whitespace and truncating descriptions over max_desc_chars."""
     compact: list[dict[str, Any]] = []
     for item in tools:
         fn = item.get("function", {})
@@ -378,6 +375,14 @@ def _new_kv_cache_item() -> Any:
         return _SimpleKVCache()
 
 
+def _sample_token(logits_2d: mx.array, top_p: float, temperature: float) -> mx.array:
+    if temperature == 0:
+        return mx.argmax(logits_2d, axis=-1)
+    from mlx_vlm.sample_utils import top_p_sampling
+
+    return top_p_sampling(logits_2d, top_p, temperature)
+
+
 def _apply_rotary_pos_emb(q: mx.array, k: mx.array, cos: mx.array, sin: mx.array) -> tuple[mx.array, mx.array]:
     cos_e = mx.expand_dims(cos, axis=1)
     sin_e = mx.expand_dims(sin, axis=1)
@@ -597,7 +602,7 @@ class StatefulCausalCode2Wav:
 
 
 def patch_fused_metal_modules(model: Any) -> None:
-    """Step 5: Enable fused SDPA in AuT and fused SnakeBeta Metal kernels in Code2Wav."""
+    """Step 5: Enable fused SDPA in AuT and fused SnakeBeta Metal kernels in Code2Wav (process-wide class patch)."""
     # Patch AuT attention class safely without breaking instance attributes
     audio_tower = getattr(getattr(model, "thinker", None), "audio_tower", None)
     if audio_tower is not None and getattr(audio_tower, "layers", None):
@@ -883,11 +888,18 @@ class MlxOmniEngine:
         self.barge_in = BargeInController(playback=playback)
         self.ack_bank = IdleAckBank(delay_ms=self.flags.idle_ack_delay_ms, sample_rate=cfg.sample_rate_out)
         self._stateful_code2wav: StatefulCausalCode2Wav | None = None
-        self._compiled_thinker_step: Any = None
-        self._compiled_talker_step: Any = None
-        self._compiled_cp_step: Any = None
+        self._mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fae-mlx")
+        self._active_ack_cancel: Callable[[], None] | None = None
         self._loaded = False
         self.last_timings = TurnTimings()
+
+    def close(self) -> None:
+        self._mlx_executor.shutdown(wait=False)
+
+    async def _run_mlx(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run synchronous MLX/Metal work on the dedicated single-thread executor so asyncio stays responsive."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._mlx_executor, lambda: fn(*args, **kwargs))
 
     def ensure_loaded(self) -> None:
         if self._loaded:
@@ -916,6 +928,8 @@ class MlxOmniEngine:
         self._loaded = True
 
     def interrupt(self) -> int:
+        if self._active_ack_cancel is not None:
+            self._active_ack_cancel()
         return self.barge_in.trigger()
 
     def warmup(self, system_prompt: str) -> dict[str, Any]:
@@ -1008,6 +1022,7 @@ class MlxOmniEngine:
 
             embeds = masked_scatter(embeds, audio_mask, precomputed_audio_features.astype(embeds.dtype))
             pos_ids, _ = self.model.thinker.language_model.get_rope_index(input_ids, None, None, None)
+            # Audio+text only (pos_ids[0] assumes identical 3-axis MRoPE coordinates; image/video would need full 3D MRoPE).
             if pos_ids.ndim == 3:
                 pos_ids = pos_ids[0]
             return input_ids, embeds, pos_ids, {}
@@ -1037,6 +1052,7 @@ class MlxOmniEngine:
 
             embeds = masked_scatter(embeds, audio_mask, audio_features.astype(embeds.dtype))
             pos_ids, _ = self.model.thinker.language_model.get_rope_index(mlx_in["input_ids"], None, None, None)
+            # Audio+text only (pos_ids[0] assumes identical 3-axis MRoPE coordinates; image/video would need full 3D MRoPE).
             if pos_ids.ndim == 3:
                 pos_ids = pos_ids[0]
             return mlx_in["input_ids"], embeds, pos_ids, {"audio_encode_ms": enc_ms, "audio_features": audio_features}
@@ -1052,8 +1068,6 @@ class MlxOmniEngine:
         *,
         capture_hidden: bool = True,
     ) -> tuple[mx.array, mx.array | None, list[Any], int]:
-        from mlx_vlm.models import cache as kv_cache
-
         lm = self.model.thinker.language_model
         target_layer_idx = self.model.config.talker_config.accept_hidden_layer
         full_ids_list = input_ids[0].tolist()
@@ -1069,7 +1083,7 @@ class MlxOmniEngine:
             run_embeds = inputs_embeds[:, matched:, :]
             run_pos = position_ids[:, matched:] if position_ids.ndim == 2 else position_ids[:, :, matched:]
         else:
-            turn_cache = kv_cache.make_prompt_cache(lm)
+            turn_cache = _make_kv_cache(lm)
             run_ids = input_ids
             run_embeds = inputs_embeds
             run_pos = position_ids
@@ -1126,15 +1140,12 @@ class MlxOmniEngine:
         top_p: float = 0.8,
     ) -> tuple[mx.array, mx.array]:
         """Run 16-codebook MTP step with optional compiled/fused RVQ reduction."""
-        from mlx_vlm.models.cache import KVCache
-        from mlx_vlm.sample_utils import top_p_sampling
-
         talker = self.model.talker
         last_id_hidden = talker.model.codec_embedding(token)
         cp_in = mx.concatenate([past_hidden, last_id_hidden], axis=1)
-        cp_cache = [KVCache() for _ in range(len(talker.code_predictor.model.layers))]
+        cp_cache = [_new_kv_cache_item() for _ in range(len(talker.code_predictor.model.layers))]
         cp_logits, _, _ = talker.code_predictor(inputs_embeds=cp_in, past_key_values=cp_cache, use_cache=True)
-        cp_tok = mx.argmax(cp_logits[:, -1, :], axis=-1) if temperature == 0 else top_p_sampling(cp_logits[:, -1, :], top_p, temperature)
+        cp_tok = _sample_token(cp_logits[:, -1, :], top_p, temperature)
 
         codes = [token, cp_tok[:, None]]
         hiddens = [last_id_hidden]
@@ -1146,7 +1157,7 @@ class MlxOmniEngine:
                 generation_steps=cp_step,
             )
             hiddens.append(cp_emb)
-            cp_tok = mx.argmax(cp_logits[:, -1, :], axis=-1) if temperature == 0 else top_p_sampling(cp_logits[:, -1, :], top_p, temperature)
+            cp_tok = _sample_token(cp_logits[:, -1, :], top_p, temperature)
             codes.append(cp_tok[:, None])
 
         hiddens.append(talker.code_predictor.model.codec_embedding[-1](cp_tok[:, None]))
@@ -1163,11 +1174,11 @@ class MlxOmniEngine:
         thinker_token_iter: Iterator[int],
         max_talker_frames: int = 400,
         temperature: float = 0.0,
+        stop_event: threading.Event | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+        stream_to_playback: bool = True,
     ) -> tuple[list[int], np.ndarray, float, float, int, float]:
         """Step 2+3+5: Stream Talker overlapped with Thinker token 1->N + chunked Code2Wav."""
-        from mlx_vlm.models.cache import KVCache
-        from mlx_vlm.sample_utils import top_p_sampling
-
         cfg = self.model.config
         talker = self.model.talker
         embed_fn = self.model.thinker.language_model.model.embed_tokens
@@ -1187,15 +1198,18 @@ class MlxOmniEngine:
         talker_prompt_embeds = mx.concatenate([user_talker_embed, asst_in], axis=1)
 
         t_talker0 = time.perf_counter()
-        talker_cache = [KVCache() for _ in range(talker.config.text_config.num_hidden_layers)]
+        talker_cache = [_new_kv_cache_item() for _ in range(talker.config.text_config.num_hidden_layers)]
         logits, hidden = talker(inputs_embeds=talker_prompt_embeds, past_key_values=talker_cache, use_cache=True)
-        tok = mx.argmax(logits[:, -1, :], axis=-1) if temperature == 0 else top_p_sampling(logits[:, -1, :], 1.0, temperature)
+        tok = _sample_token(logits[:, -1, :], 1.0, temperature)
         mx.eval(tok, hidden)
         past_hidden = hidden[:, -1:]
 
         generated_text_ids = [first_token_id]
         thinker_done = first_token_id == IM_END_ID
         trailing_queue: list[mx.array] = []
+
+        def _is_stopped() -> bool:
+            return self.barge_in.is_aborted or (stop_event is not None and stop_event.is_set())
 
         def _next_trailing() -> mx.array:
             nonlocal thinker_done
@@ -1228,18 +1242,32 @@ class MlxOmniEngine:
         first_audio_abs_ts = 0.0
         first_audio_done = False
         frames_generated = 0
+        enqueued_to_playback = False
+
+        def _emit_chunk(wav_np: np.ndarray) -> None:
+            nonlocal first_audio_done, first_audio_abs_ts, enqueued_to_playback
+            if _is_stopped() or len(wav_np) == 0:
+                return
+            if not first_audio_done and on_first_audio is not None:
+                on_first_audio()
+            audio_chunks.append(wav_np)
+            if stream_to_playback and self.barge_in._playback is not None:
+                self.barge_in._playback.enqueue(wav_np)
+                enqueued_to_playback = True
 
         for _frame_idx in range(max_talker_frames):
-            if self.barge_in.is_aborted:
+            if _is_stopped():
                 break
             tok_scalar = int(tok.item())
             if tok_scalar == talker.config.codec_eos_token_id:
                 break
 
             trail_emb = _next_trailing()
+            if _is_stopped():
+                break
             next_in, res_codes = self._talker_code_predictor_step(tok[:, None], past_hidden, trail_emb, temperature=temperature)
             logits, hidden = talker(inputs_embeds=next_in, past_key_values=talker_cache, use_cache=True)
-            tok = mx.argmax(logits[:, -1, :], axis=-1) if temperature == 0 else top_p_sampling(logits[:, -1, :], 1.0, temperature)
+            tok = _sample_token(logits[:, -1, :], 1.0, temperature)
             mx.eval(res_codes, tok, hidden)
             past_hidden = hidden[:, -1:]
             pending_frames.append(res_codes)
@@ -1258,15 +1286,17 @@ class MlxOmniEngine:
                     wav_mx = self.model.code2wav(codes=codes_chunk)
                     mx.eval(wav_mx)
                     wav_np = np.array(wav_mx[0, 0].astype(mx.float32), dtype=np.float32)
-                audio_chunks.append(wav_np)
                 if not first_audio_done:
                     now_ts = time.perf_counter()
                     code2wav_first_chunk_ms = (now_ts - t_c2w) * 1000.0
                     first_audio_abs_ts = now_ts
+                    _emit_chunk(wav_np)
                     first_audio_done = True
+                else:
+                    _emit_chunk(wav_np)
 
-        # Drain any remaining Thinker text tokens if Talker finished early
-        while not thinker_done and not self.barge_in.is_aborted:
+        # Drain any remaining Thinker text tokens if Talker finished early (never on barge-in or mid-stream tool)
+        while not thinker_done and not _is_stopped():
             try:
                 nxt = next(thinker_token_iter)
                 if nxt == IM_END_ID:
@@ -1276,7 +1306,7 @@ class MlxOmniEngine:
             except StopIteration:
                 thinker_done = True
 
-        if pending_frames and not self.barge_in.is_aborted:
+        if pending_frames and not _is_stopped():
             if not first_audio_done:
                 talker_first_chunk_ms = (time.perf_counter() - t_talker0) * 1000.0
             t_c2w = time.perf_counter()
@@ -1287,27 +1317,157 @@ class MlxOmniEngine:
                 wav_mx = self.model.code2wav(codes=codes_chunk)
                 mx.eval(wav_mx)
                 wav_np = np.array(wav_mx[0, 0].astype(mx.float32), dtype=np.float32)
-            audio_chunks.append(wav_np)
             if not first_audio_done:
                 now_ts = time.perf_counter()
                 code2wav_first_chunk_ms = (now_ts - t_c2w) * 1000.0
                 first_audio_abs_ts = now_ts
+                _emit_chunk(wav_np)
                 first_audio_done = True
-        elif self._stateful_code2wav is not None and self.flags.stateful_code2wav and not self.barge_in.is_aborted:
+            else:
+                _emit_chunk(wav_np)
+        elif self._stateful_code2wav is not None and self.flags.stateful_code2wav and not _is_stopped():
             tail = self._stateful_code2wav.decode_chunk(mx.zeros((1, 16, 0), dtype=mx.int32), is_final=True)
-            if len(tail) > 0:
-                audio_chunks.append(tail)
+            _emit_chunk(tail)
+
+        # If aborted mid-stream due to late <tool_call> detection, drop unplayed audio without touching barge_in
+        if stop_event is not None and stop_event.is_set() and enqueued_to_playback and self.barge_in._playback is not None:
+            self.barge_in._playback.interrupt()
 
         full_wav = np.concatenate(audio_chunks) if audio_chunks else np.zeros(0, dtype=np.float32)
         if not first_audio_done:
             first_audio_abs_ts = time.perf_counter()
         return generated_text_ids, full_wav, talker_first_chunk_ms, code2wav_first_chunk_ms, frames_generated, first_audio_abs_ts
 
+    def _ensure_warm_sync(self, system_prompt: str) -> None:
+        self.ensure_loaded()
+        if not self.prefix_cache.is_warm and self.flags.prewarm_kv_cache:
+            self.warmup(system_prompt)
+
+    def _make_thinker_iter(self, first_tok: int, cache_ref: list[Any], max_toks: int = 160) -> Iterator[int]:
+        cur = first_tok
+        for _ in range(max_toks - 1):
+            if self.barge_in.is_aborted or cur == IM_END_ID:
+                return
+            nxt_logits, _ = self._decode_step_thinker(mx.array([[cur]], dtype=mx.int32), cache_ref, False)
+            nxt = int(mx.argmax(nxt_logits, axis=-1).item())
+            mx.eval(nxt_logits)
+            yield nxt
+            cur = nxt
+
+    def _prefill_and_gate_sync(
+        self,
+        messages: list[dict[str, Any]],
+        audio_arr: np.ndarray,
+        cached_audio_features: mx.array | None,
+    ) -> dict[str, Any]:
+        input_ids, inputs_embeds, pos_ids, prep_meta = self._prepare_thinker_inputs(
+            messages,
+            audio_arr,
+            precomputed_audio_features=cached_audio_features,
+        )
+        t_pf = time.perf_counter()
+        logits, tail_hidden, turn_cache, matched = self._run_thinker_prefill(
+            input_ids, inputs_embeds, pos_ids, capture_hidden=True
+        )
+        tok1 = int(mx.argmax(logits, axis=-1).item())
+        ttft_ms = (time.perf_counter() - t_pf) * 1000.0
+
+        gate = ToolCallStreamGate()
+        prefix_tokens = [tok1]
+        gate_state = gate.feed(tok1, self.processor.tokenizer.decode([tok1]))
+        # Resolve 'hold' (e.g., leading '<') before releasing audio to Talker
+        while (
+            gate_state == "hold"
+            and not self.barge_in.is_aborted
+            and prefix_tokens[-1] != IM_END_ID
+            and len(prefix_tokens) < 160
+        ):
+            nxt_logits, _ = self._decode_step_thinker(
+                mx.array([[prefix_tokens[-1]]], dtype=mx.int32), turn_cache, False
+            )
+            nxt = int(mx.argmax(nxt_logits, axis=-1).item())
+            mx.eval(nxt_logits)
+            prefix_tokens.append(nxt)
+            if nxt == IM_END_ID:
+                break
+            gate_state = gate.feed(nxt, self.processor.tokenizer.decode([nxt]))
+
+        if gate_state == "hold":
+            gate_state = "stream"
+
+        return {
+            "input_ids": input_ids,
+            "inputs_embeds": inputs_embeds,
+            "prep_meta": prep_meta,
+            "tail_hidden": tail_hidden,
+            "turn_cache": turn_cache,
+            "matched": matched,
+            "ttft_ms": ttft_ms,
+            "gate": gate,
+            "gate_state": gate_state,
+            "prefix_tokens": prefix_tokens,
+        }
+
+    def _decode_remaining_thinker_sync(
+        self,
+        seed_tokens: list[int],
+        turn_cache: list[Any],
+        max_toks: int = 160,
+    ) -> list[int]:
+        gen_tokens = list(seed_tokens)
+        if not gen_tokens or gen_tokens[-1] == IM_END_ID:
+            return gen_tokens
+        remaining = max(1, max_toks - len(gen_tokens) + 1)
+        for nxt in self._make_thinker_iter(gen_tokens[-1], turn_cache, max_toks=remaining):
+            gen_tokens.append(nxt)
+            if nxt == IM_END_ID:
+                break
+        return gen_tokens
+
+    def _synthesize_fallback_sync(self, spoken: str) -> np.ndarray:
+        if self.model is not None and self.model.talker is not None and self.model.code2wav is not None:
+            wav = self._render_phrase_native(spoken)
+            if len(wav) > 0 and self.barge_in._playback is not None and not self.barge_in.is_aborted:
+                self.barge_in._playback.enqueue(wav)
+            return wav
+        return np.zeros(0, dtype=np.float32)
+
+    @staticmethod
+    def _clean_malformed_tool_fallback(think_text: str) -> str:
+        cleaned = re.sub(r"<tool_call>.*?(?:</tool_call>|$)", "", think_text, flags=re.DOTALL)
+        cleaned = re.sub(r"<think>.*?(?:</think>|$)", "", cleaned, flags=re.DOTALL)
+        cleaned = strip_tool_calls(cleaned).strip()
+        return cleaned or "Sorry, I couldn't parse that tool request."
+
+    def _run_overlapped_or_replay_talker_sync(
+        self,
+        *,
+        input_ids: mx.array,
+        inputs_embeds: mx.array,
+        tail_hidden: mx.array,
+        matched: int,
+        first_token_id: int,
+        token_iter: Iterator[int],
+        stop_event: threading.Event | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> tuple[list[int], np.ndarray, float, float, int, float]:
+        tail_ids = input_ids[:, matched:]
+        tail_embeds = inputs_embeds[:, matched:, :]
+        user_talker_embed = self._prepare_talker_user_segment(tail_ids, tail_embeds, tail_hidden)
+        return self._stream_talker_and_code2wav(
+            user_talker_embed=user_talker_embed,
+            first_token_id=first_token_id,
+            thinker_token_iter=token_iter,
+            stop_event=stop_event,
+            on_first_audio=on_first_audio,
+        )
+
     async def process_audio_turn(
         self,
         audio_arr: np.ndarray,
         *,
         system_prompt: str,
+        node_context: str | None = None,
         hint_text: str | None = None,
         confirmed: bool = False,
         history: list[dict[str, Any]] | None = None,
@@ -1318,151 +1478,68 @@ class MlxOmniEngine:
         """Execute a full Thinker -> (<tool_call> gate) -> Talker -> Code2Wav turn with telemetry."""
         from bridge.omni_engine import TurnResult
 
-        self.ensure_loaded()
         self.barge_in.reset()
         timings = TurnTimings()
         t_turn0 = time.perf_counter()
 
-        sys_txt = build_concise_system_prompt(system_prompt) if self.flags.concise_prompt else system_prompt
-        if not self.prefix_cache.is_warm and self.flags.prewarm_kv_cache:
-            self.warmup(system_prompt)
+        await self._run_mlx(self._ensure_warm_sync, system_prompt)
 
+        sys_txt = build_concise_system_prompt(system_prompt) if self.flags.concise_prompt else system_prompt
         messages: list[dict[str, Any]] = list(history or [{"role": "system", "content": sys_txt}])
         user_content: list[dict[str, Any]] = [{"type": "audio", "audio": "in_memory"}]
-        if hint_text:
-            user_content.append({"type": "text", "text": hint_text})
-        else:
-            user_content.append({"type": "text", "text": ""})
+        text_parts = [p for p in (node_context, hint_text) if p]
+        user_content.append({"type": "text", "text": "\n\n".join(text_parts)})
         messages.append({"role": "user", "content": user_content})
 
         all_calls: list[dict[str, Any]] = []
         all_results: list[dict[str, Any]] = []
         cached_audio_features = precomputed_audio_features
 
-        for step_idx in range(4):
-            if self.barge_in.is_aborted:
-                break
-            input_ids, inputs_embeds, pos_ids, prep_meta = self._prepare_thinker_inputs(
-                messages,
-                audio_arr,
-                precomputed_audio_features=cached_audio_features,
-            )
-            if cached_audio_features is None and prep_meta.get("audio_features") is not None:
-                cached_audio_features = prep_meta["audio_features"]
-            if step_idx == 0:
-                timings.audio_encode_ms = (
-                    audio_encode_ms_override
-                    if audio_encode_ms_override is not None
-                    else float(prep_meta.get("audio_encode_ms", 0.0))
+        ack_lock = threading.Lock()
+        ack_cancelled = threading.Event()
+        ack_timer: threading.Timer | None = None
+
+        def _cancel_ack_timer() -> None:
+            ack_cancelled.set()
+            with ack_lock:
+                if ack_timer is not None:
+                    ack_timer.cancel()
+
+        def _fire_ack() -> None:
+            with ack_lock:
+                if ack_cancelled.is_set() or self.barge_in.is_aborted or timings.ack_triggered:
+                    return
+                now_elapsed_ms = (time.perf_counter() - t_turn0) * 1000.0
+                ack_wav = self.ack_bank.maybe_select_ack(
+                    is_tool_turn=True,
+                    elapsed_since_eos_ms=max(now_elapsed_ms, self.flags.idle_ack_delay_ms + 0.01),
+                    enabled=True,
                 )
+                if ack_wav is not None:
+                    timings.ack_triggered = True
+                    timings.ack_latency_ms = round(now_elapsed_ms, 2)
+                    if self.barge_in._playback is not None:
+                        self.barge_in._playback.enqueue(ack_wav)
+                        timings.ack_played = True
 
-            t_pf = time.perf_counter()
-            logits, tail_hidden, turn_cache, matched = self._run_thinker_prefill(
-                input_ids, inputs_embeds, pos_ids, capture_hidden=True
-            )
-            tok1 = int(mx.argmax(logits, axis=-1).item())
-            ttft_ms = (time.perf_counter() - t_pf) * 1000.0
-            if step_idx == 0:
-                timings.thinker_ttft_ms = ttft_ms
-                timings.prompt_prefix_cached_tokens = matched
-                timings.prompt_tail_tokens = int(input_ids.shape[1]) - matched
+        def _start_ack_timer() -> None:
+            nonlocal ack_timer
+            if not self.flags.idle_ack_enabled or not self.ack_bank.clips:
+                return
+            with ack_lock:
+                if ack_cancelled.is_set() or self.barge_in.is_aborted or ack_timer is not None or timings.ack_triggered:
+                    return
+                elapsed_ms = (time.perf_counter() - t_turn0) * 1000.0
+                delay_s = max(0.0, (self.flags.idle_ack_delay_ms - elapsed_ms) / 1000.0)
+                ack_timer = threading.Timer(delay_s, _fire_ack)
+                ack_timer.daemon = True
+                ack_timer.start()
 
-            gate = ToolCallStreamGate()
-            tok1_text = self.processor.tokenizer.decode([tok1])
-            gate_state = gate.feed(tok1, tok1_text)
+        self._active_ack_cancel = _cancel_ack_timer
 
-            def _make_thinker_iter(first_tok: int, cache_ref: list[Any], max_toks: int = 160) -> Iterator[int]:
-                cur = first_tok
-                for _ in range(max_toks - 1):
-                    if self.barge_in.is_aborted or cur == IM_END_ID:
-                        return
-                    nxt_logits, _ = self._decode_step_thinker(mx.array([[cur]], dtype=mx.int32), cache_ref, False)
-                    nxt = int(mx.argmax(nxt_logits, axis=-1).item())
-                    mx.eval(nxt_logits)
-                    yield nxt
-                    cur = nxt
-
-            if gate_state == "tool" or not self.flags.overlap_talker or self.model.talker is None:
-                # Decode Thinker text fully (tool calls OR non-overlapped Step 1)
-                gen_tokens = [tok1]
-                for nxt in _make_thinker_iter(tok1, turn_cache):
-                    gen_tokens.append(nxt)
-                    if nxt == IM_END_ID:
-                        break
-                think_text = self.processor.tokenizer.decode(gen_tokens, skip_special_tokens=True)
-                calls = extract_tool_calls(think_text)
-
-                if calls:
-                    all_calls.extend(calls)
-                    t_tool0 = time.perf_counter()
-                    if tool_response_override is not None:
-                        results = [{"name": c["name"], "response": tool_response_override[min(i, len(tool_response_override) - 1)]} for i, c in enumerate(calls)]
-                    elif self.executor is not None:
-                        results = await self.executor.execute_all(calls, confirmed=confirmed)
-                    else:
-                        results = [{"name": c["name"], "response": {"ok": True}} for c in calls]
-                    timings.tool_exec_ms += (time.perf_counter() - t_tool0) * 1000.0
-                    all_results.extend(results)
-
-                    # Step 7: Gate idle native ack strictly to slow tool turns (>400 ms); NEVER counted in native first_audio_ms
-                    elapsed_since_eos = (time.perf_counter() - t_turn0) * 1000.0
-                    ack_wav = self.ack_bank.maybe_select_ack(
-                        is_tool_turn=True,
-                        elapsed_since_eos_ms=elapsed_since_eos,
-                        enabled=self.flags.idle_ack_enabled,
-                    )
-                    if ack_wav is not None:
-                        timings.ack_triggered = True
-                        timings.ack_latency_ms = round(elapsed_since_eos, 2)
-
-                    messages.append({"role": "assistant", "content": think_text})
-                    for r in results:
-                        resp_val = r["response"] if isinstance(r["response"], str) else json.dumps(r["response"])
-                        messages.append({"role": "tool", "content": f"<tool_response>\n{resp_val}\n</tool_response>"})
-                    continue
-
-                # No tool calls -> synthesize spoken reply (non-overlapped Step 1 path)
-                spoken = strip_tool_calls(think_text) or "Done."
-                tail_ids = input_ids[:, matched:]
-                tail_embeds = inputs_embeds[:, matched:, :]
-                user_talker_embed = self._prepare_talker_user_segment(tail_ids, tail_embeds, tail_hidden)
-                replay_iter = iter(gen_tokens[1:])
-                _, wav_np, t_first_ms, c2w_first_ms, n_frames, first_audio_ts = self._stream_talker_and_code2wav(
-                    user_talker_embed=user_talker_embed,
-                    first_token_id=tok1,
-                    thinker_token_iter=replay_iter,
-                )
-                timings.talker_first_chunk_ms = t_first_ms
-                timings.code2wav_first_chunk_ms = c2w_first_ms
-                extra_enc_ms = audio_encode_ms_override or 0.0
-                timings.first_audio_ms = (first_audio_ts - t_turn0) * 1000.0 + extra_enc_ms
-                timings.total_audio_ms = (time.perf_counter() - t_turn0) * 1000.0 + extra_enc_ms
-                timings.audio_duration_s = len(wav_np) / float(self.cfg.sample_rate_out)
-                timings.rtf = (timings.total_audio_ms / 1000.0) / max(timings.audio_duration_s, 1e-4)
-                timings.talker_frames = n_frames
-                self.last_timings = timings
-                return TurnResult(hint_text or "", all_calls, all_results, spoken, wav_np, self.cfg.sample_rate_out)
-
-            # Overlapped Step 2+ path: Thinker token 1 -> Talker starts immediately
-            tail_ids = input_ids[:, matched:]
-            tail_embeds = inputs_embeds[:, matched:, :]
-            user_talker_embed = self._prepare_talker_user_segment(tail_ids, tail_embeds, tail_hidden)
-
-            def _guarded_iter() -> Iterator[int]:
-                for nxt in _make_thinker_iter(tok1, turn_cache):
-                    nxt_txt = self.processor.tokenizer.decode([nxt])
-                    st = gate.feed(nxt, nxt_txt)
-                    if st == "tool":
-                        self.barge_in.trigger()
-                        return
-                    yield nxt
-
-            gen_ids, wav_np, t_first_ms, c2w_first_ms, n_frames, first_audio_ts = self._stream_talker_and_code2wav(
-                user_talker_embed=user_talker_embed,
-                first_token_id=tok1,
-                thinker_token_iter=_guarded_iter(),
-            )
-            spoken = strip_tool_calls(self.processor.tokenizer.decode(gen_ids, skip_special_tokens=True)) or "Done."
+        def _finalize_audio_timings(
+            wav_np: np.ndarray, t_first_ms: float, c2w_first_ms: float, n_frames: int, first_audio_ts: float
+        ) -> None:
             extra_enc_ms = audio_encode_ms_override or 0.0
             timings.talker_first_chunk_ms = t_first_ms
             timings.code2wav_first_chunk_ms = c2w_first_ms
@@ -1471,8 +1548,180 @@ class MlxOmniEngine:
             timings.audio_duration_s = len(wav_np) / float(self.cfg.sample_rate_out)
             timings.rtf = (timings.total_audio_ms / 1000.0) / max(timings.audio_duration_s, 1e-4)
             timings.talker_frames = n_frames
-            self.last_timings = timings
-            return TurnResult(hint_text or "", all_calls, all_results, spoken, wav_np, self.cfg.sample_rate_out)
 
-        self.last_timings = timings
-        return TurnResult(hint_text or "", all_calls, all_results, "Done.", np.zeros(0, dtype=np.float32), self.cfg.sample_rate_out)
+        try:
+            for step_idx in range(4):
+                if self.barge_in.is_aborted:
+                    break
+
+                pf = await self._run_mlx(
+                    self._prefill_and_gate_sync,
+                    messages,
+                    audio_arr,
+                    cached_audio_features,
+                )
+                prep_meta = pf["prep_meta"]
+                if cached_audio_features is None and prep_meta.get("audio_features") is not None:
+                    cached_audio_features = prep_meta["audio_features"]
+                if step_idx == 0:
+                    timings.audio_encode_ms = (
+                        audio_encode_ms_override
+                        if audio_encode_ms_override is not None
+                        else float(prep_meta.get("audio_encode_ms", 0.0))
+                    )
+                    timings.thinker_ttft_ms = pf["ttft_ms"]
+                    timings.prompt_prefix_cached_tokens = pf["matched"]
+                    timings.prompt_tail_tokens = int(pf["input_ids"].shape[1]) - pf["matched"]
+
+                gate: ToolCallStreamGate = pf["gate"]
+                gate_state: str = pf["gate_state"]
+                prefix_tokens: list[int] = pf["prefix_tokens"]
+                turn_cache: list[Any] = pf["turn_cache"]
+
+                if gate_state == "tool" or not self.flags.overlap_talker or self.model.talker is None:
+                    if gate_state == "tool":
+                        _start_ack_timer()
+                    gen_tokens = await self._run_mlx(self._decode_remaining_thinker_sync, prefix_tokens, turn_cache)
+                    if self.barge_in.is_aborted:
+                        break
+                    think_text = self.processor.tokenizer.decode(gen_tokens, skip_special_tokens=True)
+                    calls = extract_tool_calls(think_text)
+
+                    if calls:
+                        _start_ack_timer()
+                        all_calls.extend(calls)
+                        t_tool0 = time.perf_counter()
+                        if tool_response_override is not None:
+                            results = [
+                                {"name": c["name"], "response": tool_response_override[min(i, len(tool_response_override) - 1)]}
+                                for i, c in enumerate(calls)
+                            ]
+                        elif self.executor is not None:
+                            results = await self.executor.execute_all(calls, confirmed=confirmed)
+                        else:
+                            results = [{"name": c["name"], "response": {"ok": True}} for c in calls]
+                        timings.tool_exec_ms += (time.perf_counter() - t_tool0) * 1000.0
+                        all_results.extend(results)
+
+                        messages.append({"role": "assistant", "content": think_text})
+                        for r in results:
+                            resp_val = r["response"] if isinstance(r["response"], str) else json.dumps(r["response"])
+                            messages.append({"role": "tool", "content": f"<tool_response>\n{resp_val}\n</tool_response>"})
+                        continue
+
+                    if gate.tool_mode:
+                        # Malformed tool call JSON: never feed raw <tool_call> tokens to Talker
+                        _cancel_ack_timer()
+                        spoken = self._clean_malformed_tool_fallback(think_text)
+                        wav_np = await self._run_mlx(self._synthesize_fallback_sync, spoken)
+                        self.last_timings = timings
+                        return TurnResult(hint_text or "", all_calls, all_results, spoken, wav_np, self.cfg.sample_rate_out)
+
+                    # No tool calls -> synthesize spoken reply (non-overlapped Step 1 path or talker=None)
+                    _cancel_ack_timer()
+                    spoken = strip_tool_calls(think_text) or "Done."
+                    if self.model.talker is None or self.model.code2wav is None:
+                        self.last_timings = timings
+                        return TurnResult(
+                            hint_text or "",
+                            all_calls,
+                            all_results,
+                            spoken,
+                            np.zeros(0, dtype=np.float32),
+                            self.cfg.sample_rate_out,
+                        )
+                    _, wav_np, t_first_ms, c2w_first_ms, n_frames, first_audio_ts = await self._run_mlx(
+                        self._run_overlapped_or_replay_talker_sync,
+                        input_ids=pf["input_ids"],
+                        inputs_embeds=pf["inputs_embeds"],
+                        tail_hidden=pf["tail_hidden"],
+                        matched=pf["matched"],
+                        first_token_id=gen_tokens[0],
+                        token_iter=iter(gen_tokens[1:]),
+                        on_first_audio=_cancel_ack_timer,
+                    )
+                    _finalize_audio_timings(wav_np, t_first_ms, c2w_first_ms, n_frames, first_audio_ts)
+                    self.last_timings = timings
+                    return TurnResult(hint_text or "", all_calls, all_results, spoken, wav_np, self.cfg.sample_rate_out)
+
+                # Overlapped Step 2+ path: Thinker resolved to 'stream' -> Talker starts immediately
+                tool_detected = threading.Event()
+                captured_tokens = list(prefix_tokens)
+
+                def _guarded_iter() -> Iterator[int]:
+                    for tok_p in prefix_tokens[1:]:
+                        if tok_p == IM_END_ID:
+                            return
+                        yield tok_p
+                    for nxt in self._make_thinker_iter(prefix_tokens[-1], turn_cache):
+                        captured_tokens.append(nxt)
+                        nxt_txt = self.processor.tokenizer.decode([nxt])
+                        st = gate.feed(nxt, nxt_txt)
+                        if st == "tool":
+                            tool_detected.set()
+                            _start_ack_timer()
+                            return
+                        yield nxt
+
+                gen_ids, wav_np, t_first_ms, c2w_first_ms, n_frames, first_audio_ts = await self._run_mlx(
+                    self._run_overlapped_or_replay_talker_sync,
+                    input_ids=pf["input_ids"],
+                    inputs_embeds=pf["inputs_embeds"],
+                    tail_hidden=pf["tail_hidden"],
+                    matched=pf["matched"],
+                    first_token_id=prefix_tokens[0],
+                    token_iter=_guarded_iter(),
+                    stop_event=tool_detected,
+                    on_first_audio=_cancel_ack_timer,
+                )
+
+                if tool_detected.is_set() and not self.barge_in.is_aborted:
+                    full_tokens = await self._run_mlx(self._decode_remaining_thinker_sync, captured_tokens, turn_cache)
+                    if self.barge_in.is_aborted:
+                        break
+                    think_text = self.processor.tokenizer.decode(full_tokens, skip_special_tokens=True)
+                    calls = extract_tool_calls(think_text)
+                    if calls:
+                        all_calls.extend(calls)
+                        t_tool0 = time.perf_counter()
+                        if tool_response_override is not None:
+                            results = [
+                                {"name": c["name"], "response": tool_response_override[min(i, len(tool_response_override) - 1)]}
+                                for i, c in enumerate(calls)
+                            ]
+                        elif self.executor is not None:
+                            results = await self.executor.execute_all(calls, confirmed=confirmed)
+                        else:
+                            results = [{"name": c["name"], "response": {"ok": True}} for c in calls]
+                        timings.tool_exec_ms += (time.perf_counter() - t_tool0) * 1000.0
+                        all_results.extend(results)
+                        messages.append({"role": "assistant", "content": think_text})
+                        for r in results:
+                            resp_val = r["response"] if isinstance(r["response"], str) else json.dumps(r["response"])
+                            messages.append({"role": "tool", "content": f"<tool_response>\n{resp_val}\n</tool_response>"})
+                        continue
+
+                    _cancel_ack_timer()
+                    spoken = self._clean_malformed_tool_fallback(think_text)
+                    wav_np = await self._run_mlx(self._synthesize_fallback_sync, spoken)
+                    self.last_timings = timings
+                    return TurnResult(hint_text or "", all_calls, all_results, spoken, wav_np, self.cfg.sample_rate_out)
+
+                if self.barge_in.is_aborted:
+                    _cancel_ack_timer()
+                    self.last_timings = timings
+                    return TurnResult(hint_text or "", all_calls, all_results, "Aborted.", wav_np, self.cfg.sample_rate_out)
+
+                _cancel_ack_timer()
+                spoken = strip_tool_calls(self.processor.tokenizer.decode(gen_ids, skip_special_tokens=True)) or "Done."
+                _finalize_audio_timings(wav_np, t_first_ms, c2w_first_ms, n_frames, first_audio_ts)
+                self.last_timings = timings
+                return TurnResult(hint_text or "", all_calls, all_results, spoken, wav_np, self.cfg.sample_rate_out)
+
+            _cancel_ack_timer()
+            self.last_timings = timings
+            final_text = "Aborted." if self.barge_in.is_aborted else "Done."
+            return TurnResult(hint_text or "", all_calls, all_results, final_text, np.zeros(0, dtype=np.float32), self.cfg.sample_rate_out)
+        finally:
+            _cancel_ack_timer()
+            self._active_ack_cancel = None
