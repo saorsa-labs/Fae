@@ -181,6 +181,20 @@ mod tests {
                 Err(X0xError::InvalidApiToken)
             ));
 
+            // A FIFO must be rejected before `open()`, which would block with no writer.
+            let fifo = dir.join("api.fifo");
+            let _ = std::fs::remove_file(&fifo);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(made.success());
+            assert!(matches!(
+                ApiToken::load_from_file(&fifo),
+                Err(X0xError::InvalidApiToken)
+            ));
+
+            let _ = std::fs::remove_file(&fifo);
             let _ = std::fs::remove_file(&link);
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_dir(&dir);
@@ -505,6 +519,53 @@ mod tests {
         assert_eq!(health.status, "healthy");
         assert_eq!(health.version, "0.65.0");
         assert_eq!(health.peers, 2);
+        let _ = handle.join();
+
+        // 10. Whitespace in, before the colon of, or in place of a header name -> rejected
+        for resp in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\n{}"[..],
+            &b"HTTP/1.1 200 OK\r\n Content-Length: 2\r\n\r\n{}"[..],
+            &b"HTTP/1.1 200 OK\r\n: 2\r\n\r\n{}"[..],
+        ] {
+            let (http, h) = serve_raw_once(resp);
+            assert!(matches!(
+                X0xClient::new(http).health(),
+                Err(X0xError::MalformedHttp("invalid header name"))
+            ));
+            let _ = h.join();
+        }
+    }
+
+    #[test]
+    fn call_deadline_is_enforced_between_chunk_trailer_lines() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let _ =
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n");
+                // Drip trailers for ~3 s, each well inside a single read timeout.
+                for _ in 0..60 {
+                    if sock.write_all(b"X-T: 1\r\n").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let http = LoopbackHttp::new(
+            LoopbackAddr::parse(&addr.to_string()).expect("loopback"),
+            None,
+        )
+        .with_call_deadline(Duration::from_millis(300));
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::Io(_))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
         let _ = handle.join();
     }
 

@@ -235,7 +235,8 @@ impl ApiToken {
     pub fn load_from_file(path: &Path) -> Result<Self, X0xError> {
         match std::fs::symlink_metadata(path) {
             Ok(sm) => {
-                if sm.file_type().is_symlink() {
+                // Also rejects FIFOs/devices up front, since `open()` could block on them.
+                if !sm.file_type().is_file() {
                     return Err(X0xError::InvalidApiToken);
                 }
             }

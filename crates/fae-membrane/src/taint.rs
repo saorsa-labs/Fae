@@ -204,11 +204,13 @@ impl<'de> Deserialize<'de> for UntrustedText {
     }
 }
 
-/// Non-cloneable capability token representing a verified local owner input
-/// boundary (holding a live `std::io::StdinLock`).
+/// Non-cloneable compile-time marker for the local owner input boundary, minted
+/// while holding a `std::io::StdinLock`.
 ///
-/// Prevents arbitrary library code from fabricating `OwnerText` from arbitrary
-/// strings or from an `UntrustedText` display preview.
+/// It makes every `OwnerText` construction site explicit and stops text being
+/// promoted by accident. It is not an unforgeable capability: any crate in the
+/// process can lock stdin, mint one, and call [`OwnerInputCap::admit`] with an
+/// arbitrary string. Callers must pass only text actually read from the owner.
 ///
 /// ```compile_fail
 /// use fae_membrane::OwnerInputCap;
@@ -231,8 +233,8 @@ impl OwnerInputCap {
     }
 }
 
-/// Text directly entered by the local owner (constructed strictly through
-/// [`OwnerInputCap`], never from arbitrary strings).
+/// Text entered by the local owner. Constructed only through [`OwnerInputCap`],
+/// whose holder is responsible for passing genuine owner input.
 ///
 /// ```compile_fail
 /// use fae_membrane::OwnerText;

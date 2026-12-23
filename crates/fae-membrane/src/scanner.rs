@@ -33,6 +33,14 @@ impl ScanResult {
     pub fn should_block_delegation(&self) -> bool {
         self.severity >= Severity::SensitiveInline
     }
+
+    /// Threshold for blocking remote egress (`>= LikelyCredential`, `one_time_code`,
+    /// or `credential_phrase`).
+    pub fn should_block_remote_egress(&self) -> bool {
+        self.severity >= Severity::LikelyCredential
+            || self.labels.contains(&"one_time_code")
+            || self.labels.contains(&"credential_phrase")
+    }
 }
 
 /// Outcome of storage redaction.
@@ -245,11 +253,10 @@ pub fn redact_for_storage(text: &str) -> Redacted {
     Redacted::Masked(output)
 }
 
-/// True if `text` reaches the remote egress block threshold (`>= LikelyCredential`
-/// or `one_time_code`).
+/// True if `text` reaches the remote egress block threshold (`>= LikelyCredential`,
+/// `one_time_code`, or `credential_phrase`).
 pub fn should_block_remote_egress(text: &str) -> bool {
-    let result = scan(text);
-    result.severity >= Severity::LikelyCredential || result.labels.contains(&"one_time_code")
+    scan(text).should_block_remote_egress()
 }
 
 #[cfg(test)]
@@ -479,6 +486,14 @@ mod tests {
             redact_for_storage("clean hello"),
             Redacted::Clean("clean hello".into())
         );
+    }
+
+    #[test]
+    fn remote_egress_blocks_otp_and_credential_phrases() {
+        assert!(should_block_remote_egress("your otp is 987654"));
+        assert!(should_block_remote_egress("my backup code is 1234-5678"));
+        assert!(should_block_remote_egress("session token: abc123"));
+        assert!(!should_block_remote_egress("clean hello"));
     }
 
     #[test]

@@ -13,7 +13,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_TRAILER_BYTES: usize = 4 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(15);
+/// Must exceed `x0xd`'s 16 s `/direct/send` budget (2 attempts x 8 s).
+const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(20);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Pure-Rust loopback-only HTTP/1.1 transport over `std::net::TcpStream`.
@@ -73,7 +74,12 @@ impl LoopbackHttp {
 
         let path = req.path_and_query();
         let host = self.addr.socket_addr();
-        let mut wire = Zeroizing::new(String::with_capacity(256));
+        // Pre-size so the buffer never reallocates once the token is written: a
+        // reallocation would free the old copy without zeroizing it. The fixed
+        // request line and header text fits in 256 bytes; the path and token vary.
+        let token_len = self.token.as_ref().map_or(0, |t| t.as_str().len());
+        let capacity = 256 + path.len() + token_len;
+        let mut wire = Zeroizing::new(String::with_capacity(capacity));
         let _ = write!(
             wire,
             "{} {} HTTP/1.1\r\nHost: {}\r\nAccept: {}\r\nConnection: close\r\n",
@@ -168,6 +174,8 @@ fn remaining_until(deadline: Instant) -> Result<Duration, X0xError> {
     Ok(rem)
 }
 
+/// Bound the next socket read by the time left until `deadline`. Not capped at
+/// `IO_TIMEOUT`: `x0xd` may stay silent for its full send budget before replying.
 fn apply_deadline(
     reader: &BufReader<TcpStream>,
     deadline: Option<Instant>,
@@ -176,7 +184,7 @@ fn apply_deadline(
         let rem = remaining_until(dl)?;
         reader
             .get_ref()
-            .set_read_timeout(Some(rem.min(IO_TIMEOUT)))
+            .set_read_timeout(Some(rem))
             .map_err(|e| X0xError::Io(e.to_string()))?;
     }
     Ok(())
@@ -277,7 +285,10 @@ fn read_response_head(
         let Some((name, value)) = trimmed.split_once(':') else {
             return Err(X0xError::MalformedHttp("header line missing colon"));
         };
-        let lower = name.trim().to_ascii_lowercase();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(X0xError::MalformedHttp("invalid header name"));
+        }
+        let lower = name.to_ascii_lowercase();
         let val = value.trim();
         if lower == "transfer-encoding" {
             if has_transfer_encoding {
@@ -351,12 +362,18 @@ fn parse_chunk_size_line(line: &str) -> Result<usize, X0xError> {
     usize::from_str_radix(size_hex, 16).map_err(|_| X0xError::MalformedHttp("invalid chunk size"))
 }
 
-fn drain_chunk_trailers<R: BufRead>(reader: &mut R) -> Result<(), X0xError> {
+/// Drain trailers up to the final empty line, running `before_line` ahead of each
+/// read so callers with a deadline can enforce it per line.
+fn drain_chunk_trailers<R: BufRead>(
+    reader: &mut R,
+    before_line: impl Fn(&R) -> Result<(), X0xError>,
+) -> Result<(), X0xError> {
     let mut trailer_bytes = 0usize;
     loop {
         if trailer_bytes >= MAX_TRAILER_BYTES {
             return Err(X0xError::MalformedHttp("chunk trailers too large"));
         }
+        before_line(reader)?;
         let line = read_crlf_line_bounded(reader, MAX_TRAILER_BYTES - trailer_bytes)?;
         trailer_bytes += line.len();
         let trimmed = line
@@ -379,8 +396,7 @@ fn read_chunked_bounded(
         let size_line = read_crlf_line_bounded(reader, 128)?;
         let size = parse_chunk_size_line(&size_line)?;
         if size == 0 {
-            apply_deadline(reader, deadline)?;
-            drain_chunk_trailers(reader)?;
+            drain_chunk_trailers(reader, |r| apply_deadline(r, deadline))?;
             break;
         }
         if out.len().saturating_add(size) > max {
@@ -465,7 +481,7 @@ impl<R: BufRead> Read for ChunkedReader<R> {
             let size = parse_chunk_size_line(&size_line)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
             if size == 0 {
-                drain_chunk_trailers(&mut self.inner).map_err(|e| {
+                drain_chunk_trailers(&mut self.inner, |_| Ok(())).map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
                 })?;
                 self.done = true;

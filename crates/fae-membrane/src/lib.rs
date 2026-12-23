@@ -206,6 +206,10 @@ mod tests {
 
         assert!(check_egress(&label, &c_dm, &peer, "pass\u{200b}word=hunter2").is_denied());
         assert!(check_egress(&label, &c_dm, &peer, "your otp is 123456").is_denied());
+        assert_eq!(
+            check_egress(&label, &c_dm, &peer, "my backup code is 1234-5678"),
+            EgressDecision::Deny(DenyReason::SensitiveContent(vec!["credential_phrase"]))
+        );
 
         // Mentioning a 64-hex AgentId in a DM is allowed.
         let peer_hex = sample_agent(0xab).to_hex();

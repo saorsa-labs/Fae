@@ -175,6 +175,12 @@ impl FileAuditSink {
                         "refusing to open symlink as audit log".to_owned(),
                     ));
                 }
+                // Checked before `open()`, which could block on a FIFO or device.
+                if !meta.file_type().is_file() {
+                    return Err(GateError::AuditIo(
+                        "audit log path is not a regular file".to_owned(),
+                    ));
+                }
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,

@@ -626,6 +626,20 @@ mod tests {
         assert_eq!(mode_after_symlink_attempt, 0o644);
         let _ = std::fs::remove_file(&link);
 
+        // A pre-existing FIFO must be rejected before `open()`.
+        let fifo = dir.join("audit.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        assert!(matches!(
+            AuditLog::open_file(&fifo),
+            Err(GateError::AuditIo(_))
+        ));
+        let _ = std::fs::remove_file(&fifo);
+
         let audit = AuditLog::open_file(&path).expect("open_file");
         let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::scanner::{scan, Severity};
+use crate::scanner::scan;
 use crate::types::{Compartment, DataTier, Label, RecipientSet};
 
 /// Reason an egress attempt was denied. Carries structured labels only — never payload text.
@@ -36,7 +36,8 @@ impl EgressDecision {
 ///
 /// Rules (fail-closed):
 /// 1. `label.compartment` must match `from`.
-/// 2. Secret scan severity `>= Severity::LikelyCredential` or `one_time_code` always denies.
+/// 2. Secret scan severity `>= Severity::LikelyCredential`, `one_time_code`, or
+///    `credential_phrase` always denies.
 /// 3. `T0Secret` and `T1Sealed` never egress.
 /// 4. `T2Private` may egress to `Owner` only.
 /// 5. `T3Shareable(allowed)` requires `to ⊆ allowed`.
@@ -51,9 +52,7 @@ pub fn check_egress(
     }
 
     let scan_result = scan(body);
-    if scan_result.severity >= Severity::LikelyCredential
-        || scan_result.labels.contains(&"one_time_code")
-    {
+    if scan_result.should_block_remote_egress() {
         return EgressDecision::Deny(DenyReason::SensitiveContent(scan_result.labels));
     }
 

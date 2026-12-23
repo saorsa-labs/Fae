@@ -160,7 +160,7 @@ impl DmStream {
     ///
     /// Returns `Ok(None)` on EOF, read timeout, or `event: live` when draining.
     pub fn next_dm(&mut self) -> Result<Option<InboundDm>, X0xError> {
-        match self.read_next_event(false)? {
+        match self.read_next_event(false, None)? {
             Some(SseFrameResult::Dm(dm)) => Ok(Some(dm)),
             Some(SseFrameResult::LiveMarker | SseFrameResult::Ignore) | None => Ok(None),
         }
@@ -183,7 +183,7 @@ impl DmStream {
             if Instant::now() >= end {
                 break;
             }
-            match self.read_next_event(true) {
+            match self.read_next_event(true, Some(end)) {
                 Ok(Some(SseFrameResult::Dm(dm))) => out.push(dm),
                 Ok(Some(SseFrameResult::LiveMarker)) | Ok(None) => break,
                 Ok(Some(SseFrameResult::Ignore)) => continue,
@@ -204,12 +204,23 @@ impl DmStream {
         self.collect_bounded(1000, Duration::from_secs(5))
     }
 
-    fn read_next_event(&mut self, stop_on_live: bool) -> Result<Option<SseFrameResult>, X0xError> {
+    /// Read lines until a frame completes. `deadline` is checked before every line
+    /// so keepalive comments or never-terminated frames cannot outlast it.
+    fn read_next_event(
+        &mut self,
+        stop_on_live: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<SseFrameResult>, X0xError> {
         let mut event_name: Option<String> = None;
         let mut data_buf = String::new();
         let mut has_data = false;
 
         loop {
+            if let Some(end) = deadline {
+                if Instant::now() >= end {
+                    return Ok(None);
+                }
+            }
             match read_bounded_sse_line(&mut self.reader, MAX_SSE_LINE_BYTES)? {
                 SseLineRead::Line(line) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -499,6 +510,54 @@ impl<T: X0xTransport> X0xClient<T> {
                 http_status: 202,
             }),
             status => Err(X0xError::HttpStatus { status }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufReader;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    /// Endless reader that repeats one SSE line forever without EOF or timeout.
+    struct RepeatLine {
+        line: &'static [u8],
+        pos: usize,
+    }
+
+    impl Read for RepeatLine {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            for slot in buf.iter_mut() {
+                *slot = self.line[self.pos];
+                self.pos = (self.pos + 1) % self.line.len();
+            }
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn collect_bounded_deadline_holds_against_endless_pings_and_incomplete_frames() {
+        for line in [&b": ping\n"[..], &b"event: direct_message\n"[..]] {
+            let (tx, rx) = mpsc::channel();
+            // Run off-thread so a regression fails the test instead of hanging it.
+            thread::spawn(move || {
+                let mut stream = DmStream {
+                    reader: Box::new(BufReader::new(RepeatLine { line, pos: 0 })),
+                    seen_live: false,
+                };
+                let start = Instant::now();
+                let msgs = stream.collect_bounded(10, Duration::from_millis(100));
+                let _ = tx.send((msgs.map(|m| m.len()), start.elapsed()));
+            });
+            let (count, elapsed) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("collect_bounded must return at its deadline");
+            assert_eq!(count.expect("no error"), 0);
+            assert!(elapsed >= Duration::from_millis(100));
+            assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
         }
     }
 }
