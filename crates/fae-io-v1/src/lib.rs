@@ -11,6 +11,7 @@
 use std::fmt;
 use std::io::{BufRead, Read};
 
+use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -112,15 +113,33 @@ impl<const N: usize> Serialize for BoundedText<N> {
 
 impl<'de, const N: usize> Deserialize<'de> for BoundedText<N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        if s.len() > N {
-            return Err(serde::de::Error::custom(format!(
-                "text length {} exceeds maximum {} bytes",
-                s.len(),
-                N
-            )));
+        deserializer.deserialize_str(BoundedTextVisitor::<N>)
+    }
+}
+
+/// Checks the byte limit before copying, so oversized input is never cloned
+/// into an owned `String`.
+///
+/// Streaming callers must still cap raw input themselves (see
+/// [`read_bounded_line`]): the JSON parser may buffer an escaped string before
+/// this visitor sees it.
+struct BoundedTextVisitor<const N: usize>;
+
+impl<const N: usize> Visitor<'_> for BoundedTextVisitor<N> {
+    type Value = BoundedText<N>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a string of at most {N} UTF-8 bytes")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.len() > N {
+            return Err(E::custom(IoError::TextTooLong {
+                len: v.len(),
+                max: N,
+            }));
         }
-        Ok(Self(s))
+        Ok(BoundedText(v.to_owned()))
     }
 }
 
@@ -143,9 +162,9 @@ impl Sha256Hex {
             return Err(IoError::InvalidSha256Hex);
         }
         let mut out = [0u8; 32];
-        for (i, pair) in bytes.chunks_exact(2).enumerate() {
-            let hi = decode_lower_hex(pair[0]).ok_or(IoError::InvalidSha256Hex)?;
-            let lo = decode_lower_hex(pair[1]).ok_or(IoError::InvalidSha256Hex)?;
+        for (i, &[hi, lo]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+            let hi = decode_lower_hex(hi).ok_or(IoError::InvalidSha256Hex)?;
+            let lo = decode_lower_hex(lo).ok_or(IoError::InvalidSha256Hex)?;
             out[i] = (hi << 4) | lo;
         }
         Ok(Self(out))
@@ -293,7 +312,7 @@ pub fn read_bounded_line<R: BufRead>(
     max_bytes: usize,
 ) -> Result<Option<String>, IoError> {
     let mut raw = Vec::new();
-    let mut limited = reader.take((max_bytes + 1) as u64);
+    let mut limited = reader.take(max_bytes.saturating_add(1) as u64);
     let n = limited
         .read_until(b'\n', &mut raw)
         .map_err(|e| IoError::Io(e.to_string()))?;
@@ -417,6 +436,14 @@ mod tests {
         let too_big = "a".repeat(4097);
         let big_json = format!(r#"{{"type":"say","via":"typed","text":"{too_big}"}}"#);
         assert!(parse_input_line(&big_json).is_err());
+
+        // Escaped, reader-backed, and multi-byte strings obey the same byte limit.
+        type Four = BoundedText<4>;
+        let escaped: Four = serde_json::from_str(r#""a\nb""#).expect("fits");
+        assert_eq!(escaped.as_str(), "a\nb");
+        assert!(serde_json::from_str::<Four>(r#""ab\ncd""#).is_err());
+        assert!(serde_json::from_reader::<_, Four>(Cursor::new(br#""abcde""#)).is_err());
+        assert!(serde_json::from_str::<Four>("\"\u{e9}\u{e9}\u{e9}\"").is_err());
     }
 
     #[test]
@@ -425,6 +452,15 @@ mod tests {
         assert_eq!(
             read_bounded_line(&mut cursor, 32).unwrap_err(),
             IoError::LineTooLong { max: 32 }
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_accepts_usize_max_without_overflow() {
+        let mut cursor = Cursor::new(b"hi\nrest".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut cursor, usize::MAX).expect("no overflow"),
+            Some("hi\n".to_owned())
         );
     }
 

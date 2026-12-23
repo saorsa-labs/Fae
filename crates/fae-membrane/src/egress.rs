@@ -36,7 +36,7 @@ impl EgressDecision {
 ///
 /// Rules (fail-closed):
 /// 1. `label.compartment` must match `from`.
-/// 2. Secret scan severity `>= Severity::LikelyCredential` always denies.
+/// 2. Secret scan severity `>= Severity::LikelyCredential` or `one_time_code` always denies.
 /// 3. `T0Secret` and `T1Sealed` never egress.
 /// 4. `T2Private` may egress to `Owner` only.
 /// 5. `T3Shareable(allowed)` requires `to ⊆ allowed`.
@@ -51,7 +51,9 @@ pub fn check_egress(
     }
 
     let scan_result = scan(body);
-    if scan_result.severity >= Severity::LikelyCredential {
+    if scan_result.severity >= Severity::LikelyCredential
+        || scan_result.labels.contains(&"one_time_code")
+    {
         return EgressDecision::Deny(DenyReason::SensitiveContent(scan_result.labels));
     }
 

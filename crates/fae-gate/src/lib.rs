@@ -22,7 +22,8 @@ pub use audit::{
 };
 pub use capsule::{
     compute_shown_sha256, Action, ActionCapsule, AuthorisedAction, CapsuleVerifier,
-    Ed25519Verifier, Gate, Pending, PendingId, MAX_SHOWN_BYTES,
+    Ed25519Verifier, Gate, Pending, PendingId, MAX_ISSUED_NONCES, MAX_PENDING_APPROVALS,
+    MAX_SHOWN_BYTES,
 };
 pub use clock::{Clock, ClockReading, ManualClock, SystemClock};
 pub use envelope::{
@@ -140,7 +141,7 @@ mod tests {
         );
 
         let capsule = gate
-            .approve(pending.id(), pending.shown_sha256())
+            .approve(pending.id(), Origin::OwnerTyped, pending.shown_sha256())
             .expect("approve");
         let auth = gate.authorise(capsule).expect("authorise");
         assert!(auth.claim().is_ok());
@@ -153,11 +154,204 @@ mod tests {
 
         let lines = handle.lines();
         assert_eq!(lines.len(), 2);
-        let reconciled = AuditLog::reconcile_outcomes(&lines.join("\n"));
+        let reconciled = AuditLog::reconcile_outcomes(&lines.join("\n")).expect("reconcile");
         assert_eq!(
             reconciled.get(&receipt.logical_id),
             Some(&Outcome::Committed)
         );
+    }
+
+    #[test]
+    fn settle_committed_requires_claim_and_approve_enforces_approver_origin() {
+        let (audit, _) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+
+        // Speech cannot approve a commit even if proposal came from OwnerTyped.
+        let p_speech = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        assert_eq!(
+            gate.approve(p_speech.id(), Origin::OwnerSpeech, p_speech.shown_sha256())
+                .unwrap_err(),
+            GateError::MatrixDenied(MatrixDenyReason::SpeechCannotCommit)
+        );
+
+        // Peer cannot approve a commit.
+        let p_peer = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        assert_eq!(
+            gate.approve(p_peer.id(), Origin::Peer(agent(9)), p_peer.shown_sha256())
+                .unwrap_err(),
+            GateError::MatrixDenied(MatrixDenyReason::PeerOriginDenied)
+        );
+
+        // Model cannot self-approve an irreversible commit.
+        let p_model = gate
+            .propose(Origin::Model, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        assert_eq!(
+            gate.approve(p_model.id(), Origin::Model, p_model.shown_sha256())
+                .unwrap_err(),
+            GateError::ApproverMustBeOwner
+        );
+
+        // Settling an unclaimed AuthorisedAction as Committed must fail.
+        let p = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        let cap = gate
+            .approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+            .expect("approve");
+        let auth = gate.authorise(cap).expect("authorise");
+        assert_eq!(
+            gate.settle(auth, Outcome::Committed).unwrap_err(),
+            GateError::ActionNotClaimed
+        );
+    }
+
+    #[test]
+    fn pending_approvals_and_issued_nonces_expire_and_are_capped() {
+        let (audit, _) = AuditLog::in_memory();
+        let clock = Arc::new(ManualClock::new(10_000, 0));
+        let gate = Gate::open(audit, Box::new(clock.clone()))
+            .expect("open")
+            .with_pending_ttl_ms(1_000)
+            .with_capsule_ttl_ms(500);
+
+        // Pending proposal expires after pending_ttl_ms.
+        let p = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "old"))
+            .expect("propose");
+        clock.advance_ms(1_000);
+        assert_eq!(
+            gate.approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+                .unwrap_err(),
+            GateError::PendingExpired
+        );
+
+        // Cap pending approvals at MAX_PENDING_APPROVALS.
+        for i in 0..MAX_PENDING_APPROVALS {
+            gate.propose(
+                Origin::OwnerTyped,
+                Taint::Clean,
+                dm_action(agent(1), &format!("msg-{i}")),
+            )
+            .expect("within cap");
+        }
+        assert_eq!(
+            gate.propose(
+                Origin::OwnerTyped,
+                Taint::Clean,
+                dm_action(agent(1), "over")
+            )
+            .unwrap_err(),
+            GateError::TooManyPending {
+                max: MAX_PENDING_APPROVALS
+            }
+        );
+
+        // Advancing clock past pending TTL prunes expired entries so new proposals succeed.
+        clock.advance_ms(1_000);
+        assert!(gate
+            .propose(
+                Origin::OwnerTyped,
+                Taint::Clean,
+                dm_action(agent(1), "fresh")
+            )
+            .is_ok());
+
+        // Advancing clock past capsule TTL prunes unconsumed issued nonces.
+        for _ in 0..MAX_ISSUED_NONCES {
+            let pend = gate
+                .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "cap"))
+                .expect("propose");
+            let _cap = gate
+                .approve(pend.id(), Origin::OwnerTyped, pend.shown_sha256())
+                .expect("approve");
+        }
+        let extra = gate
+            .propose(
+                Origin::OwnerTyped,
+                Taint::Clean,
+                dm_action(agent(2), "over"),
+            )
+            .expect("propose");
+        assert_eq!(
+            gate.approve(extra.id(), Origin::OwnerTyped, extra.shown_sha256())
+                .unwrap_err(),
+            GateError::TooManyIssuedNonces {
+                max: MAX_ISSUED_NONCES
+            }
+        );
+        clock.advance_ms(500);
+        let after = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "ok"))
+            .expect("propose");
+        assert!(gate
+            .approve(after.id(), Origin::OwnerTyped, after.shown_sha256())
+            .is_ok());
+    }
+
+    #[test]
+    fn reconcile_outcomes_is_fail_closed() {
+        // 1. Settlement without Intent fails closed.
+        let stray_settlement = serde_json::to_string(&AuditRecord::Settlement {
+            logical_id: "fae-1".to_owned(),
+            capsule_digest_hex: "aa".repeat(32),
+            outcome: Outcome::Committed,
+            wall_ms: 100,
+        })
+        .expect("json");
+        assert!(matches!(
+            AuditLog::reconcile_outcomes(&stray_settlement),
+            Err(GateError::AuditCorrupt(_))
+        ));
+
+        // 2. Digest mismatch fails closed.
+        let intent = serde_json::to_string(&AuditRecord::Intent {
+            logical_id: "fae-2".to_owned(),
+            capsule_digest_hex: "aa".repeat(32),
+            pre_image: PreImage::ExternalNoPriorState,
+            wall_ms: 100,
+        })
+        .expect("json");
+        let bad_settle = serde_json::to_string(&AuditRecord::Settlement {
+            logical_id: "fae-2".to_owned(),
+            capsule_digest_hex: "bb".repeat(32),
+            outcome: Outcome::Committed,
+            wall_ms: 101,
+        })
+        .expect("json");
+        assert!(matches!(
+            AuditLog::reconcile_outcomes(&format!("{intent}\n{bad_settle}")),
+            Err(GateError::AuditCorrupt(_))
+        ));
+
+        // 3. Corrupt JSONL line fails closed.
+        assert!(matches!(
+            AuditLog::reconcile_outcomes(&format!("{intent}\nnot-json")),
+            Err(GateError::InvalidJson { .. })
+        ));
+
+        // 4. Terminal Committed is never overwritten by a later Failed/Unknown settlement.
+        let committed = serde_json::to_string(&AuditRecord::Settlement {
+            logical_id: "fae-2".to_owned(),
+            capsule_digest_hex: "aa".repeat(32),
+            outcome: Outcome::Committed,
+            wall_ms: 102,
+        })
+        .expect("json");
+        let later_failed = serde_json::to_string(&AuditRecord::Settlement {
+            logical_id: "fae-2".to_owned(),
+            capsule_digest_hex: "aa".repeat(32),
+            outcome: Outcome::Failed,
+            wall_ms: 103,
+        })
+        .expect("json");
+        let map = AuditLog::reconcile_outcomes(&format!("{intent}\n{committed}\n{later_failed}"))
+            .expect("reconcile");
+        assert_eq!(map.get("fae-2"), Some(&Outcome::Committed));
     }
 
     #[test]
@@ -188,12 +382,13 @@ mod tests {
         let mut wrong = pending.shown_sha256();
         wrong[0] ^= 0xff;
         assert_eq!(
-            gate.approve(pending.id(), wrong).unwrap_err(),
+            gate.approve(pending.id(), Origin::OwnerTyped, wrong)
+                .unwrap_err(),
             GateError::ShownHashMismatch
         );
         // Even with the right hash now, the pending entry was consumed.
         assert_eq!(
-            gate.approve(pending.id(), pending.shown_sha256())
+            gate.approve(pending.id(), Origin::OwnerTyped, pending.shown_sha256())
                 .unwrap_err(),
             GateError::PendingNotFound
         );
@@ -211,7 +406,9 @@ mod tests {
         let p = gate
             .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "a"))
             .expect("propose");
-        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        let cap = gate
+            .approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+            .expect("approve");
         let cap_replay = cap.clone_for_test();
         clock.advance_ms(1_000);
         assert_eq!(gate.authorise(cap).unwrap_err(), GateError::CapsuleExpired);
@@ -226,7 +423,9 @@ mod tests {
         let p2 = gate
             .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "b"))
             .expect("propose");
-        let cap2 = gate.approve(p2.id(), p2.shown_sha256()).expect("approve");
+        let cap2 = gate
+            .approve(p2.id(), Origin::OwnerTyped, p2.shown_sha256())
+            .expect("approve");
         clock.set_wall_ms(40_000);
         assert_eq!(gate.authorise(cap2).unwrap_err(), GateError::ClockRollback);
 
@@ -235,7 +434,9 @@ mod tests {
         let p3 = gate
             .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "c"))
             .expect("propose");
-        let cap3 = gate.approve(p3.id(), p3.shown_sha256()).expect("approve");
+        let cap3 = gate
+            .approve(p3.id(), Origin::OwnerTyped, p3.shown_sha256())
+            .expect("approve");
         let (audit2, _) = AuditLog::in_memory();
         let restarted_gate = Gate::open(audit2, Box::new(clock)).expect("restart");
         assert_eq!(
@@ -251,7 +452,9 @@ mod tests {
         let p = gate
             .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(3), "msg"))
             .expect("propose");
-        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        let cap = gate
+            .approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+            .expect("approve");
         assert!(matches!(gate.authorise(cap), Err(GateError::AuditIo(_))));
 
         // Crash after intent (no settle called) must reconcile as Unknown, never Committed.
@@ -260,11 +463,14 @@ mod tests {
         let p2 = gate2
             .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(3), "msg"))
             .expect("propose");
-        let cap2 = gate2.approve(p2.id(), p2.shown_sha256()).expect("approve");
+        let cap2 = gate2
+            .approve(p2.id(), Origin::OwnerTyped, p2.shown_sha256())
+            .expect("approve");
         let auth = gate2.authorise(cap2).expect("authorise");
         let lid = auth.logical_id().to_owned();
         drop(auth); // simulated crash before settle
-        let reconciled = AuditLog::reconcile_outcomes(&handle.lines().join("\n"));
+        let reconciled =
+            AuditLog::reconcile_outcomes(&handle.lines().join("\n")).expect("reconcile");
         assert_eq!(reconciled.get(&lid), Some(&Outcome::Unknown));
     }
 
@@ -279,7 +485,9 @@ mod tests {
                 dm_action(agent(4), "race"),
             )
             .expect("propose");
-        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        let cap = gate
+            .approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+            .expect("approve");
         let auth = Arc::new(gate.authorise(cap).expect("authorise"));
         let barrier = Arc::new(Barrier::new(16));
 
@@ -301,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_envelope_enforces_size_schema_unknown_fields_sender_and_sig() {
+    fn gate_envelope_enforces_size_schema_id_replay_sender_and_sig() {
         let (audit, _) = AuditLog::in_memory();
         let sender = agent(9);
         let other = agent(10);
@@ -318,10 +526,30 @@ mod tests {
         );
         let raw = serde_json::to_vec(&env).expect("serialize");
         let accepted = gate_envelope(&raw, &sender, &keys, &audit).expect("valid envelope");
+        assert_eq!(accepted.envelope_id(), "env-1");
+        assert_eq!(accepted.text().to_escaped_display(), "hello peer");
+
+        // Replaying the exact same valid envelope is rejected.
         assert_eq!(
-            accepted.text().as_tainted_str_for_display_only(),
-            "hello peer"
+            gate_envelope(&raw, &sender, &keys, &audit).unwrap_err(),
+            GateError::ReplayedEnvelope
         );
+
+        // Empty or >64 char or invalid-charset envelope_id is rejected.
+        for bad_id in ["", &"a".repeat(65), "bad id with spaces", "env/slash"] {
+            let bad_env = PeerEnvelope::sign(
+                &signing_key,
+                bad_id.to_owned(),
+                sender,
+                EnvelopeKind::DirectMessage,
+                "hi".to_owned(),
+            );
+            let bad_raw = serde_json::to_vec(&bad_env).expect("serialize");
+            assert_eq!(
+                gate_envelope(&bad_raw, &sender, &keys, &audit).unwrap_err(),
+                GateError::InvalidEnvelopeId
+            );
+        }
 
         // Oversized rejected before JSON parse.
         let oversized = vec![b' '; MAX_ENVELOPE_BYTES + 1];
@@ -346,34 +574,57 @@ mod tests {
         assert!(!err_str.contains("canary"));
 
         // Transport sender mismatch rejected.
+        let env2 = PeerEnvelope::sign(
+            &signing_key,
+            "env-2".to_owned(),
+            sender,
+            EnvelopeKind::DirectMessage,
+            "hello peer".to_owned(),
+        );
+        let raw2 = serde_json::to_vec(&env2).expect("serialize");
         assert_eq!(
-            gate_envelope(&raw, &other, &keys, &audit).unwrap_err(),
+            gate_envelope(&raw2, &other, &keys, &audit).unwrap_err(),
             GateError::EnvelopeSenderMismatch
         );
 
-        // Tampered body fails Ed25519 verify_strict.
-        let mut tampered: serde_json::Value = serde_json::from_slice(&raw).expect("val");
+        // Tampered body fails Ed25519 verify_strict and must NOT poison replay cache.
+        let mut tampered: serde_json::Value = serde_json::from_slice(&raw2).expect("val");
         tampered["body"] = serde_json::json!("tampered body");
         let tampered_raw = serde_json::to_vec(&tampered).expect("vec");
         assert_eq!(
             gate_envelope(&tampered_raw, &sender, &keys, &audit).unwrap_err(),
             GateError::InvalidSignature
         );
+        // Legitimate env-2 still succeeds after the forged attempt.
+        assert!(gate_envelope(&raw2, &sender, &keys, &audit).is_ok());
     }
 
     #[cfg(unix)]
     #[test]
-    fn file_audit_sink_enforces_0600_and_repairs_missing_newline() {
-        use std::os::unix::fs::PermissionsExt;
+    fn file_audit_sink_enforces_0600_rejects_symlinks_repairs_newline_and_poisons_on_error() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let dir = std::env::temp_dir().join(format!("fae-gate-audit-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("audit.jsonl");
+        let link = dir.join("audit-symlink.jsonl");
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&link);
 
         // Seed a torn file without trailing newline and overly permissive mode.
         std::fs::write(&path, r#"{"event":"torn"}"#).expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        // Symlink to the audit file must be rejected without modifying target permissions.
+        symlink(&path, &link).expect("symlink");
+        assert!(matches!(
+            AuditLog::open_file(&link),
+            Err(GateError::AuditIo(_))
+        ));
+        let mode_after_symlink_attempt =
+            std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode_after_symlink_attempt, 0o644);
+        let _ = std::fs::remove_file(&link);
 
         let audit = AuditLog::open_file(&path).expect("open_file");
         let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
@@ -392,6 +643,15 @@ mod tests {
         assert_eq!(lines[0], r#"{"event":"torn"}"#);
         assert!(lines[1].contains("pending_declined"));
 
+        // Verify poisoning after a write error (read-only File fails write_all).
+        let ro_file = std::fs::File::open(&path).expect("open ro");
+        let mut sink = FileAuditSink::from_file_for_test(ro_file);
+        assert!(!sink.is_poisoned());
+        assert!(sink.append_line(b"{}").is_err());
+        assert!(sink.is_poisoned());
+        let second_err = sink.append_line(b"{}").unwrap_err().to_string();
+        assert!(second_err.contains("poisoned"));
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }
@@ -407,7 +667,9 @@ mod tests {
             let p = gate
                 .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(5), "hello"))
                 .expect("propose");
-            let mut cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+            let mut cap = gate
+                .approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+                .expect("approve");
             let orig = cap.clone_for_test();
             cap.flip_signature_byte_for_test(byte_idx, flip);
 

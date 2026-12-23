@@ -1,5 +1,6 @@
 use std::fmt;
-use std::io::BufRead;
+use std::fs::OpenOptions;
+use std::io::{BufRead, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
@@ -7,13 +8,79 @@ use std::str::FromStr;
 use fae_gate::GateError;
 use fae_membrane::AgentId;
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Hard response body cap for synchronous x0xd HTTP calls (64 KiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 /// Hard line byte cap for SSE streaming lines (64 KiB).
 pub const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed size of an API token file on disk (4 KiB).
+const MAX_TOKEN_FILE_BYTES: usize = 4 * 1024;
+
+/// Maximum backfill limit accepted for `GET /direct/events?backfill=N`.
+pub const MAX_SSE_BACKFILL: usize = 1000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: Option<i32> = Some(0x0100);
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_O_NOFOLLOW: Option<i32> = Some(0o400_000);
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc64",
+        target_arch = "powerpc"
+    )
+))]
+const UNIX_O_NOFOLLOW: Option<i32> = Some(0o100_000);
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc64",
+                target_arch = "powerpc"
+            )
+        )
+    ))
+))]
+const UNIX_O_NOFOLLOW: Option<i32> = None;
 
 /// Closed allowlist of routes that `fae-x0x` can ever construct.
 ///
@@ -24,21 +91,27 @@ pub const ALLOWED_ROUTE_SNAPSHOT: &[(&str, &str)] = &[
     ("GET", "/status"),
     ("GET", "/agent"),
     ("GET", "/direct/events"),
-    ("GET", "/direct/receipt"),
+    ("GET", "/direct/receipts/{logical_id}"),
     ("POST", "/direct/send"),
 ];
 
 /// Errors returned by `fae-x0x`.
 #[derive(Debug, Error)]
 pub enum X0xError {
-    #[error("invalid loopback address: must be an IP literal on 127.0.0.0/8 or ::1 with port")]
+    #[error(
+        "invalid loopback address: must be an IP literal on 127.0.0.0/8 or ::1 with non-zero port"
+    )]
     InvalidLoopbackAddr,
     #[error("API token file has insecure permissions (must not be group/other readable)")]
     InsecureTokenFilePermissions,
-    #[error("invalid API token (empty or contains control characters)")]
+    #[error("invalid API token (empty, too large, non-regular file, or contains non-visible-ASCII bytes)")]
     InvalidApiToken,
     #[error("invalid query parameter for allowlisted route")]
     InvalidQueryParam,
+    #[error("pre-send connection/setup I/O error: {0}")]
+    PreSendIo(String),
+    #[error("pre-send request serialization error: {0}")]
+    PreSendSerialize(String),
     #[error("HTTP redirect rejected (status {0})")]
     RedirectRejected(u16),
     #[error("HTTP response exceeded maximum allowed size ({max} bytes)")]
@@ -55,7 +128,7 @@ pub enum X0xError {
         line: usize,
         column: usize,
     },
-    #[error("I/O error: {0}")]
+    #[error("post-send I/O error: {0}")]
     Io(String),
     #[error("gate error: {0}")]
     Gate(#[from] GateError),
@@ -75,16 +148,45 @@ impl X0xError {
             column: err.column(),
         }
     }
+
+    /// Returns `true` ONLY when this error proves no request was committed by
+    /// `x0xd` (safe to settle as `Outcome::Failed`).
+    ///
+    /// Any post-send I/O error, timeout, malformed HTTP/JSON response, HTTP 408,
+    /// redirect, or 5xx response returns `false` and MUST be settled as
+    /// `Outcome::Unknown` so callers do not blindly duplicate an irreversible DM.
+    pub fn is_definitively_not_sent(&self) -> bool {
+        match self {
+            Self::InvalidLoopbackAddr
+            | Self::InsecureTokenFilePermissions
+            | Self::InvalidApiToken
+            | Self::InvalidQueryParam
+            | Self::PreSendIo(_)
+            | Self::PreSendSerialize(_)
+            | Self::Gate(_) => true,
+            Self::HttpStatus { status } => (400..=499).contains(status) && *status != 408,
+            Self::RedirectRejected(_)
+            | Self::ResponseTooLarge { .. }
+            | Self::SseLineTooLarge { .. }
+            | Self::MalformedHttp(_)
+            | Self::JsonDecode { .. }
+            | Self::Io(_) => false,
+        }
+    }
 }
 
-/// Strictly validated loopback socket address (IP literal only; no DNS, no `"localhost"`).
+/// Strictly validated loopback socket address (IP literal only; no DNS, no `"localhost"`, non-zero port).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopbackAddr(SocketAddr);
 
 impl LoopbackAddr {
-    /// Parse an IP literal `ip:port` and verify strict loopback (`127.0.0.0/8` or `::1`).
+    /// Parse an IP literal `ip:port` and verify strict loopback (`127.0.0.0/8` or `::1`)
+    /// with a non-zero port.
     pub fn parse(raw: &str) -> Result<Self, X0xError> {
         let addr = SocketAddr::from_str(raw).map_err(|_| X0xError::InvalidLoopbackAddr)?;
+        if addr.port() == 0 {
+            return Err(X0xError::InvalidLoopbackAddr);
+        }
         let is_loopback = match addr.ip() {
             IpAddr::V4(v4) => v4.is_loopback(),
             // Ipv6Addr::is_loopback() matches ONLY `::1` (rejects IPv4-mapped `::ffff:*`).
@@ -106,22 +208,59 @@ impl LoopbackAddr {
 pub struct ApiToken(Zeroizing<String>);
 
 impl ApiToken {
-    /// Validate and wrap an API token string.
+    /// Validate and wrap an API token string, zeroizing the owned buffer in place
+    /// on both success and error.
     pub fn from_string(raw: String) -> Result<Self, X0xError> {
-        let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
-        if trimmed.is_empty()
-            || trimmed
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+        Self::from_zeroizing(Zeroizing::new(raw))
+    }
+
+    /// Validate and wrap a `Zeroizing<String>` bearer token without leaving
+    /// unzeroized copies. Requires strictly visible ASCII (`0x21..=0x7E`).
+    pub fn from_zeroizing(mut raw: Zeroizing<String>) -> Result<Self, X0xError> {
+        while raw.ends_with('\n') || raw.ends_with('\r') {
+            raw.pop();
+        }
+        if raw.is_empty()
+            || raw.len() > MAX_TOKEN_FILE_BYTES
+            || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
         {
             return Err(X0xError::InvalidApiToken);
         }
-        Ok(Self(Zeroizing::new(trimmed)))
+        Ok(Self(raw))
     }
 
-    /// Load an API token from disk, refusing group- or world-readable files on Unix.
+    /// Load an API token from disk in a single open: rejects symlinks (`O_NOFOLLOW`),
+    /// non-regular files, oversized files, and group/world-readable Unix modes,
+    /// reading directly into a zeroized buffer.
     pub fn load_from_file(path: &Path) -> Result<Self, X0xError> {
-        let meta = std::fs::metadata(path).map_err(|e| X0xError::Io(e.to_string()))?;
+        match std::fs::symlink_metadata(path) {
+            Ok(sm) => {
+                if sm.file_type().is_symlink() {
+                    return Err(X0xError::InvalidApiToken);
+                }
+            }
+            Err(e) => return Err(X0xError::PreSendIo(e.to_string())),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Some(flags) = UNIX_O_NOFOLLOW {
+                opts.custom_flags(flags);
+            }
+        }
+        let file = opts
+            .open(path)
+            .map_err(|e| X0xError::PreSendIo(e.to_string()))?;
+
+        let meta = file
+            .metadata()
+            .map_err(|e| X0xError::PreSendIo(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(X0xError::InvalidApiToken);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -129,11 +268,26 @@ impl ApiToken {
                 return Err(X0xError::InsecureTokenFilePermissions);
             }
         }
-        #[cfg(not(unix))]
-        let _ = meta;
 
-        let contents = std::fs::read_to_string(path).map_err(|e| X0xError::Io(e.to_string()))?;
-        Self::from_string(contents)
+        let mut buf = Zeroizing::new(Vec::new());
+        let mut limited = file.take((MAX_TOKEN_FILE_BYTES.saturating_add(1)) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| X0xError::PreSendIo(e.to_string()))?;
+        if buf.len() > MAX_TOKEN_FILE_BYTES {
+            return Err(X0xError::InvalidApiToken);
+        }
+
+        let raw_bytes = std::mem::take(&mut *buf);
+        let raw_str = match String::from_utf8(raw_bytes) {
+            Ok(s) => Zeroizing::new(s),
+            Err(err) => {
+                let mut invalid = err.into_bytes();
+                invalid.zeroize();
+                return Err(X0xError::InvalidApiToken);
+            }
+        };
+        Self::from_zeroizing(raw_str)
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -153,7 +307,7 @@ pub(crate) enum Route {
     Health,
     Status,
     Agent,
-    DirectEvents,
+    DirectEvents { backfill: Option<usize> },
     DirectReceipt { logical_id: String, to: AgentId },
     DirectSend,
 }
@@ -187,19 +341,24 @@ impl WireRequest {
         }
     }
 
-    pub(crate) fn direct_events() -> Self {
+    pub(crate) fn direct_events(backfill: Option<usize>) -> Self {
+        let clamped = backfill.map(|n| n.min(MAX_SSE_BACKFILL));
         Self {
-            route: Route::DirectEvents,
+            route: Route::DirectEvents { backfill: clamped },
             body: None,
         }
     }
 
     pub(crate) fn direct_receipt(logical_id: &str, to: AgentId) -> Result<Self, X0xError> {
+        // Matches x0x::dm::DmLogicalId::parse: 1..=128 chars of [a-z0-9._:-].
         if logical_id.is_empty()
             || logical_id.len() > 128
-            || !logical_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !logical_id.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b':'
+                )
+            })
         {
             return Err(X0xError::InvalidQueryParam);
         }
@@ -224,7 +383,7 @@ impl WireRequest {
             Route::Health
             | Route::Status
             | Route::Agent
-            | Route::DirectEvents
+            | Route::DirectEvents { .. }
             | Route::DirectReceipt { .. } => "GET",
             Route::DirectSend => "POST",
         }
@@ -235,9 +394,10 @@ impl WireRequest {
             Route::Health => "/health".to_owned(),
             Route::Status => "/status".to_owned(),
             Route::Agent => "/agent".to_owned(),
-            Route::DirectEvents => "/direct/events".to_owned(),
+            Route::DirectEvents { backfill: None } => "/direct/events".to_owned(),
+            Route::DirectEvents { backfill: Some(n) } => format!("/direct/events?backfill={n}"),
             Route::DirectReceipt { logical_id, to } => {
-                format!("/direct/receipt?logical_id={logical_id}&to={}", to.to_hex())
+                format!("/direct/receipts/{logical_id}?agent_id={}", to.to_hex())
             }
             Route::DirectSend => "/direct/send".to_owned(),
         }

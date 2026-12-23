@@ -22,7 +22,7 @@ pub use http::LoopbackHttp;
 pub use mock::{MockTransport, RecordedCall};
 pub use types::{
     ApiToken, LoopbackAddr, WireRequest, WireResponse, X0xError, X0xTransport,
-    ALLOWED_ROUTE_SNAPSHOT, MAX_HTTP_BODY_BYTES, MAX_SSE_LINE_BYTES,
+    ALLOWED_ROUTE_SNAPSHOT, MAX_HTTP_BODY_BYTES, MAX_SSE_BACKFILL, MAX_SSE_LINE_BYTES,
 };
 
 #[cfg(test)]
@@ -30,7 +30,10 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+    use std::time::Duration;
 
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
     use ed25519_dalek::SigningKey;
     use fae_gate::{
         Action, AuditLog, AuditSink, EnvelopeKind, Gate, GateError, ManualClock, Origin,
@@ -58,11 +61,45 @@ mod tests {
         }
     }
 
+    fn mint_auth(peer: AgentId, body: &str) -> fae_gate::AuthorisedAction {
+        let (audit, _) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        let pending = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(peer, body))
+            .expect("propose");
+        let capsule = gate
+            .approve(pending.id(), Origin::OwnerTyped, pending.shown_sha256())
+            .expect("approve");
+        gate.authorise(capsule).expect("authorise")
+    }
+
+    fn serve_raw_once(response: &'static [u8]) -> (LoopbackHttp, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response);
+                let _ = sock.flush();
+            }
+        });
+        let http = LoopbackHttp::new(
+            LoopbackAddr::parse(&addr.to_string()).expect("loopback"),
+            None,
+        );
+        (http, handle)
+    }
+
     #[test]
-    fn loopback_addr_rejects_non_loopback_and_hostnames() {
+    fn loopback_addr_rejects_non_loopback_hostnames_and_port_zero() {
         assert!(LoopbackAddr::parse("127.0.0.1:12700").is_ok());
         assert!(LoopbackAddr::parse("127.1.2.3:8080").is_ok());
         assert!(LoopbackAddr::parse("[::1]:12700").is_ok());
+
+        // Port 0 is rejected.
+        assert!(LoopbackAddr::parse("127.0.0.1:0").is_err());
+        assert!(LoopbackAddr::parse("[::1]:0").is_err());
 
         // Hostnames (even "localhost") are rejected — no DNS resolution.
         assert!(LoopbackAddr::parse("localhost:12700").is_err());
@@ -86,7 +123,7 @@ mod tests {
                 ("GET", "/status"),
                 ("GET", "/agent"),
                 ("GET", "/direct/events"),
-                ("GET", "/direct/receipt"),
+                ("GET", "/direct/receipts/{logical_id}"),
                 ("POST", "/direct/send"),
             ]
         );
@@ -99,19 +136,30 @@ mod tests {
     }
 
     #[test]
-    fn api_token_redacts_debug_and_enforces_unix_permissions() {
-        let token = ApiToken::from_string("super-secret-token-value\n".to_owned()).expect("valid");
+    fn api_token_enforces_visible_ascii_symlink_rejection_and_unix_permissions() {
+        let token =
+            ApiToken::from_string("super-secret-token-value\r\n".to_owned()).expect("valid");
         let dbg = format!("{token:?}");
         assert!(!dbg.contains("super-secret-token-value"));
         assert_eq!(dbg, "ApiToken([REDACTED])");
 
         assert!(ApiToken::from_string("bad\r\nHeader: injected".to_owned()).is_err());
+        assert!(ApiToken::from_string("bad space".to_owned()).is_err());
+        assert!(ApiToken::from_string("non-ascii-\u{0085}-c1".to_owned()).is_err());
+        assert!(ApiToken::from_string("emoji-\u{1F600}".to_owned()).is_err());
         assert!(ApiToken::from_string("".to_owned()).is_err());
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let path = std::env::temp_dir().join(format!("fae-token-test-{}", std::process::id()));
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir =
+                std::env::temp_dir().join(format!("fae-token-test-dir-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("api.token");
+            let link = dir.join("api-link.token");
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&link);
+
             std::fs::write(&path, "secret-token\n").expect("write");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
             assert!(matches!(
@@ -121,26 +169,28 @@ mod tests {
 
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
             assert!(ApiToken::load_from_file(&path).is_ok());
+
+            // Symlinks and directories must be rejected.
+            symlink(&path, &link).expect("symlink");
+            assert!(matches!(
+                ApiToken::load_from_file(&link),
+                Err(X0xError::InvalidApiToken)
+            ));
+            assert!(matches!(
+                ApiToken::load_from_file(&dir),
+                Err(X0xError::InvalidApiToken)
+            ));
+
+            let _ = std::fs::remove_file(&link);
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
         }
     }
 
     #[test]
-    fn send_dm_claims_authorised_action_once_and_derives_payload_from_action() {
-        let (audit, _) = AuditLog::in_memory();
-        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+    fn send_dm_uses_real_x0xd_contract_and_claims_once() {
         let peer = agent(0xab);
-        let pending = gate
-            .propose(
-                Origin::OwnerTyped,
-                Taint::Clean,
-                dm_action(peer, "hello peer"),
-            )
-            .expect("propose");
-        let capsule = gate
-            .approve(pending.id(), pending.shown_sha256())
-            .expect("approve");
-        let auth = gate.authorise(capsule).expect("authorise");
+        let auth = mint_auth(peer, "hello peer");
 
         let transport = MockTransport::new();
         let client = X0xClient::new(transport.clone());
@@ -160,28 +210,154 @@ mod tests {
         assert_eq!(calls[0].path, "/direct/send");
         let sent_json: serde_json::Value =
             serde_json::from_slice(calls[0].body.as_deref().expect("body")).expect("json");
-        assert_eq!(sent_json["recipient"], peer.to_hex());
+        assert_eq!(sent_json["agent_id"], peer.to_hex());
+        assert_eq!(sent_json["payload"], BASE64_STANDARD.encode(b"hello peer"));
         assert_eq!(sent_json["logical_id"], auth.logical_id());
-        assert_eq!(sent_json["queue_on_ack_timeout_ms"], 0);
+        assert_eq!(sent_json["require_durable_app_ack"], true);
+        assert!(sent_json.get("recipient").is_none());
+        assert!(sent_json.get("body").is_none());
+        assert!(sent_json.get("queue_on_ack_timeout_ms").is_none());
     }
 
     #[test]
-    fn send_dm_treats_http_202_as_unknown() {
-        let (audit, _) = AuditLog::in_memory();
-        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
-        let pending = gate
-            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
-            .expect("propose");
-        let capsule = gate
-            .approve(pending.id(), pending.shown_sha256())
-            .expect("approve");
-        let auth = gate.authorise(capsule).expect("authorise");
-
+    fn send_dm_maps_real_x0xd_outcomes_accurately() {
         let transport = MockTransport::new();
+        let client = X0xClient::new(transport.clone());
+
+        // 1. 202 queued -> Unknown
         transport.set_send_status(202);
-        let client = X0xClient::new(transport);
-        let outcome = client.send_dm(&auth).expect("202 yields Unknown");
-        assert!(matches!(outcome, SendOutcome::Unknown { .. }));
+        let auth_202 = mint_auth(agent(1), "queued");
+        assert!(matches!(
+            client.send_dm(&auth_202),
+            Ok(SendOutcome::Unknown {
+                http_status: 202,
+                ..
+            })
+        ));
+
+        // 2. 200 Unreachable -> Failed (NOT Committed!)
+        transport.set_send_response(
+            200,
+            br#"{"ok":true,"outcome":"Unreachable","addr":null}"#.to_vec(),
+        );
+        let auth_unreach = mint_auth(agent(1), "unreach");
+        assert!(matches!(
+            client.send_dm(&auth_unreach),
+            Ok(SendOutcome::Failed {
+                http_status: 200,
+                ..
+            })
+        ));
+
+        // 3. 200 ack_unknown -> Unknown (NOT Committed!)
+        transport.set_send_response(
+            200,
+            br#"{"ok":false,"outcome":"ack_unknown","logical_id":"fae-1"}"#.to_vec(),
+        );
+        let auth_ack_unk = mint_auth(agent(1), "ack_unknown");
+        assert!(matches!(
+            client.send_dm(&auth_ack_unk),
+            Ok(SendOutcome::Unknown {
+                http_status: 200,
+                ..
+            })
+        ));
+
+        // 4. 504 timeout with ack_unknown -> Err(HttpStatus 504), NOT definitively_not_sent (ambiguous!)
+        transport.set_send_response(
+            504,
+            br#"{"ok":false,"error":"timeout","outcome":"ack_unknown","detail":"timed out"}"#
+                .to_vec(),
+        );
+        let auth_504 = mint_auth(agent(1), "timeout");
+        let err_504 = client.send_dm(&auth_504).unwrap_err();
+        assert!(!err_504.is_definitively_not_sent());
+
+        // 5. 403 recipient_pairing_denied -> Err(HttpStatus 403), definitively_not_sent!
+        transport.set_send_response(
+            403,
+            br#"{"ok":false,"error":"recipient_pairing_denied"}"#.to_vec(),
+        );
+        let auth_403 = mint_auth(agent(1), "denied");
+        let err_403 = client.send_dm(&auth_403).unwrap_err();
+        assert!(err_403.is_definitively_not_sent());
+
+        // 6. 408 Request Timeout -> ambiguous (NOT definitively_not_sent)!
+        assert!(!X0xError::HttpStatus { status: 408 }.is_definitively_not_sent());
+        assert!(X0xError::PreSendIo("connection refused".into()).is_definitively_not_sent());
+        assert!(!X0xError::Io("read timed out".into()).is_definitively_not_sent());
+        assert!(!X0xError::MalformedHttp("bad").is_definitively_not_sent());
+    }
+
+    #[test]
+    fn x0xd_wire_contract_fixtures_for_health_status_receipt_and_events() {
+        let peer = agent(7);
+        let peer_hex = peer.to_hex();
+        let machine_hex = "b2".repeat(32);
+
+        // Contract test against real x0xd GET /health + GET /status + GET /direct/receipts/{id}
+        let transport = MockTransport::new();
+        let client = X0xClient::new(transport.clone());
+
+        let health = client.health().expect("health");
+        assert!(health.ok);
+        assert_eq!(health.status, "healthy");
+        assert_eq!(health.peers, 1);
+        assert_eq!(health.send_ready_peers, 1);
+
+        let status = client.status().expect("status");
+        assert!(status.ok);
+        assert_eq!(status.status, "connected");
+        assert_eq!(status.peers, 1);
+        assert_eq!(status.send_ready_peers, 1);
+
+        // Schema drift must fail loudly (no silent #[serde(default)] on Status/Health fields).
+        assert!(serde_json::from_str::<Status>(r#"{"connected_peers":0,"healthy":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<Receipt>(r#"{"delivered":true,"state":"committed"}"#).is_err()
+        );
+
+        // Real x0xd receipt route & response shape: GET /direct/receipts/{logical_id}?agent_id=...
+        let receipt = client.dm_receipt("fae-1-abcdef", &peer).expect("receipt");
+        assert!(receipt.is_delivered());
+        assert_eq!(receipt.logical_id, "fae-1-abcdef");
+        assert_eq!(receipt.agent_id, peer);
+        let calls = transport.recorded_calls();
+        assert_eq!(
+            calls.last().expect("call").path,
+            format!("/direct/receipts/fae-1-abcdef?agent_id={peer_hex}")
+        );
+
+        // Real x0xd SSE events: keepalive comment, history_direct_message, multi-line data:,
+        // base64 payload, unverified drop, malformed frame skip, and `event: live` terminator!
+        let payload_b64 = BASE64_STANDARD.encode(b"hello from x0xd");
+        let multiline_payload_b64 = BASE64_STANDARD.encode(b"multiline frame");
+        let sse = format!(
+            ": ping\n\n\
+             event: history_direct_message\n\
+             data: {{\"sender\":\"{peer_hex}\",\"machine_id\":\"{machine_hex}\",\"payload\":\"{payload_b64}\",\"received_at\":1774860000,\"verified\":true}}\n\n\
+             event: direct_message\n\
+             data: {{\"sender\":\"{peer_hex}\",\"machine_id\":\"{machine_hex}\",\"payload\":\"{payload_b64}\",\"received_at\":1774860001,\"verified\":false}}\n\n\
+             event: direct_message\n\
+             data: not-valid-json\n\n\
+             event: direct_message\n\
+             data: {{\"sender\":\"{peer_hex}\",\n\
+             data: \"machine_id\":\"{machine_hex}\",\"payload\":\"{multiline_payload_b64}\",\"received_at\":1774860002,\"verified\":true}}\n\n\
+             event: live\n\
+             data: {{}}\n\n\
+             event: direct_message\n\
+             data: {{\"sender\":\"{peer_hex}\",\"machine_id\":\"{machine_hex}\",\"payload\":\"{payload_b64}\",\"received_at\":1774860003,\"verified\":true}}\n\n"
+        );
+        transport.set_sse_payload(sse);
+        let mut stream = client.dm_events_backfill(50).expect("stream");
+        let msgs = stream
+            .collect_bounded(50, Duration::from_secs(2))
+            .expect("bounded drain");
+        // Stopped cleanly at `event: live` before the 4th message!
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].sender, peer);
+        assert_eq!(msgs[0].body.to_escaped_display(), "hello from x0xd");
+        assert_eq!(msgs[1].body.to_escaped_display(), "multiline frame");
     }
 
     #[test]
@@ -200,32 +376,12 @@ mod tests {
         let p = gate
             .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "hi"))
             .expect("propose");
-        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        let cap = gate
+            .approve(p.id(), Origin::OwnerTyped, p.shown_sha256())
+            .expect("approve");
         let transport = MockTransport::new();
         assert!(gate.authorise(cap).is_err());
         assert!(transport.recorded_calls().is_empty());
-    }
-
-    #[test]
-    fn dm_stream_drops_unverified_and_outbound_rows() {
-        let transport = MockTransport::new();
-        let peer_hex = agent(7).to_hex();
-        let sse = format!(
-            "data: {{\"sender\":\"{peer_hex}\",\"verified\":false,\"direction\":\"inbound\",\"body\":\"unverified\"}}\n\n\
-             data: {{\"sender\":\"{peer_hex}\",\"verified\":true,\"direction\":\"outbound\",\"body\":\"echo\"}}\n\n\
-             data: {{\"sender\":\"{peer_hex}\",\"verified\":true,\"direction\":\"inbound\",\"body\":\"real message\"}}\n\n"
-        );
-        transport.set_sse_payload(sse);
-        let client = X0xClient::new(transport);
-        let mut stream = client.dm_events().expect("stream");
-        let msgs: Vec<InboundDm> = stream.collect_all().expect("read");
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].sender, agent(7));
-        assert!(msgs[0].verified);
-        assert_eq!(
-            msgs[0].body.as_tainted_str_for_display_only(),
-            "real message"
-        );
     }
 
     #[test]
@@ -245,58 +401,149 @@ mod tests {
         );
         let sealed = SealedEnvelope::from_bytes(serde_json::to_vec(&env).expect("json"));
         let opened = sealed.open(&sender, &keys, &audit).expect("open");
-        assert_eq!(opened.text().as_tainted_str_for_display_only(), "sealed hi");
+        assert_eq!(opened.text().to_escaped_display(), "sealed hi");
     }
 
     #[test]
-    fn loopback_http_rejects_redirects_and_reads_valid_health() {
-        // Test redirect rejection against a real local loopback TcpListener.
+    fn loopback_http_hardening_rejects_ambiguous_and_malformed_responses() {
+        // 1. Redirect rejected
+        let (http, h) = serve_raw_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::RedirectRejected(302))
+        ));
+        let _ = h.join();
+
+        // 2. Malformed HTTP version ("HTTP/1.foo")
+        let (http, h) = serve_raw_once(b"HTTP/1.foo 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 3. Leading '+' in status code ("+200")
+        let (http, h) = serve_raw_once(b"HTTP/1.1 +200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 4. Both Transfer-Encoding and Content-Length present -> rejected
+        let (http, h) = serve_raw_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+        );
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 5. Conflicting duplicate Content-Length -> rejected
+        let (http, h) =
+            serve_raw_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n{}");
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 6. Non-chunked / substring Transfer-Encoding -> rejected
+        let (http, h) =
+            serve_raw_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: unchunked\r\n\r\n0\r\n\r\n");
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 7. Leading '+' in chunk size -> rejected
+        let (http, h) = serve_raw_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n",
+        );
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 8. Non-CRLF chunk data terminator -> rejected
+        let (http, h) = serve_raw_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+        );
+        assert!(matches!(
+            X0xClient::new(http).health(),
+            Err(X0xError::MalformedHttp(_))
+        ));
+        let _ = h.join();
+
+        // 9. Valid chunked response with trailer header -> accepted!
+        let valid_health = r#"{"ok":true,"status":"healthy","version":"0.65.0","peers":2,"send_ready_peers":2,"uptime_secs":99}"#;
+        let chunked_resp = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            valid_health.len(),
+            valid_health
+        );
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             if let Ok((mut sock, _)) = listener.accept() {
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf);
-                let _ = sock.write_all(
-                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n",
+                let _ = sock.write_all(chunked_resp.as_bytes());
+            }
+        });
+        let http = LoopbackHttp::new(
+            LoopbackAddr::parse(&addr.to_string()).expect("loopback"),
+            None,
+        );
+        let health = X0xClient::new(http).health().expect("valid chunked health");
+        assert!(health.ok);
+        assert_eq!(health.status, "healthy");
+        assert_eq!(health.version, "0.65.0");
+        assert_eq!(health.peers, 2);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn sse_bounded_drain_returns_partial_results_on_endless_stream_timeout() {
+        let peer = agent(3);
+        let peer_hex = peer.to_hex();
+        let payload_b64 = BASE64_STANDARD.encode(b"arrived before stall");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                let ev = format!(
+                    "event: direct_message\ndata: {{\"sender\":\"{peer_hex}\",\"payload\":\"{payload_b64}\",\"verified\":true}}\n\n"
                 );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(ev.as_bytes());
+                let _ = sock.flush();
+                // Keep socket open without sending `event: live` or EOF.
+                thread::sleep(Duration::from_millis(600));
             }
         });
 
         let http = LoopbackHttp::new(
             LoopbackAddr::parse(&addr.to_string()).expect("loopback"),
             None,
-        );
+        )
+        .with_stream_read_timeout(Duration::from_millis(120));
         let client = X0xClient::new(http);
-        assert!(matches!(
-            client.health(),
-            Err(X0xError::RedirectRejected(302))
-        ));
+        let mut stream = client.dm_events().expect("stream");
+        let msgs = stream
+            .collect_bounded(10, Duration::from_millis(300))
+            .expect("partial results returned on timeout");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body.to_escaped_display(), "arrived before stall");
         let _ = handle.join();
-
-        // Test clean 200 response.
-        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr2 = listener2.local_addr().expect("addr");
-        let handle2 = thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener2.accept() {
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf);
-                let body = r#"{"status":"ok","version":"0.65.0"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes());
-            }
-        });
-        let http2 = LoopbackHttp::new(
-            LoopbackAddr::parse(&addr2.to_string()).expect("loopback"),
-            None,
-        );
-        let client2 = X0xClient::new(http2);
-        let health = client2.health().expect("health");
-        assert_eq!(health.status, "ok");
-        assert_eq!(health.version.as_deref(), Some("0.65.0"));
-        let _ = handle2.join();
     }
 }

@@ -142,14 +142,25 @@ impl AcceptedEnvelope {
     }
 }
 
-/// Validate, verify, audit, and quarantine an inbound peer envelope.
+/// Validate an inbound `envelope_id` strictly before accepting or signing.
+fn is_valid_envelope_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Validate, verify, deduplicate, audit, and quarantine an inbound peer envelope.
 ///
 /// Enforces:
 /// 1. Pre-parse 64 KiB cap (`MAX_ENVELOPE_BYTES`).
 /// 2. Strict JSON schema (`#[serde(deny_unknown_fields)]`) with sanitized errors.
-/// 3. `schema_version == 1`.
-/// 4. `envelope.sender_id == *transport_sender`.
-/// 5. Strict Ed25519 signature verification (`verify_strict`) against `PinnedKeys`.
+/// 3. Valid `envelope_id` (`1..=64` ASCII `[A-Za-z0-9._:-]`).
+/// 4. `schema_version == 1`.
+/// 5. `envelope.sender_id == *transport_sender`.
+/// 6. Strict Ed25519 signature verification (`verify_strict`) against `PinnedKeys`.
+/// 7. Replay protection over `(sender_id, envelope_id)`.
 pub fn gate_envelope(
     raw: &[u8],
     transport_sender: &AgentId,
@@ -184,6 +195,15 @@ pub fn gate_envelope(
     };
 
     let safe_id = sanitize_audit_id(&env.envelope_id);
+
+    if !is_valid_envelope_id(&env.envelope_id) {
+        let _ = audit.record(&AuditRecord::EnvelopeRejected {
+            envelope_id: safe_id,
+            sender_hex,
+            reason: "invalid_envelope_id".to_owned(),
+        });
+        return Err(GateError::InvalidEnvelopeId);
+    }
 
     if env.schema_version != SUPPORTED_ENVELOPE_SCHEMA_VERSION {
         let _ = audit.record(&AuditRecord::EnvelopeRejected {
@@ -241,13 +261,25 @@ pub fn gate_envelope(
         return Err(GateError::InvalidSignature);
     }
 
+    // Replay check runs strictly AFTER signature verification so unauthenticated
+    // forgeries cannot poison the seen-envelope table.
+    let is_fresh = audit.check_and_record_envelope_replay(&sender_hex, &env.envelope_id)?;
+    if !is_fresh {
+        let _ = audit.record(&AuditRecord::EnvelopeRejected {
+            envelope_id: env.envelope_id,
+            sender_hex,
+            reason: "replayed_envelope".to_owned(),
+        });
+        return Err(GateError::ReplayedEnvelope);
+    }
+
     audit.record(&AuditRecord::EnvelopeAccepted {
-        envelope_id: safe_id.clone(),
+        envelope_id: env.envelope_id.clone(),
         sender_hex,
     })?;
 
     Ok(AcceptedEnvelope {
-        envelope_id: safe_id,
+        envelope_id: env.envelope_id,
         sender_id: env.sender_id,
         kind: env.kind,
         text: UntrustedText::from_external(env.body),

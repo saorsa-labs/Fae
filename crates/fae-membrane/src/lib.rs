@@ -20,7 +20,8 @@ pub use scanner::{
     redact_for_storage, scan, should_block_remote_egress, Redacted, ScanResult, Severity,
 };
 pub use taint::{
-    escape_for_display, OwnerText, TrustedPrompt, TrustedPromptBuilder, UntrustedText,
+    escape_for_display, OwnerInputCap, OwnerText, TrustedPrompt, TrustedPromptBuilder,
+    UntrustedText,
 };
 pub use types::{AgentId, Compartment, DataTier, Label, MembraneError, Recipient, RecipientSet};
 
@@ -35,6 +36,7 @@ mod tests {
     // ── Compile-time type invariants ────────────────────────────────────────────
 
     assert_not_impl_any!(DataTier: Ord, PartialOrd);
+    assert_not_impl_any!(OwnerInputCap: Clone, Copy, Default);
     assert_not_impl_any!(
         UntrustedText: Deref<Target = str>,
         Display,
@@ -155,20 +157,72 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_text_escapes_control_ansi_and_bidi() {
-        let malicious = UntrustedText::from_external("ok\x1b[31mRED\u{202E}rtl\nfake line");
+    fn untrusted_text_escapes_backslash_control_ansi_invisible_tags_and_bidi() {
+        let malicious = UntrustedText::from_external(
+            "a\\nb\x1b[31mRED\u{202E}rtl\n\u{200B}\u{200D}\u{2060}\u{FEFF}\u{00AD}\u{FE0F}\u{E0041}\u{E000}\u{FDD0}",
+        );
         let escaped = malicious.to_escaped_display();
+        // Literal `\n` renders as `\\n`, distinct from actual newline `\n`.
+        assert!(escaped.starts_with("a\\\\nb"));
         assert!(!escaped.contains('\x1b'));
         assert!(!escaped.contains('\u{202E}'));
         assert!(!escaped.contains('\n'));
+        assert!(!escaped.contains('\u{200B}'));
+        assert!(!escaped.contains('\u{200D}'));
+        assert!(!escaped.contains('\u{2060}'));
+        assert!(!escaped.contains('\u{FEFF}'));
+        assert!(!escaped.contains('\u{00AD}'));
+        assert!(!escaped.contains('\u{FE0F}'));
+        assert!(!escaped.contains('\u{E0041}'));
+        assert!(!escaped.contains('\u{E000}'));
+        assert!(!escaped.contains('\u{FDD0}'));
         assert!(escaped.contains("\\u{1b}"));
         assert!(escaped.contains("\\u{202e}"));
-        assert!(escaped.contains("\\n"));
+        assert!(escaped.contains("\\u{200b}"));
+        assert!(escaped.contains("\\u{200d}"));
+        assert!(escaped.contains("\\u{2060}"));
+        assert!(escaped.contains("\\u{feff}"));
+        assert!(escaped.contains("\\u{ad}"));
+        assert!(escaped.contains("\\u{fe0f}"));
+        assert!(escaped.contains("\\u{e0041}"));
+        assert!(escaped.contains("\\u{e000}"));
+        assert!(escaped.contains("\\u{fdd0}"));
+        // Backslash escaping guarantees distinct strings never collide after escaping.
+        assert_ne!(escape_for_display("\\n"), escape_for_display("\n"));
+        assert_ne!(
+            escape_for_display("\\u{202e}"),
+            escape_for_display("\u{202e}")
+        );
+    }
+
+    #[test]
+    fn egress_blocks_zero_width_obfuscated_secrets_and_otp_but_allows_agent_id() {
+        let c_dm = comp("dm");
+        let peer = RecipientSet::singleton(Recipient::Agent(sample_agent(3)));
+        let label = Label {
+            tier: DataTier::T3Shareable(peer.clone()),
+            compartment: c_dm.clone(),
+        };
+
+        assert!(check_egress(&label, &c_dm, &peer, "pass\u{200b}word=hunter2").is_denied());
+        assert!(check_egress(&label, &c_dm, &peer, "your otp is 123456").is_denied());
+
+        // Mentioning a 64-hex AgentId in a DM is allowed.
+        let peer_hex = sample_agent(0xab).to_hex();
+        assert_eq!(
+            check_egress(&label, &c_dm, &peer, &format!("reach out to {peer_hex}")),
+            EgressDecision::Allow
+        );
     }
 
     #[test]
     fn trusted_prompt_builder_composes_instructions_and_owner_text() {
-        let owner = OwnerText::from_owner_input("check status");
+        let cap = {
+            let stdin = std::io::stdin();
+            let lock = stdin.lock();
+            OwnerInputCap::from_local_stdin(&lock)
+        };
+        let owner = cap.admit("check status".to_owned());
         let mut b = TrustedPromptBuilder::new();
         b.instruction("You are Fae.").owner(&owner);
         let prompt = b.build();

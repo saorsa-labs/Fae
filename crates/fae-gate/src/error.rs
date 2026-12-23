@@ -19,6 +19,14 @@ pub enum GateError {
     ShownTextTooLarge { len: usize, max: usize },
     #[error("pending action not found or already consumed")]
     PendingNotFound,
+    #[error("pending approval request has expired")]
+    PendingExpired,
+    #[error("too many pending approval requests (max {max})")]
+    TooManyPending { max: usize },
+    #[error("too many outstanding unconsumed capsule nonces (max {max})")]
+    TooManyIssuedNonces { max: usize },
+    #[error("only typed local owner input may approve an irreversible commit")]
+    ApproverMustBeOwner,
     #[error("shown_sha256 does not match pending approval text")]
     ShownHashMismatch,
     #[error("capsule nonce is unknown or already used")]
@@ -31,8 +39,12 @@ pub enum GateError {
     ClockRollback,
     #[error("authorised action has already been claimed")]
     ActionAlreadyClaimed,
+    #[error("authorised action cannot be settled as committed before being claimed")]
+    ActionNotClaimed,
     #[error("audit log write failed: {0}")]
     AuditIo(String),
+    #[error("audit log integrity error: {0}")]
+    AuditCorrupt(&'static str),
     #[error("audit log lock poisoned")]
     LockPoisoned,
     #[error("inbound envelope exceeds maximum size ({len} > {max} bytes)")]
@@ -43,6 +55,10 @@ pub enum GateError {
         line: usize,
         column: usize,
     },
+    #[error("invalid envelope_id (must be 1..=64 ASCII [A-Za-z0-9._:-])")]
+    InvalidEnvelopeId,
+    #[error("replayed envelope_id detected")]
+    ReplayedEnvelope,
     #[error("unsupported envelope schema version: {0}")]
     UnsupportedSchemaVersion(u16),
     #[error("envelope sender does not match transport sender")]

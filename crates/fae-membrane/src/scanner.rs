@@ -2,6 +2,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::taint::strip_invisible_format_chars;
+
 /// Sensitivity severity reached by the linear-time secret scanner.
 ///
 /// Unlike `DataTier`, `Severity` is a linear scale (`Normal < SensitiveInline <
@@ -36,8 +38,9 @@ impl ScanResult {
 /// Outcome of storage redaction.
 ///
 /// High-severity secrets (private keys, seed phrases, passphrases/passwords, SSH
-/// keys) and one-time codes return `Withheld` so multi-word passphrases, seed
-/// words, or OTP digits can never survive partial masking.
+/// keys), one-time codes, and credential phrases return `Withheld` so multi-word
+/// passphrases, seed words, backup/recovery codes, or OTP digits can never
+/// survive partial masking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Redacted {
     Clean(String),
@@ -57,7 +60,7 @@ struct CompiledRule {
     regex: Regex,
 }
 
-// 13 linear-time (ReDoS-safe) secret detection rules.
+// 14 linear-time (ReDoS-safe) secret detection rules.
 // Patterns use only features supported by Rust's linear-time `regex` engine
 // (no lookaround, no backreferences) and are compiled fail-closed once.
 const RAW_RULES: &[RawRule] = &[
@@ -74,22 +77,27 @@ const RAW_RULES: &[RawRule] = &[
     RawRule {
         label: "password_assignment",
         severity: Severity::HighlySensitive,
-        pattern: r#"(?i)(?:^|[\s"'{\[,;])(?:my |the |[a-z0-9_]+_)?(?:password|passphrase|passwd|pin)["']?\s*(?:is|=|:)\s*["']?[^\s,;}"']+"#,
+        pattern: r#"(?i)(?:^|[\s"'{\[,;(?&:/<])(?:my |the |[a-z0-9_-]+[_-])?(?:password|passphrase|passwd|pin|private[_ -]?key)["']?\s*(?:is|=|:)\s*["']?[^\s,;}"')&<>]+"#,
     },
     RawRule {
         label: "api_key_assignment",
         severity: Severity::LikelyCredential,
-        pattern: r#"(?i)(?:^|[\s"'{\[,;])(?:my |the |[a-z0-9_]+_)?(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|bearer[_ -]?token|secret[_ -]?key|client[_ -]?secret)["']?\s*(?:is|=|:)\s*["']?[^\s,;}"']+"#,
+        pattern: r#"(?i)(?:^|[\s"'{\[,;(?&:/<])(?:my |the |[a-z0-9_-]+[_-])?(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|bearer[_ -]?token|secret[_ -]?key|client[_ -]?secret)["']?\s*(?:is|=|:)\s*["']?[^\s,;}"')&<>]+"#,
+    },
+    RawRule {
+        label: "url_credentials",
+        severity: Severity::LikelyCredential,
+        pattern: r"(?i)://[^/\s:@]+:[^/\s@]+@",
     },
     RawRule {
         label: "openai_key",
         severity: Severity::LikelyCredential,
-        pattern: r"(?i)\bsk-[A-Za-z0-9_-]{12,}\b",
+        pattern: r"(?i)\b(?:sk-[A-Za-z0-9_-]{12,}|sk_live_[A-Za-z0-9]{12,})\b",
     },
     RawRule {
         label: "github_token",
         severity: Severity::LikelyCredential,
-        pattern: r"(?i)\bgh[pousr]_[A-Za-z0-9]{16,}\b",
+        pattern: r"(?i)\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{22,})\b",
     },
     RawRule {
         label: "slack_token",
@@ -104,7 +112,7 @@ const RAW_RULES: &[RawRule] = &[
     RawRule {
         label: "aws_access_key",
         severity: Severity::LikelyCredential,
-        pattern: r"\bAKIA[0-9A-Z]{16}\b",
+        pattern: r"\bA[KS]IA[0-9A-Z]{16}\b",
     },
     RawRule {
         label: "ssh_key",
@@ -127,6 +135,25 @@ const RAW_RULES: &[RawRule] = &[
         pattern: r"\b[A-Za-z0-9+/=_-]{40,}\b",
     },
 ];
+
+/// Returns true for benign 64-hex `AgentId`s or 40-hex commit SHAs that should
+/// not false-positive as `long_opaque_token` when not part of a key assignment.
+fn is_benign_hex_identifier(matched: &str) -> bool {
+    (matched.len() == 64 || matched.len() == 40)
+        && matched
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn rule_matches(rule: &CompiledRule, text: &str) -> bool {
+    if rule.label == "long_opaque_token" {
+        rule.regex
+            .find_iter(text)
+            .any(|m| !is_benign_hex_identifier(m.as_str()))
+    } else {
+        rule.regex.is_match(text)
+    }
+}
 
 fn compile_rules(raw: &[RawRule]) -> Result<Vec<CompiledRule>, String> {
     let mut compiled = Vec::with_capacity(raw.len());
@@ -156,7 +183,8 @@ fn compiled_rules() -> &'static [CompiledRule] {
     })
 }
 
-/// Scan `text` against all 13 ReDoS-safe secret detection rules.
+/// Scan `text` against all 14 ReDoS-safe secret detection rules after stripping
+/// invisible format characters (zero-width, soft hyphen, bidi, Unicode tags).
 pub fn scan(text: &str) -> ScanResult {
     if text.is_empty() {
         return ScanResult {
@@ -165,10 +193,11 @@ pub fn scan(text: &str) -> ScanResult {
         };
     }
 
+    let normalized = strip_invisible_format_chars(text);
     let mut severity = Severity::Normal;
     let mut labels = Vec::new();
     for rule in compiled_rules() {
-        if rule.regex.is_match(text) {
+        if rule_matches(rule, &normalized) {
             labels.push(rule.label);
             if rule.severity > severity {
                 severity = rule.severity;
@@ -180,27 +209,47 @@ pub fn scan(text: &str) -> ScanResult {
 
 /// Redact or withhold secret-shaped text for local storage or previews.
 pub fn redact_for_storage(text: &str) -> Redacted {
-    let result = scan(text);
+    let normalized = strip_invisible_format_chars(text);
+    let result = scan(&normalized);
     if result.severity == Severity::Normal {
         return Redacted::Clean(text.to_owned());
     }
-    if result.severity == Severity::HighlySensitive || result.labels.contains(&"one_time_code") {
+    if result.severity == Severity::HighlySensitive
+        || result.labels.contains(&"one_time_code")
+        || result.labels.contains(&"credential_phrase")
+    {
         return Redacted::Withheld;
     }
 
-    let mut output = text.to_owned();
+    let mut output = normalized.into_owned();
     for rule in compiled_rules() {
-        output = rule
-            .regex
-            .replace_all(&output, "[REDACTED_SENSITIVE]")
-            .into_owned();
+        if rule.label == "long_opaque_token" {
+            output = rule
+                .regex
+                .replace_all(&output, |caps: &regex::Captures<'_>| {
+                    let matched = caps.get(0).map_or("", |m| m.as_str());
+                    if is_benign_hex_identifier(matched) {
+                        matched.to_owned()
+                    } else {
+                        "[REDACTED_SENSITIVE]".to_owned()
+                    }
+                })
+                .into_owned();
+        } else {
+            output = rule
+                .regex
+                .replace_all(&output, "[REDACTED_SENSITIVE]")
+                .into_owned();
+        }
     }
     Redacted::Masked(output)
 }
 
-/// True if `text` reaches the remote egress block threshold (`>= LikelyCredential`).
+/// True if `text` reaches the remote egress block threshold (`>= LikelyCredential`
+/// or `one_time_code`).
 pub fn should_block_remote_egress(text: &str) -> bool {
-    scan(text).severity >= Severity::LikelyCredential
+    let result = scan(text);
+    result.severity >= Severity::LikelyCredential || result.labels.contains(&"one_time_code")
 }
 
 #[cfg(test)]
@@ -209,9 +258,9 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn all_13_rules_compile_fail_closed() {
-        assert_eq!(RAW_RULES.len(), 13);
-        assert_eq!(compiled_rules().len(), 13);
+    fn all_14_rules_compile_fail_closed() {
+        assert_eq!(RAW_RULES.len(), 14);
+        assert_eq!(compiled_rules().len(), 14);
 
         let broken = [RawRule {
             label: "broken",
@@ -224,11 +273,14 @@ mod tests {
     #[test]
     fn every_rule_matches_expected_sample() {
         let akia = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let asia = format!("{}{}", "ASIA", "IOSFODNN7EXAMPLE");
         let sk = format!("{}{}", "sk-", "abcdefghijklmnop");
+        let sk_live = format!("{}{}", "sk_live_", "1234567890abcdef");
         let ghp = format!("{}{}", "ghp_", "abcdefghijklmnopqr");
+        let gh_pat = format!("{}{}", "github_pat_", "11ABCDEFGHIJKLMNOPQRSTUVWX");
         let xoxb = format!("{}{}", "xoxb-", "1234567890abcd");
         let aiza = format!("{}{}", "AIza", "0123456789abcdefghij");
-        let long_tok = "a".repeat(44);
+        let long_tok = "AbCdEf0123456789+/=GhIjKlMnOpQrStUvWxYz012345";
 
         let cases: Vec<(String, &'static str, Severity)> = vec![
             (
@@ -257,12 +309,27 @@ mod tests {
                 Severity::LikelyCredential,
             ),
             (
+                "https://alice:s3cret@example.com/path".into(),
+                "url_credentials",
+                Severity::LikelyCredential,
+            ),
+            (
                 format!("key {sk}"),
                 "openai_key",
                 Severity::LikelyCredential,
             ),
             (
+                format!("stripe {sk_live}"),
+                "openai_key",
+                Severity::LikelyCredential,
+            ),
+            (
                 format!("tok {ghp}"),
+                "github_token",
+                Severity::LikelyCredential,
+            ),
+            (
+                format!("pat {gh_pat}"),
                 "github_token",
                 Severity::LikelyCredential,
             ),
@@ -278,6 +345,11 @@ mod tests {
             ),
             (
                 format!("aws {akia}"),
+                "aws_access_key",
+                Severity::LikelyCredential,
+            ),
+            (
+                format!("sts {asia}"),
                 "aws_access_key",
                 Severity::LikelyCredential,
             ),
@@ -315,11 +387,20 @@ mod tests {
     }
 
     #[test]
-    fn catches_json_and_env_secret_assignments_without_false_positives() {
+    fn catches_json_env_url_hyphenated_and_zero_width_obfuscated_secrets() {
         assert!(scan(r#"{"password": "hunter2"}"#)
             .labels
             .contains(&"password_assignment"));
         assert!(scan("DB_PASSWORD=supersecret")
+            .labels
+            .contains(&"password_assignment"));
+        assert!(scan("db-password=supersecret")
+            .labels
+            .contains(&"password_assignment"));
+        assert!(scan("(password=supersecret)")
+            .labels
+            .contains(&"password_assignment"));
+        assert!(scan("https://example.com/?password=supersecret")
             .labels
             .contains(&"password_assignment"));
         assert!(scan("OPENAI_API_KEY=notrealkey123")
@@ -328,6 +409,24 @@ mod tests {
         assert!(scan(r#"{"api_key": "xyz987"}"#)
             .labels
             .contains(&"api_key_assignment"));
+
+        // Zero-width and Unicode tag characters must not bypass secret scanning.
+        assert!(scan("pass\u{200b}word=hunter2")
+            .labels
+            .contains(&"password_assignment"));
+        assert!(scan("s\u{200b}k-abcdefghijklmnop")
+            .labels
+            .contains(&"openai_key"));
+        assert!(scan("my back\u{e0041}up code is 1234-5678")
+            .labels
+            .contains(&"credential_phrase"));
+
+        // Bare 64-hex AgentId must not false-positive as long_opaque_token.
+        let peer_hex = "42".repeat(32);
+        assert_eq!(
+            scan(&format!("please ping agent {peer_hex}")).severity,
+            Severity::Normal
+        );
 
         // Ensure unrelated words ending in "pin" do not false-positive.
         assert_eq!(scan("the spin is fast").severity, Severity::Normal);
@@ -338,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn high_sensitivity_and_otp_are_withheld_not_partially_masked() {
+    fn high_sensitivity_otp_and_credential_phrases_are_withheld() {
         assert_eq!(
             redact_for_storage("seed phrase: abandon about able"),
             Redacted::Withheld
@@ -348,6 +447,15 @@ mod tests {
             Redacted::Withheld
         );
         assert_eq!(redact_for_storage("your otp is 987654"), Redacted::Withheld);
+        assert_eq!(
+            redact_for_storage("my backup code is 1234-5678"),
+            Redacted::Withheld
+        );
+        assert_eq!(
+            redact_for_storage("session token: abc123"),
+            Redacted::Withheld
+        );
+
         let sk = format!("token {}{}", "sk-", "abcdefghijklmnop");
         match redact_for_storage(&sk) {
             Redacted::Masked(s) => {
@@ -356,6 +464,17 @@ mod tests {
             }
             other => panic!("expected Masked, got {other:?}"),
         }
+
+        // Zero-width obfuscated secret must also be masked cleanly without surviving.
+        let zw_sk = format!("token s\u{200b}k-{}", "abcdefghijklmnop");
+        match redact_for_storage(&zw_sk) {
+            Redacted::Masked(s) => {
+                assert!(!s.contains("abcdefghijklmnop"));
+                assert!(s.contains("[REDACTED_SENSITIVE]"));
+            }
+            other => panic!("expected Masked, got {other:?}"),
+        }
+
         assert_eq!(
             redact_for_storage("clean hello"),
             Redacted::Clean("clean hello".into())

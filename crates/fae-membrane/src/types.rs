@@ -34,9 +34,9 @@ impl AgentId {
             return Err(MembraneError::InvalidAgentId);
         }
         let mut out = [0u8; 32];
-        for (i, pair) in bytes.chunks_exact(2).enumerate() {
-            let hi = decode_hex_nibble(pair[0]).ok_or(MembraneError::InvalidAgentId)?;
-            let lo = decode_hex_nibble(pair[1]).ok_or(MembraneError::InvalidAgentId)?;
+        for (i, &[hi, lo]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+            let hi = decode_hex_nibble(hi).ok_or(MembraneError::InvalidAgentId)?;
+            let lo = decode_hex_nibble(lo).ok_or(MembraneError::InvalidAgentId)?;
             out[i] = (hi << 4) | lo;
         }
         Ok(Self(out))

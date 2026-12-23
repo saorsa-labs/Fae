@@ -44,6 +44,17 @@ deny = [
     { crate = "wry", reason = "UI-free PR 1; no WebView" },
     { crate = "tauri", reason = "UI-free PR 1; no Tauri" },
     { crate = "cef", reason = "UI-free PR 1; no CEF" },
+    { crate = "tao", reason = "UI-free PR 1; no windowing" },
+    { crate = "reqwest", reason = "loopback-only std::net client; no general HTTP client" },
+    { crate = "hyper", reason = "loopback-only std::net client; no general HTTP stack" },
+    { crate = "tokio-rustls", reason = "loopback-only PR 1; no TLS stack" },
+    { crate = "cpal", reason = "text-only PR 1; no audio I/O" },
+    { crate = "rodio", reason = "text-only PR 1; no audio playback" },
+    { crate = "coreaudio-sys", reason = "text-only PR 1; no native audio bindings" },
+    { crate = "alsa-sys", reason = "text-only PR 1; no native audio bindings" },
+    { crate = "ort", reason = "text-only PR 1; no ONNX Runtime bindings" },
+    { crate = "whisper-rs", reason = "text-only PR 1; no ASR native bindings" },
+    { crate = "whisper-rs-sys", reason = "text-only PR 1; no ASR native bindings" },
 ]
 
 [sources]

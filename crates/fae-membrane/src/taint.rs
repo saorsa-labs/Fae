@@ -1,16 +1,73 @@
+use std::borrow::Cow;
 use std::fmt;
+use std::io::StdinLock;
 
 use serde::{Deserialize, Deserializer};
 
 use crate::scanner::{redact_for_storage, scan, Redacted, ScanResult};
 
-/// Escape ASCII control characters, ANSI escape bytes, C1 controls, and Unicode
-/// bidirectional override/isolate characters so untrusted or user text cannot
-/// forge terminal formatting or multi-line approval prompts.
+/// Returns true for invisible/format Unicode characters (`Cf`, zero-width chars,
+/// soft hyphen, bidi controls, Unicode tags, variation selectors, fillers) that
+/// must be escaped in display prompts and stripped before secret scanning so
+/// they cannot hide text or split secret keywords.
+pub(crate) fn is_invisible_format_char(c: char) -> bool {
+    let code = c as u32;
+    matches!(
+        code,
+        0x00AD               // SOFT HYPHEN
+        | 0x034F             // COMBINING GRAPHEME JOINER
+        | 0x0600..=0x0605    // Arabic format controls
+        | 0x061C             // ARABIC LETTER MARK
+        | 0x06DD             // ARABIC END OF AYAH
+        | 0x070F             // SYRIAC ABBREVIATION MARK
+        | 0x0890..=0x0891    // Arabic pound/piastre mark above
+        | 0x08E2             // ARABIC DISPUTED END OF AYAH
+        | 0x115F..=0x1160    // HANGUL CHOSEONG/JUNGSEONG FILLER
+        | 0x17B4..=0x17B5    // KHMER VOWEL INHERENT AQ/AA
+        | 0x180B..=0x180E    // MONGOLIAN FREE VARIATION SELECTORS & VOWEL SEPARATOR
+        | 0x200B..=0x200F    // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | 0x202A..=0x202E    // BIDI embedding/override/PDF
+        | 0x2060..=0x206F    // WORD JOINER, invisible math, BIDI isolates (2066..=2069), deprecated Cf
+        | 0x3164             // HANGUL FILLER
+        | 0xFE00..=0xFE0F    // VARIATION SELECTORS 1..16
+        | 0xFEFF             // ZERO WIDTH NO-BREAK SPACE / BOM
+        | 0xFFA0             // HALFWIDTH HANGUL FILLER
+        | 0xFFF9..=0xFFFB    // INTERLINEAR ANNOTATION controls
+        | 0x110BD            // KAITHI NUMBER SIGN
+        | 0x110CD            // KAITHI NUMBER SIGN ABOVE
+        | 0x13430..=0x1343F  // EGYPTIAN HIEROGLYPH FORMAT CONTROLS
+        | 0x1BCA0..=0x1BCA3  // SHORTHAND FORMAT CONTROLS
+        | 0x1D173..=0x1D17A  // MUSICAL SYMBOL FORMAT CONTROLS
+        | 0xE0000..=0xE007F  // UNICODE TAGS (ASCII smuggling channel)
+        | 0xE0100..=0xE01EF  // VARIATION SELECTORS SUPPLEMENT
+    )
+}
+
+/// Strip invisible format characters before secret scanning so attackers cannot
+/// split keywords or tokens with zero-width, soft-hyphen, bidi, or tag characters.
+pub(crate) fn strip_invisible_format_chars(input: &str) -> Cow<'_, str> {
+    if !input.chars().any(is_invisible_format_char) {
+        return Cow::Borrowed(input);
+    }
+    Cow::Owned(
+        input
+            .chars()
+            .filter(|&c| !is_invisible_format_char(c))
+            .collect(),
+    )
+}
+
+/// Escape backslashes, ASCII/C1 control characters (`Cc`), line/paragraph
+/// separators, invisible format characters (`Cf`), zero-width characters,
+/// soft hyphens, bidi controls, Unicode tags, variation selectors, private-use
+/// (`Co`), and noncharacter/unassigned (`Cn`) code points so untrusted or user
+/// text is strictly what-you-see-is-what-you-sign and cannot forge terminal
+/// formatting or multi-line approval prompts.
 pub fn escape_for_display(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -26,24 +83,31 @@ pub fn escape_for_display(input: &str) -> String {
 
 fn is_dangerous_display_char(c: char) -> bool {
     let code = c as u32;
-    // ASCII C0 controls and DEL, C1 controls, line/paragraph separators, and Unicode bidi controls.
-    code <= 0x1F
-        || code == 0x7F
-        || (0x80..=0x9F).contains(&code)
-        || code == 0x061C
-        || code == 0x200E
-        || code == 0x200F
+    // All Cc (C0, DEL, C1), line/paragraph separators, Cf/zero-width/bidi/tags/variation selectors,
+    // Private Use Areas (Co), noncharacters, and unassigned planes (Cn).
+    c.is_control()
         || code == 0x2028
         || code == 0x2029
-        || (0x202A..=0x202E).contains(&code)
-        || (0x2066..=0x2069).contains(&code)
+        || is_invisible_format_char(c)
+        || matches!(
+            code,
+            0xE000..=0xF8FF
+            | 0xFDD0..=0xFDEF
+            | 0x40000..=0xDFFFF
+            | 0xE0080..=0xE00FF
+            | 0xE01F0..=0xEFFFF
+            | 0xF0000..=0xFFFFD
+            | 0x100000..=0x10FFFD
+        )
+        || (code & 0xFFFF) >= 0xFFFE
 }
 
 /// Compile-time taint barrier for external/peer-supplied text.
 ///
 /// Intentionally does NOT implement `Deref`, `Display`, `AsRef<str>`,
-/// `Into<String>`, or `Serialize`, so untrusted text cannot silently enter
-/// prompt instructions, format strings, or outbound JSON payloads.
+/// `Into<String>`, `Serialize`, or any raw `&str` accessor, so untrusted text
+/// cannot silently enter prompt instructions, format strings, or outbound JSON
+/// payloads.
 ///
 /// ```compile_fail
 /// use fae_membrane::UntrustedText;
@@ -67,6 +131,12 @@ fn is_dangerous_display_char(c: char) -> bool {
 /// use fae_membrane::UntrustedText;
 /// let u = UntrustedText::from_external("peer text");
 /// let _ = serde_json::to_string(&u);
+/// ```
+///
+/// ```compile_fail
+/// use fae_membrane::UntrustedText;
+/// let u = UntrustedText::from_external("peer text");
+/// let _raw: &str = u.as_tainted_str_for_display_only();
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct UntrustedText {
@@ -115,14 +185,9 @@ impl UntrustedText {
         }
     }
 
-    /// Escape control, ANSI, and bidi characters for terminal display.
+    /// Escape control, ANSI, invisible format, and bidi characters for terminal display.
     pub fn to_escaped_display(&self) -> String {
         escape_for_display(&self.inner)
-    }
-
-    /// Auditable escape hatch for rendering tainted text strictly at a UI display boundary.
-    pub fn as_tainted_str_for_display_only(&self) -> &str {
-        &self.inner
     }
 }
 
@@ -139,16 +204,49 @@ impl<'de> Deserialize<'de> for UntrustedText {
     }
 }
 
-/// Text directly entered by the local owner (constructed only at trusted local input boundaries).
+/// Non-cloneable capability token representing a verified local owner input
+/// boundary (holding a live `std::io::StdinLock`).
+///
+/// Prevents arbitrary library code from fabricating `OwnerText` from arbitrary
+/// strings or from an `UntrustedText` display preview.
+///
+/// ```compile_fail
+/// use fae_membrane::OwnerInputCap;
+/// let _cap = OwnerInputCap { _private: () };
+/// ```
+#[derive(Debug)]
+pub struct OwnerInputCap {
+    _private: (),
+}
+
+impl OwnerInputCap {
+    /// Mint an input-boundary capability while holding the local process stdin lock.
+    pub fn from_local_stdin(_stdin: &StdinLock<'_>) -> Self {
+        Self { _private: () }
+    }
+
+    /// Admit a line read from the local owner input boundary as `OwnerText`.
+    pub fn admit(&self, raw: String) -> OwnerText {
+        OwnerText(raw)
+    }
+}
+
+/// Text directly entered by the local owner (constructed strictly through
+/// [`OwnerInputCap`], never from arbitrary strings).
+///
+/// ```compile_fail
+/// use fae_membrane::OwnerText;
+/// let _o = OwnerText::from_owner_input("arbitrary string");
+/// ```
+///
+/// ```compile_fail
+/// use fae_membrane::OwnerText;
+/// let _o = OwnerText("arbitrary string".to_owned());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerText(String);
 
 impl OwnerText {
-    /// Wrap direct local owner input.
-    pub fn from_owner_input(raw: impl Into<String>) -> Self {
-        Self(raw.into())
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }

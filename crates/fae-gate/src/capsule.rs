@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -12,14 +12,21 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use crate::audit::{AuditLog, AuditRecord, MutationReceipt, Outcome, PreImage};
-use crate::clock::Clock;
+use crate::clock::{Clock, ClockReading};
 use crate::error::GateError;
 use crate::matrix::{authorise_matrix, Effect, Origin, Taint, Verdict};
 
 /// Maximum UTF-8 byte length of an approval `shown` string.
 pub const MAX_SHOWN_BYTES: usize = 4096;
 
+/// Maximum number of concurrent pending approval requests held by a `Gate`.
+pub const MAX_PENDING_APPROVALS: usize = 64;
+
+/// Maximum number of unconsumed issued capsule nonces held by a `Gate`.
+pub const MAX_ISSUED_NONCES: usize = 256;
+
 const DEFAULT_CAPSULE_TTL_MS: u64 = 60_000;
+const DEFAULT_PENDING_TTL_MS: u64 = 120_000;
 const CAPSULE_VERSION: u8 = 1;
 const CAPSULE_DOMAIN: &[u8] = b"fae.gate.capsule.v1\0";
 const SHOWN_DOMAIN: &[u8] = b"fae.io.v1.shown\0";
@@ -208,6 +215,10 @@ struct PendingEntry {
     action: Action,
     shown_sha256: [u8; 32],
     logical_id: String,
+    proposed_wall_ms: u64,
+    expires_wall_ms: u64,
+    proposed_mono_ms: u64,
+    expires_mono_ms: u64,
 }
 
 /// Signed, single-use authorization capsule with private fields and canonical
@@ -380,7 +391,20 @@ impl AuthorisedAction {
 
 struct GateState {
     pending: HashMap<PendingId, PendingEntry>,
-    issued_nonces: HashSet<[u8; 16]>,
+    /// Live unconsumed capsule nonces mapped to `(expires_wall_ms, expires_mono_ms)`.
+    issued_nonces: HashMap<[u8; 16], (u64, u64)>,
+}
+
+impl GateState {
+    fn prune_expired_pending(&mut self, now: ClockReading) {
+        self.pending
+            .retain(|_, e| now.wall_ms < e.expires_wall_ms && now.mono_ms < e.expires_mono_ms);
+    }
+
+    fn prune_expired_nonces(&mut self, now: ClockReading) {
+        self.issued_nonces
+            .retain(|_, &mut (exp_w, exp_m)| now.wall_ms < exp_w && now.mono_ms < exp_m);
+    }
 }
 
 /// Central policy gate coordinating approval, Ed25519 capsule signing/verification,
@@ -391,6 +415,7 @@ pub struct Gate {
     audit: AuditLog,
     clock: Box<dyn Clock>,
     ttl_ms: u64,
+    pending_ttl_ms: u64,
     next_id: AtomicU64,
     state: Mutex<GateState>,
 }
@@ -409,10 +434,11 @@ impl Gate {
             audit,
             clock,
             ttl_ms: DEFAULT_CAPSULE_TTL_MS,
+            pending_ttl_ms: DEFAULT_PENDING_TTL_MS,
             next_id: AtomicU64::new(1),
             state: Mutex::new(GateState {
                 pending: HashMap::new(),
-                issued_nonces: HashSet::new(),
+                issued_nonces: HashMap::new(),
             }),
         })
     }
@@ -420,6 +446,12 @@ impl Gate {
     /// Override capsule TTL in milliseconds (must be at least 1 ms).
     pub fn with_capsule_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.ttl_ms = ttl_ms.max(1);
+        self
+    }
+
+    /// Override pending proposal TTL in milliseconds (must be at least 1 ms).
+    pub fn with_pending_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.pending_ttl_ms = ttl_ms.max(1);
         self
     }
 
@@ -458,6 +490,7 @@ impl Gate {
         }
         let shown_sha256 = compute_shown_sha256(&shown);
 
+        let now = self.clock.now();
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut rand_suffix = [0u8; 8];
         getrandom::fill(&mut rand_suffix).map_err(|_| GateError::RngFailure)?;
@@ -465,6 +498,12 @@ impl Gate {
         let logical_id = format!("fae-{seq}-{}", encode_hex(&rand_suffix));
 
         let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
+        guard.prune_expired_pending(now);
+        if guard.pending.len() >= MAX_PENDING_APPROVALS {
+            return Err(GateError::TooManyPending {
+                max: MAX_PENDING_APPROVALS,
+            });
+        }
         guard.pending.insert(
             id.clone(),
             PendingEntry {
@@ -473,6 +512,10 @@ impl Gate {
                 action,
                 shown_sha256,
                 logical_id,
+                proposed_wall_ms: now.wall_ms,
+                expires_wall_ms: now.wall_ms.saturating_add(self.pending_ttl_ms),
+                proposed_mono_ms: now.mono_ms,
+                expires_mono_ms: now.mono_ms.saturating_add(self.pending_ttl_ms),
             },
         );
 
@@ -483,25 +526,49 @@ impl Gate {
         })
     }
 
-    /// Approve a pending action by proving the exact `shown_sha256` displayed to the owner.
+    /// Approve a pending action by proving the exact `shown_sha256` displayed to the owner
+    /// and binding the approval to the approver's `Origin`.
     pub fn approve(
         &self,
         id: &PendingId,
+        approver: Origin,
         shown_sha256: [u8; 32],
     ) -> Result<ActionCapsule, GateError> {
+        let now = self.clock.now();
         let entry = {
             let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
-            guard.pending.remove(id).ok_or(GateError::PendingNotFound)?
+            let removed = guard.pending.remove(id);
+            guard.prune_expired_pending(now);
+            removed.ok_or(GateError::PendingNotFound)?
         };
+
+        if now.wall_ms < entry.proposed_wall_ms || now.mono_ms < entry.proposed_mono_ms {
+            return Err(GateError::ClockRollback);
+        }
+        if now.wall_ms >= entry.expires_wall_ms || now.mono_ms >= entry.expires_mono_ms {
+            return Err(GateError::PendingExpired);
+        }
+
+        // Re-run authorization matrix against the approver's origin so e.g.
+        // OwnerSpeech and Peer origins can never approve a commit capsule.
+        match authorise_matrix(&approver, entry.action.effect(), entry.taint) {
+            Verdict::Allow | Verdict::NeedsCapsule => {}
+            Verdict::Deny(reason) => return Err(GateError::MatrixDenied(reason)),
+        }
+        if entry.action.effect() == Effect::IrreversibleCommit && approver != Origin::OwnerTyped {
+            return Err(GateError::ApproverMustBeOwner);
+        }
 
         let hash_matches: bool = entry.shown_sha256.ct_eq(&shown_sha256).into();
         if !hash_matches {
             return Err(GateError::ShownHashMismatch);
         }
 
-        let now = self.clock.now();
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| GateError::RngFailure)?;
+
+        let expires_wall_ms = now.wall_ms.saturating_add(self.ttl_ms);
+        let expires_mono_ms = now.mono_ms.saturating_add(self.ttl_ms);
 
         let mut capsule = ActionCapsule {
             version: CAPSULE_VERSION,
@@ -512,9 +579,9 @@ impl Gate {
             shown_sha256: entry.shown_sha256,
             nonce,
             issued_wall_ms: now.wall_ms,
-            expires_wall_ms: now.wall_ms.saturating_add(self.ttl_ms),
+            expires_wall_ms,
             issued_mono_ms: now.mono_ms,
-            expires_mono_ms: now.mono_ms.saturating_add(self.ttl_ms),
+            expires_mono_ms,
             signature: [0u8; 64],
         };
 
@@ -522,7 +589,15 @@ impl Gate {
         capsule.signature = sig.to_bytes();
 
         let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
-        guard.issued_nonces.insert(nonce);
+        guard.prune_expired_nonces(now);
+        if guard.issued_nonces.len() >= MAX_ISSUED_NONCES {
+            return Err(GateError::TooManyIssuedNonces {
+                max: MAX_ISSUED_NONCES,
+            });
+        }
+        guard
+            .issued_nonces
+            .insert(nonce, (expires_wall_ms, expires_mono_ms));
 
         Ok(capsule)
     }
@@ -559,7 +634,7 @@ impl Gate {
         // 1. Burn nonce unconditionally first.
         let nonce_was_live = {
             let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
-            guard.issued_nonces.remove(&capsule.nonce)
+            guard.issued_nonces.remove(&capsule.nonce).is_some()
         };
         if !nonce_was_live {
             let _ = self.audit.record(&AuditRecord::CapsuleRejected {
@@ -638,11 +713,16 @@ impl Gate {
     }
 
     /// Record the final settlement outcome for an authorised action and return its receipt.
+    ///
+    /// Settling as `Outcome::Committed` requires that `action.claim()` was called first.
     pub fn settle(
         &self,
         action: AuthorisedAction,
         outcome: Outcome,
     ) -> Result<MutationReceipt, GateError> {
+        if outcome == Outcome::Committed && !action.claimed.load(Ordering::Acquire) {
+            return Err(GateError::ActionNotClaimed);
+        }
         let now = self.clock.now();
         let capsule_digest_hex = encode_hex(&action.capsule_digest);
         self.audit.record(&AuditRecord::Settlement {

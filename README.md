@@ -8,9 +8,9 @@ PR 1 establishes the text-only security foundation with zero ASR/TTS, zero Pytho
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/fae-membrane` | Non-linear `DataTier` egress lattice, `RecipientSet`, `Compartment`, compile-time `UntrustedText` / `OwnerText` / `TrustedPrompt` taint barrier, 13 ReDoS-safe secret detection & redaction rules, and bounded RAM `ObserverLedger`. |
+| `crates/fae-membrane` | Non-linear `DataTier` egress lattice, `RecipientSet`, `Compartment`, compile-time `UntrustedText` / `OwnerText` / `TrustedPrompt` taint barrier, 14 ReDoS-safe secret detection & redaction rules, and bounded RAM `ObserverLedger`. |
 | `crates/fae-gate` | Exhaustive `Origin × Effect × Taint` matrix, single-use Ed25519-signed `ActionCapsule`, sealed `CapsuleVerifier` (`Ed25519Verifier` only), private single-use `AuthorisedAction`, fail-closed `0600` JSONL `AuditLog`, and 64 KiB `gate_envelope` ingress verifier. |
-| `crates/fae-x0x` | Loopback-only (`127.0.0.0/8` or `::1`, IP literal only) pure-Rust HTTP/1.1 `x0xd` client with closed route allowlist (`/health`, `/status`, `/agent`, `/direct/events`, `/direct/receipt`, `/direct/send`), zeroized `ApiToken`, opaque `SealedEnvelope`, and `AuthorisedAction`-bound `send_dm`. |
+| `crates/fae-x0x` | Loopback-only (`127.0.0.0/8` or `::1`, IP literal only) pure-Rust HTTP/1.1 `x0xd` client with closed route allowlist (`/health`, `/status`, `/agent`, `/direct/events`, `/direct/receipts/{logical_id}`, `/direct/send`), zeroized `ApiToken`, opaque `SealedEnvelope`, and `AuthorisedAction`-bound `send_dm`. |
 | `crates/fae-io-v1` | UI-free NDJSON wire protocol (`Input` / `Output`) with `BoundedText<N>`, `deny_unknown_fields`, domain-separated `shown_sha256`, and reserved speech extension points (`Via::Speech`, `State::Listening`, `State::Speaking`). |
 | `crates/fae-cli` | Text-only interactive REPL and `--jsonl` headless binary (`fae`) wiring `fae-io-v1 -> fae-gate -> fae-membrane -> fae-x0x`. |
 
@@ -28,6 +28,12 @@ Headless JSONL protocol mode (explicit `--transport` required):
 cargo run -p fae-cli -- --jsonl --transport mock
 ```
 
+Live `x0xd` daemon (`--audit` is required so every irreversible send leaves a durable trail; `--transport` is also required when stdin is not a terminal):
+
+```bash
+cargo run -p fae-cli -- --transport x0x --token-file PATH --audit fae.audit.jsonl
+```
+
 Supported PR 1 commands:
 
 - `/status` — inspect `x0xd` health and status
@@ -36,10 +42,12 @@ Supported PR 1 commands:
 
 ## Verification
 
+Minimum supported Rust version: 1.88 (required by the locked `sha2` 0.11.3).
+
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --locked
 cargo deny check
 ```
 

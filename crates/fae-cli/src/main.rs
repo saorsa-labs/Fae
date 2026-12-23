@@ -7,12 +7,13 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
 use fae_cli::{parse_args, Session, TransportKind};
 use fae_gate::{AuditLog, Gate, SystemClock};
-use fae_io_v1::{BoundedText, Choice, Input, Output, Via};
+use fae_io_v1::{read_bounded_line, BoundedText, Choice, Input, Output, Via, MAX_LINE_BYTES};
+use fae_membrane::{escape_for_display, OwnerInputCap};
 use fae_x0x::{ApiToken, LoopbackHttp, MockTransport, X0xClient, X0xTransport};
 
 fn main() -> ExitCode {
@@ -26,9 +27,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let config = parse_args(std::env::args().skip(1))?;
+    let config = parse_args(std::env::args().skip(1), io::stdin().is_terminal())?;
     let audit = match &config.audit_path {
         Some(path) => AuditLog::open_file(path).map_err(|e| format!("open audit log: {e}"))?,
+        // `parse_args` guarantees this arm is reached only for the mock transport.
         None => AuditLog::in_memory().0,
     };
     let gate = Gate::open(audit, Box::new(SystemClock::new()))
@@ -37,8 +39,7 @@ fn run() -> Result<(), String> {
     match config.transport {
         TransportKind::Mock => {
             let client = X0xClient::new(MockTransport::new());
-            let mut session = Session::new(gate, client);
-            drive_session(&mut session, config.jsonl)
+            drive_session(gate, client, config.jsonl)
         }
         TransportKind::X0x => {
             let token = match &config.token_file {
@@ -48,23 +49,27 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let client = X0xClient::new(LoopbackHttp::new(config.api, token));
-            let mut session = Session::new(gate, client);
-            drive_session(&mut session, config.jsonl)
+            drive_session(gate, client, config.jsonl)
         }
     }
 }
 
-fn drive_session<T: X0xTransport>(session: &mut Session<T>, jsonl: bool) -> Result<(), String> {
+fn drive_session<T: X0xTransport>(
+    gate: Gate,
+    client: X0xClient<T>,
+    jsonl: bool,
+) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
+    let mut session = Session::new(gate, client, OwnerInputCap::from_local_stdin(&reader));
 
     if jsonl {
         return session.run_jsonl(&mut reader, &mut writer);
     }
 
-    run_interactive(session, &mut reader, &mut writer)
+    run_interactive(&mut session, &mut reader, &mut writer)
 }
 
 fn run_interactive<T: X0xTransport, R: BufRead, W: Write>(
@@ -79,7 +84,6 @@ fn run_interactive<T: X0xTransport, R: BufRead, W: Write>(
     .map_err(|e| e.to_string())?;
 
     let mut pending_ask: Option<(fae_io_v1::AskId, fae_io_v1::Sha256Hex)> = None;
-    let mut line = String::new();
 
     loop {
         if pending_ask.is_some() {
@@ -89,13 +93,23 @@ fn run_interactive<T: X0xTransport, R: BufRead, W: Write>(
         }
         writer.flush().map_err(|e| e.to_string())?;
 
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            let _ = session.retract_all_and_stop();
-            writeln!(writer).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
+        let line = match read_bounded_line(reader, MAX_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                let _ = session.retract_all_and_stop();
+                writeln!(writer).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            // Stop rather than resume: the unread tail of an oversized line
+            // would otherwise be parsed as fresh commands or approvals.
+            Err(e) => {
+                let _ = session.retract_all_and_stop();
+                return Err(format!(
+                    "input error: {}",
+                    escape_for_display(&e.to_string())
+                ));
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -153,5 +167,55 @@ fn run_interactive<T: X0xTransport, R: BufRead, W: Write>(
         if session.is_stopped() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use fae_gate::ManualClock;
+    use fae_membrane::AgentId;
+
+    use super::*;
+
+    fn drive(input: Vec<u8>) -> (Result<(), String>, String, MockTransport) {
+        let gate = Gate::open(
+            AuditLog::in_memory().0,
+            Box::new(ManualClock::new(100_000, 0)),
+        )
+        .expect("gate");
+        let transport = MockTransport::new();
+        let cap = OwnerInputCap::from_local_stdin(&io::stdin().lock());
+        let mut session = Session::new(gate, X0xClient::new(transport.clone()), cap);
+        let mut out = Vec::new();
+        let res = run_interactive(&mut session, &mut Cursor::new(input), &mut out);
+        (res, String::from_utf8(out).expect("utf8"), transport)
+    }
+
+    #[test]
+    fn interactive_approve_sends_once_and_other_answers_decline() {
+        let peer = AgentId::from_bytes([0x42; 32]).to_hex();
+        let (res, out, transport) = drive(format!("/send {peer} hi\nyes\n/quit\n").into_bytes());
+        assert!(res.is_ok());
+        assert!(out.contains("Sent DM"), "{out}");
+        assert_eq!(transport.recorded_calls().len(), 1);
+
+        let (res, out, transport) = drive(format!("/send {peer} hi\nnope\n").into_bytes());
+        assert!(res.is_ok());
+        assert!(out.contains("Declined."), "{out}");
+        assert!(transport.recorded_calls().is_empty());
+    }
+
+    #[test]
+    fn interactive_oversized_line_stops_without_running_its_tail() {
+        let peer = AgentId::from_bytes([0x42; 32]).to_hex();
+        let mut input = format!("/send {peer} hi\n").into_bytes();
+        // The bytes just past the cap would read as an approval if resumed.
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 1));
+        input.extend_from_slice(b"yes\nyes\n");
+        let (res, _, transport) = drive(input);
+        assert!(res.unwrap_err().contains("input error"));
+        assert!(transport.recorded_calls().is_empty());
     }
 }
