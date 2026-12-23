@@ -1,0 +1,664 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use fae_membrane::{
+    check_egress, escape_for_display, AgentId, Compartment, DataTier, EgressDecision, Label,
+    Recipient, RecipientSet,
+};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
+
+use crate::audit::{AuditLog, AuditRecord, MutationReceipt, Outcome, PreImage};
+use crate::clock::Clock;
+use crate::error::GateError;
+use crate::matrix::{authorise_matrix, Effect, Origin, Taint, Verdict};
+
+/// Maximum UTF-8 byte length of an approval `shown` string.
+pub const MAX_SHOWN_BYTES: usize = 4096;
+
+const DEFAULT_CAPSULE_TTL_MS: u64 = 60_000;
+const CAPSULE_VERSION: u8 = 1;
+const CAPSULE_DOMAIN: &[u8] = b"fae.gate.capsule.v1\0";
+const SHOWN_DOMAIN: &[u8] = b"fae.io.v1.shown\0";
+
+/// Domain-separated SHA-256 over the exact escaped `shown` text presented to the owner.
+pub fn compute_shown_sha256(shown: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(SHOWN_DOMAIN);
+    hasher.update(shown.as_bytes());
+    hasher.finalize().into()
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Mutating action governed by `Gate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    SendDm {
+        to: AgentId,
+        body: String,
+        label: Label,
+        from_compartment: Compartment,
+    },
+}
+
+impl Action {
+    /// Effect class is derived strictly from the action variant — never caller-supplied.
+    pub const fn effect(&self) -> Effect {
+        match self {
+            Self::SendDm { .. } => Effect::IrreversibleCommit,
+        }
+    }
+
+    fn check_egress(&self) -> EgressDecision {
+        match self {
+            Self::SendDm {
+                to,
+                body,
+                label,
+                from_compartment,
+            } => {
+                let recipients = RecipientSet::singleton(Recipient::Agent(*to));
+                check_egress(label, from_compartment, &recipients, body)
+            }
+        }
+    }
+
+    fn pre_image(&self) -> PreImage {
+        match self {
+            Self::SendDm { .. } => PreImage::ExternalNoPriorState,
+        }
+    }
+
+    fn format_shown(&self, taint: Taint) -> String {
+        match self {
+            Self::SendDm {
+                to,
+                body,
+                from_compartment,
+                ..
+            } => {
+                let escaped_body = escape_for_display(body);
+                match taint {
+                    Taint::Clean => format!(
+                        "Send DM to {to} (compartment: {from_compartment}): {escaped_body}"
+                    ),
+                    Taint::Untrusted => format!(
+                        "[TAINTED: derived from untrusted input] Send DM to {to} (compartment: {from_compartment}): {escaped_body}"
+                    ),
+                }
+            }
+        }
+    }
+
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::SendDm {
+                to,
+                body,
+                label,
+                from_compartment,
+            } => {
+                out.push(1u8); // variant tag: SendDm
+                out.extend_from_slice(to.as_bytes());
+                push_len_prefixed(out, body.as_bytes());
+                push_len_prefixed(out, from_compartment.as_str().as_bytes());
+                push_len_prefixed(out, label.compartment.as_str().as_bytes());
+                write_tier_canonical(&label.tier, out);
+            }
+        }
+    }
+}
+
+fn write_tier_canonical(tier: &DataTier, out: &mut Vec<u8>) {
+    match tier {
+        DataTier::T0Secret => out.push(0),
+        DataTier::T1Sealed => out.push(1),
+        DataTier::T2Private => out.push(2),
+        DataTier::T3Shareable(set) => {
+            out.push(3);
+            out.extend_from_slice(&(set.len() as u64).to_be_bytes());
+            for recipient in set.iter() {
+                match recipient {
+                    Recipient::Owner => out.push(0),
+                    Recipient::Agent(id) => {
+                        out.push(1);
+                        out.extend_from_slice(id.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_origin_canonical(origin: &Origin, out: &mut Vec<u8>) {
+    match origin {
+        Origin::OwnerTyped => out.push(0),
+        Origin::OwnerSpeech => out.push(1),
+        Origin::Model => out.push(2),
+        Origin::Peer(id) => {
+            out.push(3);
+            out.extend_from_slice(id.as_bytes());
+        }
+    }
+}
+
+fn write_taint_canonical(taint: Taint, out: &mut Vec<u8>) {
+    match taint {
+        Taint::Clean => out.push(0),
+        Taint::Untrusted => out.push(1),
+    }
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Identifier of a pending approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PendingId(String);
+
+impl PendingId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Pending approval returned by `Gate::propose`.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    id: PendingId,
+    shown: String,
+    shown_sha256: [u8; 32],
+}
+
+impl Pending {
+    pub fn id(&self) -> &PendingId {
+        &self.id
+    }
+
+    pub fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    pub fn shown_sha256(&self) -> [u8; 32] {
+        self.shown_sha256
+    }
+
+    pub fn shown_sha256_hex(&self) -> String {
+        encode_hex(&self.shown_sha256)
+    }
+}
+
+struct PendingEntry {
+    origin: Origin,
+    taint: Taint,
+    action: Action,
+    shown_sha256: [u8; 32],
+    logical_id: String,
+}
+
+/// Signed, single-use authorization capsule with private fields and canonical
+/// domain-separated length-prefixed binary serialization.
+#[derive(Debug)]
+pub struct ActionCapsule {
+    version: u8,
+    action: Action,
+    origin: Origin,
+    taint: Taint,
+    logical_id: String,
+    shown_sha256: [u8; 32],
+    nonce: [u8; 16],
+    issued_wall_ms: u64,
+    expires_wall_ms: u64,
+    issued_mono_ms: u64,
+    expires_mono_ms: u64,
+    signature: [u8; 64],
+}
+
+impl ActionCapsule {
+    /// Canonical domain-separated length-prefixed bytes covered by the Ed25519 signature.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(CAPSULE_DOMAIN);
+        out.push(self.version);
+        self.action.write_canonical(&mut out);
+        write_origin_canonical(&self.origin, &mut out);
+        write_taint_canonical(self.taint, &mut out);
+        push_len_prefixed(&mut out, self.logical_id.as_bytes());
+        out.extend_from_slice(&self.shown_sha256);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.issued_wall_ms.to_be_bytes());
+        out.extend_from_slice(&self.expires_wall_ms.to_be_bytes());
+        out.extend_from_slice(&self.issued_mono_ms.to_be_bytes());
+        out.extend_from_slice(&self.expires_mono_ms.to_be_bytes());
+        out
+    }
+
+    /// SHA-256 digest of the signed capsule (canonical bytes + signature).
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"fae.gate.capsule.digest.v1\0");
+        hasher.update(self.canonical_bytes());
+        hasher.update(self.signature);
+        hasher.finalize().into()
+    }
+
+    pub fn nonce(&self) -> &[u8; 16] {
+        &self.nonce
+    }
+
+    pub fn shown_sha256(&self) -> [u8; 32] {
+        self.shown_sha256
+    }
+
+    pub fn logical_id(&self) -> &str {
+        &self.logical_id
+    }
+
+    pub fn expires_wall_ms(&self) -> u64 {
+        self.expires_wall_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_for_test(&self) -> Self {
+        Self {
+            version: self.version,
+            action: self.action.clone(),
+            origin: self.origin.clone(),
+            taint: self.taint,
+            logical_id: self.logical_id.clone(),
+            shown_sha256: self.shown_sha256,
+            nonce: self.nonce,
+            issued_wall_ms: self.issued_wall_ms,
+            expires_wall_ms: self.expires_wall_ms,
+            issued_mono_ms: self.issued_mono_ms,
+            expires_mono_ms: self.expires_mono_ms,
+            signature: self.signature,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flip_signature_byte_for_test(&mut self, index: usize, xor_mask: u8) {
+        if let Some(b) = self.signature.get_mut(index) {
+            *b ^= xor_mask;
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed trait for verifying `ActionCapsule` signatures.
+///
+/// Only `Ed25519Verifier` implements this trait — there is intentionally ZERO
+/// `AcceptAll` or unsigned bypass implementation anywhere in the workspace.
+pub trait CapsuleVerifier: sealed::Sealed {
+    fn verify(&self, capsule: &ActionCapsule) -> Result<(), GateError>;
+}
+
+/// Strict Ed25519 verifier (`verify_strict`) for `ActionCapsule`.
+#[derive(Debug, Clone)]
+pub struct Ed25519Verifier {
+    verifying_key: VerifyingKey,
+}
+
+impl Ed25519Verifier {
+    pub fn new(verifying_key: VerifyingKey) -> Self {
+        Self { verifying_key }
+    }
+}
+
+impl sealed::Sealed for Ed25519Verifier {}
+
+impl CapsuleVerifier for Ed25519Verifier {
+    fn verify(&self, capsule: &ActionCapsule) -> Result<(), GateError> {
+        if capsule.version != CAPSULE_VERSION {
+            return Err(GateError::InvalidSignature);
+        }
+        let sig = Signature::from_bytes(&capsule.signature);
+        let bytes = capsule.canonical_bytes();
+        self.verifying_key
+            .verify_strict(&bytes, &sig)
+            .map_err(|_| GateError::InvalidSignature)
+    }
+}
+
+/// Single-use, non-cloneable capability minted exclusively by `Gate::authorise`.
+///
+/// Explicitly does NOT implement `Clone`, `Copy`, `Default`, `Serialize`, or `Deserialize`.
+#[derive(Debug)]
+pub struct AuthorisedAction {
+    action: Action,
+    logical_id: String,
+    capsule_digest: [u8; 32],
+    pre_image: PreImage,
+    intent_wall_ms: u64,
+    claimed: AtomicBool,
+}
+
+impl AuthorisedAction {
+    /// Borrow the authorised action payload.
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    /// Deterministic idempotency/logical identifier bound to this action.
+    pub fn logical_id(&self) -> &str {
+        &self.logical_id
+    }
+
+    /// SHA-256 digest of the `ActionCapsule` that authorised this action.
+    pub fn capsule_digest(&self) -> [u8; 32] {
+        self.capsule_digest
+    }
+
+    /// Atomically claim single-use execution authority.
+    ///
+    /// Succeeds at most once across all threads; subsequent calls return
+    /// `Err(GateError::ActionAlreadyClaimed)`.
+    pub fn claim(&self) -> Result<(), GateError> {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| GateError::ActionAlreadyClaimed)
+    }
+}
+
+struct GateState {
+    pending: HashMap<PendingId, PendingEntry>,
+    issued_nonces: HashSet<[u8; 16]>,
+}
+
+/// Central policy gate coordinating approval, Ed25519 capsule signing/verification,
+/// single-use nonce burning, egress re-checking, and fail-closed audit logging.
+pub struct Gate {
+    signing_key: SigningKey,
+    verifier: Ed25519Verifier,
+    audit: AuditLog,
+    clock: Box<dyn Clock>,
+    ttl_ms: u64,
+    next_id: AtomicU64,
+    state: Mutex<GateState>,
+}
+
+impl Gate {
+    /// Open a new `Gate` with a fresh process-ephemeral Ed25519 keypair.
+    pub fn open(audit: AuditLog, clock: Box<dyn Clock>) -> Result<Self, GateError> {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|_| GateError::RngFailure)?;
+        let signing_key = SigningKey::from_bytes(&seed);
+        seed.zeroize();
+        let verifier = Ed25519Verifier::new(signing_key.verifying_key());
+        Ok(Self {
+            signing_key,
+            verifier,
+            audit,
+            clock,
+            ttl_ms: DEFAULT_CAPSULE_TTL_MS,
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(GateState {
+                pending: HashMap::new(),
+                issued_nonces: HashSet::new(),
+            }),
+        })
+    }
+
+    /// Override capsule TTL in milliseconds (must be at least 1 ms).
+    pub fn with_capsule_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.ttl_ms = ttl_ms.max(1);
+        self
+    }
+
+    /// Return the process-ephemeral verifying key for this gate instance.
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+
+    /// Borrow the underlying audit log.
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    /// Propose a mutating action for explicit owner approval.
+    pub fn propose(
+        &self,
+        origin: Origin,
+        taint: Taint,
+        action: Action,
+    ) -> Result<Pending, GateError> {
+        match authorise_matrix(&origin, action.effect(), taint) {
+            Verdict::Allow | Verdict::NeedsCapsule => {}
+            Verdict::Deny(reason) => return Err(GateError::MatrixDenied(reason)),
+        }
+
+        if let EgressDecision::Deny(reason) = action.check_egress() {
+            return Err(GateError::EgressDenied(reason));
+        }
+
+        let shown = action.format_shown(taint);
+        if shown.len() > MAX_SHOWN_BYTES {
+            return Err(GateError::ShownTextTooLarge {
+                len: shown.len(),
+                max: MAX_SHOWN_BYTES,
+            });
+        }
+        let shown_sha256 = compute_shown_sha256(&shown);
+
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut rand_suffix = [0u8; 8];
+        getrandom::fill(&mut rand_suffix).map_err(|_| GateError::RngFailure)?;
+        let id = PendingId(format!("ask-{seq}-{}", encode_hex(&rand_suffix)));
+        let logical_id = format!("fae-{seq}-{}", encode_hex(&rand_suffix));
+
+        let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
+        guard.pending.insert(
+            id.clone(),
+            PendingEntry {
+                origin,
+                taint,
+                action,
+                shown_sha256,
+                logical_id,
+            },
+        );
+
+        Ok(Pending {
+            id,
+            shown,
+            shown_sha256,
+        })
+    }
+
+    /// Approve a pending action by proving the exact `shown_sha256` displayed to the owner.
+    pub fn approve(
+        &self,
+        id: &PendingId,
+        shown_sha256: [u8; 32],
+    ) -> Result<ActionCapsule, GateError> {
+        let entry = {
+            let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
+            guard.pending.remove(id).ok_or(GateError::PendingNotFound)?
+        };
+
+        let hash_matches: bool = entry.shown_sha256.ct_eq(&shown_sha256).into();
+        if !hash_matches {
+            return Err(GateError::ShownHashMismatch);
+        }
+
+        let now = self.clock.now();
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| GateError::RngFailure)?;
+
+        let mut capsule = ActionCapsule {
+            version: CAPSULE_VERSION,
+            action: entry.action,
+            origin: entry.origin,
+            taint: entry.taint,
+            logical_id: entry.logical_id,
+            shown_sha256: entry.shown_sha256,
+            nonce,
+            issued_wall_ms: now.wall_ms,
+            expires_wall_ms: now.wall_ms.saturating_add(self.ttl_ms),
+            issued_mono_ms: now.mono_ms,
+            expires_mono_ms: now.mono_ms.saturating_add(self.ttl_ms),
+            signature: [0u8; 64],
+        };
+
+        let sig = self.signing_key.sign(&capsule.canonical_bytes());
+        capsule.signature = sig.to_bytes();
+
+        let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
+        guard.issued_nonces.insert(nonce);
+
+        Ok(capsule)
+    }
+
+    /// Explicitly decline a pending action and record the decline in the audit log.
+    pub fn decline(&self, id: &PendingId) -> Result<(), GateError> {
+        let removed = {
+            let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
+            guard.pending.remove(id)
+        };
+        if removed.is_none() {
+            return Err(GateError::PendingNotFound);
+        }
+        let now = self.clock.now();
+        self.audit.record(&AuditRecord::PendingDeclined {
+            pending_id: id.as_str().to_owned(),
+            wall_ms: now.wall_ms,
+        })
+    }
+
+    /// Authorise a signed `ActionCapsule` into a single-use `AuthorisedAction`.
+    ///
+    /// Strict execution order (ANY failure leaves the nonce permanently burned):
+    /// 1. Burn nonce from the issued table (unknown nonce is rejected).
+    /// 2. Verify Ed25519 signature via `verify_strict`.
+    /// 3. Verify wall-clock and monotonic expiry + rollback detection.
+    /// 4. Re-check `authorise_matrix`.
+    /// 5. Re-run `check_egress`.
+    /// 6. Persist durable `AuditRecord::Intent` (`write_all` + `sync_data`).
+    /// 7. Mint `AuthorisedAction`.
+    pub fn authorise(&self, capsule: ActionCapsule) -> Result<AuthorisedAction, GateError> {
+        let now = self.clock.now();
+
+        // 1. Burn nonce unconditionally first.
+        let nonce_was_live = {
+            let mut guard = self.state.lock().map_err(|_| GateError::LockPoisoned)?;
+            guard.issued_nonces.remove(&capsule.nonce)
+        };
+        if !nonce_was_live {
+            let _ = self.audit.record(&AuditRecord::CapsuleRejected {
+                reason: "unknown_or_replayed_nonce".to_owned(),
+                wall_ms: now.wall_ms,
+            });
+            return Err(GateError::UnknownOrReplayedNonce);
+        }
+
+        // 2. Verify Ed25519 signature strictly.
+        if let Err(err) = self.verifier.verify(&capsule) {
+            let _ = self.audit.record(&AuditRecord::CapsuleRejected {
+                reason: "invalid_signature".to_owned(),
+                wall_ms: now.wall_ms,
+            });
+            return Err(err);
+        }
+
+        // 3. Check clock rollback and wall + monotonic expiry.
+        if now.wall_ms < capsule.issued_wall_ms || now.mono_ms < capsule.issued_mono_ms {
+            let _ = self.audit.record(&AuditRecord::CapsuleRejected {
+                reason: "clock_rollback".to_owned(),
+                wall_ms: now.wall_ms,
+            });
+            return Err(GateError::ClockRollback);
+        }
+        if now.wall_ms >= capsule.expires_wall_ms || now.mono_ms >= capsule.expires_mono_ms {
+            let _ = self.audit.record(&AuditRecord::CapsuleRejected {
+                reason: "capsule_expired".to_owned(),
+                wall_ms: now.wall_ms,
+            });
+            return Err(GateError::CapsuleExpired);
+        }
+
+        // 4. Re-check authorization matrix.
+        match authorise_matrix(&capsule.origin, capsule.action.effect(), capsule.taint) {
+            Verdict::Allow | Verdict::NeedsCapsule => {}
+            Verdict::Deny(reason) => {
+                let _ = self.audit.record(&AuditRecord::CapsuleRejected {
+                    reason: format!("matrix_denied:{reason:?}"),
+                    wall_ms: now.wall_ms,
+                });
+                return Err(GateError::MatrixDenied(reason));
+            }
+        }
+
+        // 5. Re-run egress membrane check.
+        if let EgressDecision::Deny(reason) = capsule.action.check_egress() {
+            let _ = self.audit.record(&AuditRecord::CapsuleRejected {
+                reason: "egress_denied".to_owned(),
+                wall_ms: now.wall_ms,
+            });
+            return Err(GateError::EgressDenied(reason));
+        }
+
+        // 6. Persist durable Intent row BEFORE minting capability (fail closed).
+        let digest = capsule.digest();
+        let digest_hex = encode_hex(&digest);
+        let pre_image = capsule.action.pre_image();
+        self.audit.record(&AuditRecord::Intent {
+            logical_id: capsule.logical_id.clone(),
+            capsule_digest_hex: digest_hex,
+            pre_image,
+            wall_ms: now.wall_ms,
+        })?;
+
+        // 7. Mint single-use AuthorisedAction.
+        Ok(AuthorisedAction {
+            action: capsule.action,
+            logical_id: capsule.logical_id,
+            capsule_digest: digest,
+            pre_image,
+            intent_wall_ms: now.wall_ms,
+            claimed: AtomicBool::new(false),
+        })
+    }
+
+    /// Record the final settlement outcome for an authorised action and return its receipt.
+    pub fn settle(
+        &self,
+        action: AuthorisedAction,
+        outcome: Outcome,
+    ) -> Result<MutationReceipt, GateError> {
+        let now = self.clock.now();
+        let capsule_digest_hex = encode_hex(&action.capsule_digest);
+        self.audit.record(&AuditRecord::Settlement {
+            logical_id: action.logical_id.clone(),
+            capsule_digest_hex: capsule_digest_hex.clone(),
+            outcome,
+            wall_ms: now.wall_ms,
+        })?;
+
+        Ok(MutationReceipt {
+            capsule_digest_hex,
+            logical_id: action.logical_id,
+            pre_image: action.pre_image,
+            outcome,
+            intent_wall_ms: action.intent_wall_ms,
+            settled_wall_ms: now.wall_ms,
+        })
+    }
+}

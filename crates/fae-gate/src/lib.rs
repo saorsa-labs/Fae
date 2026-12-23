@@ -1,0 +1,419 @@
+//! Authorization gate: exhaustive Origin × Effect × Taint matrix, single-use
+//! Ed25519-signed `ActionCapsule`, sealed `CapsuleVerifier`, private single-use
+//! `AuthorisedAction`, fail-closed `AuditLog`, and 64 KiB `gate_envelope`.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod audit;
+mod capsule;
+mod clock;
+mod envelope;
+mod error;
+mod matrix;
+
+pub use audit::{
+    AuditLog, AuditRecord, AuditSink, FileAuditSink, InMemoryAuditHandle, InMemoryAuditSink,
+    MutationReceipt, Outcome, PreImage,
+};
+pub use capsule::{
+    compute_shown_sha256, Action, ActionCapsule, AuthorisedAction, CapsuleVerifier,
+    Ed25519Verifier, Gate, Pending, PendingId, MAX_SHOWN_BYTES,
+};
+pub use clock::{Clock, ClockReading, ManualClock, SystemClock};
+pub use envelope::{
+    gate_envelope, AcceptedEnvelope, EnvelopeKind, PeerEnvelope, PinnedKeys, MAX_ENVELOPE_BYTES,
+    SUPPORTED_ENVELOPE_SCHEMA_VERSION,
+};
+pub use error::GateError;
+pub use matrix::{authorise_matrix, Effect, MatrixDenyReason, Origin, Taint, Verdict};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use ed25519_dalek::SigningKey;
+    use fae_membrane::{AgentId, Compartment, DataTier, Label, Recipient, RecipientSet};
+    use proptest::prelude::*;
+    use static_assertions::assert_not_impl_any;
+
+    use super::*;
+
+    // ── Compile-time capability invariants ──────────────────────────────────────
+
+    assert_not_impl_any!(
+        AuthorisedAction: Clone,
+        Copy,
+        Default,
+        serde::Serialize,
+        serde::de::DeserializeOwned
+    );
+
+    fn agent(byte: u8) -> AgentId {
+        AgentId::from_bytes([byte; 32])
+    }
+
+    fn dm_action(to: AgentId, body: &str) -> Action {
+        let comp = Compartment::parse("dm").expect("valid");
+        let allowed = RecipientSet::singleton(Recipient::Agent(to));
+        Action::SendDm {
+            to,
+            body: body.to_owned(),
+            label: Label {
+                tier: DataTier::T3Shareable(allowed),
+                compartment: comp.clone(),
+            },
+            from_compartment: comp,
+        }
+    }
+
+    struct FailingAuditSink;
+    impl AuditSink for FailingAuditSink {
+        fn append_line(&mut self, _line: &[u8]) -> Result<(), GateError> {
+            Err(GateError::AuditIo("simulated disk failure".to_owned()))
+        }
+    }
+
+    #[test]
+    fn exhaustive_matrix_table_and_taint_never_relaxes() {
+        let peer = Origin::Peer(agent(7));
+        let origins = [
+            Origin::OwnerTyped,
+            Origin::OwnerSpeech,
+            Origin::Model,
+            peer.clone(),
+        ];
+        let effects = [
+            Effect::Read,
+            Effect::Prepare,
+            Effect::Draft,
+            Effect::IrreversibleCommit,
+        ];
+
+        for origin in &origins {
+            for &effect in &effects {
+                let clean = authorise_matrix(origin, effect, Taint::Clean);
+                let untrusted = authorise_matrix(origin, effect, Taint::Untrusted);
+
+                // Taint must never relax a verdict.
+                assert_eq!(clean, untrusted);
+
+                match (origin, effect) {
+                    (Origin::OwnerTyped | Origin::Model, Effect::IrreversibleCommit) => {
+                        assert_eq!(clean, Verdict::NeedsCapsule);
+                    }
+                    (Origin::OwnerSpeech, Effect::IrreversibleCommit) => {
+                        assert_eq!(clean, Verdict::Deny(MatrixDenyReason::SpeechCannotCommit));
+                    }
+                    (Origin::OwnerTyped | Origin::Model | Origin::OwnerSpeech, _) => {
+                        assert_eq!(clean, Verdict::Allow);
+                    }
+                    (Origin::Peer(_), _) => {
+                        assert_eq!(clean, Verdict::Deny(MatrixDenyReason::PeerOriginDenied));
+                    }
+                }
+            }
+        }
+
+        assert_eq!(Taint::Clean.join(Taint::Clean), Taint::Clean);
+        assert_eq!(Taint::Clean.join(Taint::Untrusted), Taint::Untrusted);
+        assert_eq!(Taint::Untrusted.join(Taint::Clean), Taint::Untrusted);
+        assert_eq!(Taint::Untrusted.join(Taint::Untrusted), Taint::Untrusted);
+    }
+
+    #[test]
+    fn happy_path_propose_approve_authorise_claim_settle() {
+        let (audit, handle) = AuditLog::in_memory();
+        let clock = Arc::new(ManualClock::new(1_000_000, 100));
+        let gate = Gate::open(audit, Box::new(clock.clone())).expect("gate open");
+
+        let pending = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        assert_eq!(
+            pending.shown_sha256(),
+            compute_shown_sha256(pending.shown())
+        );
+
+        let capsule = gate
+            .approve(pending.id(), pending.shown_sha256())
+            .expect("approve");
+        let auth = gate.authorise(capsule).expect("authorise");
+        assert!(auth.claim().is_ok());
+        assert_eq!(auth.claim(), Err(GateError::ActionAlreadyClaimed));
+
+        clock.advance_ms(50);
+        let receipt = gate.settle(auth, Outcome::Committed).expect("settle");
+        assert_eq!(receipt.outcome, Outcome::Committed);
+        assert_eq!(receipt.pre_image, PreImage::ExternalNoPriorState);
+
+        let lines = handle.lines();
+        assert_eq!(lines.len(), 2);
+        let reconciled = AuditLog::reconcile_outcomes(&lines.join("\n"));
+        assert_eq!(
+            reconciled.get(&receipt.logical_id),
+            Some(&Outcome::Committed)
+        );
+    }
+
+    #[test]
+    fn tainted_propose_marks_shown_text_and_speech_is_denied() {
+        let (audit, _) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+
+        let err = gate.propose(Origin::OwnerSpeech, Taint::Clean, dm_action(agent(1), "hi"));
+        assert_eq!(
+            err.unwrap_err(),
+            GateError::MatrixDenied(MatrixDenyReason::SpeechCannotCommit)
+        );
+
+        let pending = gate
+            .propose(Origin::Model, Taint::Untrusted, dm_action(agent(1), "hi"))
+            .expect("propose");
+        assert!(pending.shown().contains("TAINTED"));
+    }
+
+    #[test]
+    fn wrong_shown_hash_rejects_and_consumes_pending() {
+        let (audit, _) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+
+        let pending = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        let mut wrong = pending.shown_sha256();
+        wrong[0] ^= 0xff;
+        assert_eq!(
+            gate.approve(pending.id(), wrong).unwrap_err(),
+            GateError::ShownHashMismatch
+        );
+        // Even with the right hash now, the pending entry was consumed.
+        assert_eq!(
+            gate.approve(pending.id(), pending.shown_sha256())
+                .unwrap_err(),
+            GateError::PendingNotFound
+        );
+    }
+
+    #[test]
+    fn nonce_burned_on_replay_expiry_rollback_and_restart() {
+        let (audit, _) = AuditLog::in_memory();
+        let clock = Arc::new(ManualClock::new(50_000, 1_000));
+        let gate = Gate::open(audit, Box::new(clock.clone()))
+            .expect("open")
+            .with_capsule_ttl_ms(1_000);
+
+        // 1. Expired capsule burns nonce.
+        let p = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "a"))
+            .expect("propose");
+        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        let cap_replay = cap.clone_for_test();
+        clock.advance_ms(1_000);
+        assert_eq!(gate.authorise(cap).unwrap_err(), GateError::CapsuleExpired);
+        // Rolling clock back still fails because the nonce was already burned!
+        clock.set(50_100, 1_100);
+        assert_eq!(
+            gate.authorise(cap_replay).unwrap_err(),
+            GateError::UnknownOrReplayedNonce
+        );
+
+        // 2. Wall-clock rollback rejects and burns nonce.
+        let p2 = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "b"))
+            .expect("propose");
+        let cap2 = gate.approve(p2.id(), p2.shown_sha256()).expect("approve");
+        clock.set_wall_ms(40_000);
+        assert_eq!(gate.authorise(cap2).unwrap_err(), GateError::ClockRollback);
+
+        // 3. Process restart (new Gate instance with fresh key & nonce table) rejects old capsule.
+        clock.set(60_000, 2_000);
+        let p3 = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(2), "c"))
+            .expect("propose");
+        let cap3 = gate.approve(p3.id(), p3.shown_sha256()).expect("approve");
+        let (audit2, _) = AuditLog::in_memory();
+        let restarted_gate = Gate::open(audit2, Box::new(clock)).expect("restart");
+        assert_eq!(
+            restarted_gate.authorise(cap3).unwrap_err(),
+            GateError::UnknownOrReplayedNonce
+        );
+    }
+
+    #[test]
+    fn failing_audit_blocks_authorisation_and_crash_reconciles_unknown() {
+        let failing_audit = AuditLog::new(Box::new(FailingAuditSink));
+        let gate = Gate::open(failing_audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+        let p = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(3), "msg"))
+            .expect("propose");
+        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        assert!(matches!(gate.authorise(cap), Err(GateError::AuditIo(_))));
+
+        // Crash after intent (no settle called) must reconcile as Unknown, never Committed.
+        let (audit, handle) = AuditLog::in_memory();
+        let gate2 = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+        let p2 = gate2
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(3), "msg"))
+            .expect("propose");
+        let cap2 = gate2.approve(p2.id(), p2.shown_sha256()).expect("approve");
+        let auth = gate2.authorise(cap2).expect("authorise");
+        let lid = auth.logical_id().to_owned();
+        drop(auth); // simulated crash before settle
+        let reconciled = AuditLog::reconcile_outcomes(&handle.lines().join("\n"));
+        assert_eq!(reconciled.get(&lid), Some(&Outcome::Unknown));
+    }
+
+    #[test]
+    fn sixteen_threads_racing_claim_produces_exactly_one_winner() {
+        let (audit, _) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+        let p = gate
+            .propose(
+                Origin::OwnerTyped,
+                Taint::Clean,
+                dm_action(agent(4), "race"),
+            )
+            .expect("propose");
+        let cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+        let auth = Arc::new(gate.authorise(cap).expect("authorise"));
+        let barrier = Arc::new(Barrier::new(16));
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let a = Arc::clone(&auth);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                a.claim().is_ok()
+            }));
+        }
+        let winners: usize = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn gate_envelope_enforces_size_schema_unknown_fields_sender_and_sig() {
+        let (audit, _) = AuditLog::in_memory();
+        let sender = agent(9);
+        let other = agent(10);
+        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+        let mut keys = PinnedKeys::new();
+        keys.insert(sender, signing_key.verifying_key());
+
+        let env = PeerEnvelope::sign(
+            &signing_key,
+            "env-1".to_owned(),
+            sender,
+            EnvelopeKind::DirectMessage,
+            "hello peer".to_owned(),
+        );
+        let raw = serde_json::to_vec(&env).expect("serialize");
+        let accepted = gate_envelope(&raw, &sender, &keys, &audit).expect("valid envelope");
+        assert_eq!(
+            accepted.text().as_tainted_str_for_display_only(),
+            "hello peer"
+        );
+
+        // Oversized rejected before JSON parse.
+        let oversized = vec![b' '; MAX_ENVELOPE_BYTES + 1];
+        assert_eq!(
+            gate_envelope(&oversized, &sender, &keys, &audit).unwrap_err(),
+            GateError::EnvelopeTooLarge {
+                len: MAX_ENVELOPE_BYTES + 1,
+                max: MAX_ENVELOPE_BYTES
+            }
+        );
+
+        // Unknown field rejected without quoting input in error display.
+        let mut val: serde_json::Value = serde_json::from_slice(&raw).expect("val");
+        val.as_object_mut().expect("obj").insert(
+            "secret_canary_field".to_owned(),
+            serde_json::json!("canary"),
+        );
+        let bad_raw = serde_json::to_vec(&val).expect("vec");
+        let err = gate_envelope(&bad_raw, &sender, &keys, &audit).unwrap_err();
+        let err_str = err.to_string();
+        assert!(!err_str.contains("secret_canary_field"));
+        assert!(!err_str.contains("canary"));
+
+        // Transport sender mismatch rejected.
+        assert_eq!(
+            gate_envelope(&raw, &other, &keys, &audit).unwrap_err(),
+            GateError::EnvelopeSenderMismatch
+        );
+
+        // Tampered body fails Ed25519 verify_strict.
+        let mut tampered: serde_json::Value = serde_json::from_slice(&raw).expect("val");
+        tampered["body"] = serde_json::json!("tampered body");
+        let tampered_raw = serde_json::to_vec(&tampered).expect("vec");
+        assert_eq!(
+            gate_envelope(&tampered_raw, &sender, &keys, &audit).unwrap_err(),
+            GateError::InvalidSignature
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_audit_sink_enforces_0600_and_repairs_missing_newline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("fae-gate-audit-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("audit.jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        // Seed a torn file without trailing newline and overly permissive mode.
+        std::fs::write(&path, r#"{"event":"torn"}"#).expect("seed");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        let audit = AuditLog::open_file(&path).expect("open_file");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        audit
+            .record(&AuditRecord::PendingDeclined {
+                pending_id: "ask-1".to_owned(),
+                wall_ms: 123,
+            })
+            .expect("record");
+
+        let content = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#"{"event":"torn"}"#);
+        assert!(lines[1].contains("pending_declined"));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    proptest! {
+        #[test]
+        fn flipping_any_capsule_signature_byte_fails_and_burns_nonce(
+            byte_idx in 0usize..64usize,
+            flip in 1u8..=255u8,
+        ) {
+            let (audit, _) = AuditLog::in_memory();
+            let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+            let p = gate
+                .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(5), "hello"))
+                .expect("propose");
+            let mut cap = gate.approve(p.id(), p.shown_sha256()).expect("approve");
+            let orig = cap.clone_for_test();
+            cap.flip_signature_byte_for_test(byte_idx, flip);
+
+            prop_assert_eq!(gate.authorise(cap).unwrap_err(), GateError::InvalidSignature);
+            // Nonce must already be burned so even the original capsule can no longer succeed.
+            prop_assert_eq!(gate.authorise(orig).unwrap_err(), GateError::UnknownOrReplayedNonce);
+        }
+    }
+}
