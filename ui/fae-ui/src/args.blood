@@ -1,5 +1,5 @@
-/// `fae-ui [options] -- <fae arguments>`. What follows `--` goes to `fae` untouched, so a new `fae`
-/// flag needs no change here.
+/// `fae-ui [options] [-- <fae arguments>]`. What follows `--` goes to `fae` untouched, so a new `fae`
+/// flag needs no change here. Without `--`, as when opened from the Finder, it is `--live`.
 namespace fae_ui
 
 pub struct Config {
@@ -17,28 +17,31 @@ pub struct Config {
 pub struct UsageError { why: str }
 
 pub const USAGE: str = """
-usage: fae-ui [--fae PATH] [--start-hidden] [--log PATH] -- --transport mock|x0x [fae arguments]
+usage: fae-ui [--fae PATH] [--start-hidden] [--log PATH] [-- --live | --transport mock|x0x [fae arguments]]
 
+  fae-ui                          the x0xd on this Mac, and Fae's own folder
   fae-ui -- --transport mock
   fae-ui -- --transport x0x --token-file PATH --audit PATH
 """
 
-/// `fae --jsonl` never picks a transport by itself, and neither does this.
+/// Whoever passes arguments to `fae` has to say what it should talk to, as `fae --jsonl` demands. `fae`
+/// itself refuses `--live` together with a transport.
 priv fn require_transport(fae_args: Vec<str>) fails { UsageError } {
     let given = false
     for i in 0..fae_args.len() {
+        if fae_args[i] == "--live" { given = true }
         if fae_args[i] != "--transport" { continue }
         let value = if i + 1 < fae_args.len() { fae_args[i + 1].clone() } else { "" }
         if value != "mock" && value != "x0x" { fail UsageError { why: "--transport wants mock or x0x, not '$value'" } }
         given = true
     }
     if !given {
-        fail UsageError { why: "--jsonl requires explicit --transport mock|x0x after -- (refusing implicit live transport)" }
+        fail UsageError { why: "-- must be followed by --live or an explicit --transport mock|x0x (refusing implicit live transport)" }
     }
 }
 
 pub fn parse_args(args: Vec<str>) -> Config fails { UsageError } {
-    let c = Config {}
+    let c = Config { fae_args: ["--live"] }
     let i: u64 = 0
     while i < args.len() {
         let name = args[i].clone()
@@ -47,6 +50,8 @@ pub fn parse_args(args: Vec<str>) -> Config fails { UsageError } {
             c.fae_args = args.slice(i, args.len())
             break
         }
+        // Some versions of macOS add a process serial number when they open an app.
+        if name.starts_with("-psn_") { continue }
         match name {
             "--start-hidden" => c.start_hidden = true
             "--help" | "-h" => {

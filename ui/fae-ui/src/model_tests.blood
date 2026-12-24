@@ -564,11 +564,19 @@ test "what is typed or pasted in the middle of a character is still valid text" 
     assert m.draft_is_pasted()
 }
 
-test "what could not be installed is an alert that asks for attention, once fae has started" {
+/// `fae` started again, and both its `ready` have come.
+priv fn reconnect(mut m: fae_ui.Model) {
+    fae_ui.connected(mut m)
+    hear(mut m, .Status { state: .Ready })
+    hear(mut m, .Status { state: .Ready })
+}
+
+test "what could not be installed is an alert that asks for attention, whenever fae starts" {
     let m = up()
-    fae_ui.not_installed(mut m, [])
+    reconnect(mut m)
     assert m.alerts.is_empty() && m.glyph() == fae_ui.Glyph.Calm
-    fae_ui.not_installed(mut m, ["quit", fae_ui.HOTKEY.clone(), "dialog label"])
+    m.missing = ["quit", fae_ui.HOTKEY.clone(), "dialog label"]
+    reconnect(mut m)
     assert m.alerts.len() == 2
     assert m.alerts[0].contains("Ctrl+Opt+Cmd+F")
     assert m.alerts[1].contains("quit, dialog label")
@@ -576,6 +584,13 @@ test "what could not be installed is an alert that asks for attention, once fae 
     go(mut m, .OpenBar)
     assert m.glyph() == fae_ui.Glyph.Calm
     assert m.alerts.len() == 2
+    // The next request clears it, and a restart brings it back, but not what ended the last fae.
+    prompt(mut m, "/status")
+    assert m.alerts.is_empty()
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.disconnected(mut m, "fae exited.", mut cmds)
+    reconnect(mut m)
+    assert m.alerts.len() == 2 && m.alerts[0].contains("Ctrl+Opt+Cmd+F")
 }
 
 test "Open Bar never closes anything, and Quit works from anywhere" {

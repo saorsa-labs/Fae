@@ -265,9 +265,9 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
             let failed = install(mut r, cfg.voiceover)
             if !failed.is_empty() { std.sys.Stdio.eprintln("fae-ui: not available: ${std.text.join(failed, ", ")}") }
             Native.sync_presents(0)
+            a.m.missing = move failed
             // Only now: a UI that cannot start never touches the vault or the audit log.
             start(mut r, mut a)
-            not_installed(mut a.m, failed)
             // Through the model, not by setting `face`: that would leave the Bar's field without focus.
             if !cfg.start_hidden { send(mut r, mut a, .OpenBar) }
         }

@@ -129,6 +129,9 @@ pub struct Model {
     cards: Vec<Card> = []
     current: str = ""
     outstanding: Vec<Request> = []
+    /// What `install` could not set up. True for as long as this program runs, so every start of `fae` says
+    /// it again.
+    missing: Vec<str> = []
     /// `fae` is not running.
     down: bool = true
     /// Lines for `fae`, drained by the loop.
@@ -408,6 +411,7 @@ pub fn connected(mut m: Model) {
     m.unseen = false
     m.outstanding = [.Startup, .Startup]
     m.outbox = [encode_hello()]
+    alert_missing(mut m)
 }
 
 /// `fae` is gone, or never started. Its open approvals went with it.
@@ -420,17 +424,17 @@ pub fn disconnected(mut m: Model, why: str, mut cmds: ui.Cmds<Msg>) {
     if m.face is .Stage { open_bar(mut m, mut cmds) }
     alert(mut m, why)
     if approving {
-        alert(mut m, "Your last approval has no known outcome: the message may have been sent, or the note saved. With --audit, fae lists such messages when it starts again.")
+        alert(mut m, "Your last approval has no known outcome: the message may have been sent, or the note saved. If fae keeps an audit log, it lists such messages when it starts again.")
     }
 }
 
-/// What `install` could not set up, for the Bar. Call it after `connected`, which clears the alerts.
-pub fn not_installed(mut m: Model, failed: Vec<str>) {
-    let rest = failed.filter { what => what != HOTKEY }
+/// Says in the Bar what `install` could not set up.
+priv fn alert_missing(mut m: Model) {
+    let rest = m.missing.filter { what => what != HOTKEY }
     if !rest.is_empty() {
         alert(mut m, "Some parts of fae-ui are not available: ${std.text.join(rest, ", ")}. Run its self-check, described in ui/fae-ui/README.md.")
     }
-    if failed.contains(HOTKEY) {
+    if m.missing.contains(HOTKEY) {
         alert(mut m, "Ctrl+Opt+Cmd+F is not available, probably because another app uses it. Click Fae's menu bar item instead.")
     }
 }

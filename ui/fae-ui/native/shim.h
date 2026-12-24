@@ -22,8 +22,9 @@ uint32_t fae_ui_preflight(void);
 // If fae_ui_startup_ok has not been called after `ms`, says so on stderr and exits with `code`.
 void     fae_ui_startup_deadline(uint64_t ms, uint32_t code);
 void     fae_ui_startup_ok(void);
-// One instance per user, whatever TMPDIR says. FAE_UI_LOCK_DIR moves the lock file, for tests only.
-// 1 locked, 0 another instance has it, 2 the lock file cannot be used. Held until the process ends.
+// One instance per home folder, whatever TMPDIR says. FAE_UI_LOCK_DIR moves the lock file, for tests only.
+// 1 locked, 0 another instance has it, 2 the lock file cannot be used, 3 FAE_UI_LOCK_DIR is not an absolute
+// path. Held until the process ends.
 uint32_t fae_ui_lock(void);
 
 // ---- Panel ----
