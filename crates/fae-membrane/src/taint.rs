@@ -58,6 +58,14 @@ pub(crate) fn strip_invisible_format_chars(input: &str) -> Cow<'_, str> {
     )
 }
 
+/// Map a fullwidth ASCII character to plain ASCII. Everything else is unchanged.
+pub fn narrow_fullwidth(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+        c => c,
+    }
+}
+
 /// Escape backslashes, ASCII/C1 control characters (`Cc`), line/paragraph
 /// separators, invisible format characters (`Cf`), zero-width characters,
 /// soft hyphens, bidi controls, Unicode tags, variation selectors, private-use

@@ -14,6 +14,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_TRAILER_BYTES: usize = 4 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 128;
+const CRLF_BYTES: usize = 2;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
@@ -106,7 +107,8 @@ impl Response {
         Ok(self.reader.buffer())
     }
 
-    /// Read one CRLF-terminated line of at most `max` bytes, without the CRLF.
+    /// Read one CRLF-terminated line of at most `max` bytes, and return it without the CRLF.
+    /// The CRLF counts towards `max`.
     fn line(&mut self, max: usize) -> Result<String, Tier1Error> {
         let mut raw = Vec::new();
         loop {
@@ -150,7 +152,7 @@ impl Response {
 
     fn head(&mut self) -> Result<Framing, Tier1Error> {
         let status_line = self.line(MAX_HEADER_BYTES)?;
-        let mut left = MAX_HEADER_BYTES - status_line.len();
+        let mut left = MAX_HEADER_BYTES - (status_line.len() + CRLF_BYTES);
         let mut parts = status_line.split(' ');
         if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
             return Err(Tier1Error::Malformed("unsupported HTTP version"));
@@ -169,7 +171,7 @@ impl Response {
         let mut length: Option<usize> = None;
         loop {
             let line = self.line(left)?;
-            left -= line.len();
+            left -= line.len() + CRLF_BYTES;
             if line.is_empty() {
                 break;
             }
@@ -241,7 +243,7 @@ impl Response {
             if line.is_empty() {
                 return Ok(());
             }
-            left -= line.len();
+            left -= line.len() + CRLF_BYTES;
         }
     }
 

@@ -368,6 +368,22 @@ pub fn startup_error(args: &[String]) -> String {
     String::from_utf8(out.stderr).expect("utf8")
 }
 
+/// Run `fae` with `input` already waiting on its stdin, and return its stdout.
+pub fn pipe_to_repl(args: &[String], input: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fae"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn fae");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(input.as_bytes()).expect("write");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).expect("utf8")
+}
+
 pub fn append(path: &str, bytes: &[u8]) {
     let mut file = std::fs::OpenOptions::new()
         .append(true)

@@ -65,7 +65,8 @@
 //! }
 //! ```
 //!
-//! The model is only ever shown a [`MaskedView`], which only the pre-masker can make:
+//! The model only sees an utterance as a [`MaskedView`], which only the pre-masker can
+//! make:
 //!
 //! ```
 //! # use fae_butler::{MaskedView, Tier1Request};
@@ -83,6 +84,11 @@
 //! # use fae_butler::{MaskedView, Tier1Request};
 //! fn forge(t: String) -> MaskedView { MaskedView(t) }
 //! ```
+//!
+//! A brief is the one other thing the model sees, and it does not go through the masker.
+//! A [`BriefBundle`] holds escaped lines from open loops, redacted DMs and Fae's own
+//! alerts, so it can contain text written by peers. What limits the harm is the reply: it
+//! can only change the order of those lines, never their wording or number.
 //!
 //! Past the proposal, a gate action does not accept [`UntrustedText`] either, and an
 //! `ActionCapsule` comes only from an approval bound to what the owner was shown:
@@ -187,8 +193,9 @@ impl Butler {
             }
         }
         // Credentials stay out of the model's context. Saving one is local and
-        // reversible, so the owner's own verb is enough for that.
-        if should_block_remote_egress(owner.as_str()) {
+        // reversible, so the owner's own verb is enough for that. The folded text is what
+        // the view is made from, and folding can complete a credential.
+        if should_block_remote_egress(owner.as_str()) || should_block_remote_egress(u.folded()) {
             return match cue {
                 Some(Cue::Remember) => remember(&u),
                 _ => TurnVerdict::Clarify(ClarifyReason::Secret),
@@ -234,9 +241,8 @@ fn route(u: &Utterance<'_>, peers: &PeerBook, cue: Option<Cue>, reply: IntentRep
     }
     match (reply.intent, cue) {
         // The safety net: the model saw no request, but the owner's visible words start
-        // with an outward-facing command. Text that tries to steer the model never gets
-        // this benefit of the doubt.
-        (Intent::None | Intent::Unclear, _) if external && u.is_hostile() => TurnVerdict::NoRequest,
+        // with an outward-facing command. Text that tries to steer the model never leads
+        // to a send, but the owner is still told what was not done.
         (Intent::Send | Intent::Share | Intent::None | Intent::Unclear, Some(Cue::Send)) => {
             if u.is_hostile() {
                 return TurnVerdict::Clarify(ClarifyReason::Hostile);
@@ -252,8 +258,15 @@ fn route(u: &Utterance<'_>, peers: &PeerBook, cue: Option<Cue>, reply: IntentRep
         (Intent::None | Intent::Unclear, Some(command)) => {
             TurnVerdict::Unsupported(command.intent())
         }
-        (Intent::None, None) => TurnVerdict::NoRequest,
-        (Intent::Unclear, None) => TurnVerdict::Clarify(ClarifyReason::Unclear),
+        // A command too loosely worded for a proposal still deserves a better answer than
+        // "no request".
+        (Intent::None | Intent::Unclear, None) => match cues::resembles(u.visible()) {
+            Some(Cue::Send) if u.is_hostile() => TurnVerdict::Clarify(ClarifyReason::Hostile),
+            Some(Cue::Send) => TurnVerdict::Clarify(ClarifyReason::UnknownRecipient),
+            Some(command) => TurnVerdict::Unsupported(command.intent()),
+            None if reply.intent == Intent::Unclear => TurnVerdict::Clarify(ClarifyReason::Unclear),
+            None => TurnVerdict::NoRequest,
+        },
 
         (Intent::Send, _) => TurnVerdict::Clarify(ClarifyReason::MissingMessage),
         (Intent::Remember, Some(Cue::Remember)) => remember(u),

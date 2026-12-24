@@ -73,6 +73,8 @@ const RECEIPT_USAGE: &str = "Usage: /receipt <logical_id> [<64-hex-agent-id>]";
 const NO_VAULT: &str =
     "No vault configured. Start fae with --vault PATH and --vault-key-file PATH.";
 
+const PASTED_WRITE: &str = "Pasted or piped text, including the line right after a paste, cannot send or save anything. Type the request again, or use a slash command. Nothing was done.";
+
 /// Selected backend transport for `fae`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -314,7 +316,8 @@ impl<T: X0xTransport> Session<T> {
         self
     }
 
-    /// Enable natural-language input. Slash commands never go through the butler.
+    /// Enable natural-language input. The butler never interprets slash commands; the only
+    /// one that uses it is `/brief`, to have the model order the lines.
     pub fn with_butler(mut self, butler: Option<Butler>) -> Self {
         self.butler = butler;
         self
@@ -402,6 +405,24 @@ impl<T: X0xTransport> Session<T> {
         }
     }
 
+    /// Handle text that the owner may not have written, such as a multi-line paste. It is
+    /// never run as a command, and natural language in it can neither send nor save.
+    pub fn handle_pasted(&mut self, text: BoundedText<4096>) -> Vec<Output> {
+        if self.stopped {
+            return vec![Output::Status {
+                state: State::Stopped,
+            }];
+        }
+        let text = self.input_cap.admit(text.into_inner());
+        let Some(butler) = &self.butler else {
+            return vec![supported_commands()];
+        };
+        match butler.turn(&text, &self.peers.book) {
+            TurnVerdict::Plan(ButlerPlan::Write(_)) => vec![reply_truncated(PASTED_WRITE)],
+            verdict => self.handle_butler_verdict(Via::Typed, verdict),
+        }
+    }
+
     /// Retract all open asks and transition cleanly to `State::Stopped`.
     pub fn retract_all_and_stop(&mut self) -> Vec<Output> {
         let mut out = Vec::new();
@@ -457,9 +478,7 @@ impl<T: X0xTransport> Session<T> {
             let verdict = butler.turn(&owner_text, &self.peers.book);
             out.extend(self.handle_butler_verdict(via, verdict));
         } else {
-            out.push(reply_truncated(&format!(
-                "Fae (text-only): supported commands are {COMMANDS}."
-            )));
+            out.push(supported_commands());
         }
 
         out.push(Output::Status {
@@ -1106,17 +1125,26 @@ impl<T: X0xTransport> Session<T> {
     }
 }
 
+fn supported_commands() -> Output {
+    reply_truncated(&format!(
+        "Fae (text-only): supported commands are {COMMANDS}."
+    ))
+}
+
 fn clarify_message(reason: ClarifyReason) -> &'static str {
     match reason {
         ClarifyReason::Unclear => "I am not sure what you want. Nothing was done.",
         ClarifyReason::UnknownRecipient => {
-            "Who is that for? Use a name from your --pinned-keys file or a 64-hex agent id. Nothing was sent."
+            "That looks like something to send, but I could not tell to whom. Start with a name from your --pinned-keys file or a 64-hex agent id, for example: Text Ann that I am on my way. Nothing was sent."
         }
         ClarifyReason::MissingMessage => {
             "What exactly should the message say? For example: Text Ann that I am on my way. Nothing was sent."
         }
+        ClarifyReason::MixedMessage => {
+            "Part of that message looks quoted or pasted, so I cannot tell which words are yours. Put the whole message in quotes, or use /send. Nothing was sent."
+        }
         ClarifyReason::Hostile => {
-            "That contains text that tries to give me instructions, so I will not draft a message from it. Use /send if you mean it."
+            "That contains text that tries to give me instructions, so I will not draft a message from it. Nothing was sent. Use /send if you mean it."
         }
         ClarifyReason::Remember => "To save a note, use /remember <text>. Nothing was saved.",
         ClarifyReason::MissingQuery => "What should I look for? You can also use /recall <query>.",

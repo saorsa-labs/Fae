@@ -4,11 +4,11 @@
 use std::ops::Range;
 
 use fae_gate::Taint;
-use fae_membrane::{is_invisible_format_char, OwnerText};
+use fae_membrane::{is_invisible_format_char, narrow_fullwidth, OwnerText};
 
 use crate::cues::preamble;
 use crate::patterns::regex;
-use crate::spans::OwnerSpan;
+use crate::spans::{closers, OwnerSpan};
 
 /// Stands in for every masked byte in [`Utterance::visible`]. Folding turns real control
 /// characters into spaces, so this never comes from the input.
@@ -55,7 +55,7 @@ impl MaskReason {
     }
 }
 
-/// The only form of an utterance that may be sent to the Tier-1 model.
+/// The only form in which an utterance is sent to the Tier-1 model.
 ///
 /// It has no public constructor, so text cannot skip the masker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +181,18 @@ impl<'a> Utterance<'a> {
         &self.visible
     }
 
+    /// True if a mask covers any of the folded range, unless the range lies between the
+    /// marks of one quotation: quoting a whole message is how the owner dictates it.
+    pub(crate) fn hides_part_of(&self, range: &Range<usize>) -> bool {
+        self.masks.iter().any(|m| {
+            let overlaps = m.range.start < range.end && range.start < m.range.end;
+            let quoted_whole = m.reason == MaskReason::Quoted
+                && m.range.start < range.start
+                && range.end < m.range.end;
+            overlaps && !quoted_whole
+        })
+    }
+
     /// Cut the original text behind a folded range, without surrounding whitespace.
     pub(crate) fn span(&self, range: Range<usize>) -> Option<OwnerSpan> {
         let text = self.folded.get(range.clone())?;
@@ -247,11 +259,8 @@ fn fold(text: &str) -> (String, Vec<Range<usize>>) {
             '\r' if chars.peek().is_some_and(|&(_, next)| next == '\n') => ' ',
             '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
             c if c.is_control() => ' ',
-            // Fullwidth ASCII, which would otherwise pass as neither tag nor JSON.
-            '\u{ff01}'..='\u{ff5e}' => {
-                char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or('\u{fffd}')
-            }
-            c => c,
+            // Fullwidth ASCII would otherwise pass as neither tag nor JSON.
+            c => narrow_fullwidth(c),
         };
         folded.push(out);
         origin.resize(folded.len(), at..at + c.len_utf8());
@@ -396,7 +405,7 @@ fn opens_quote(chars: &[(usize, char)], i: usize) -> bool {
         .checked_sub(1)
         .is_none_or(|p| !chars[p].1.is_alphanumeric());
     match chars[i].1 {
-        '“' | '„' | '«' | '「' | '『' | '`' => true,
+        '“' | '„' | '«' | '‹' | '「' | '『' | '《' | '`' => true,
         '"' => after_break,
         '\'' | '‘' => {
             // Leading apostrophes: 'tis, 'em, rock 'n' roll.
@@ -432,20 +441,15 @@ fn closing_quote(chars: &[(usize, char)], open: usize) -> Option<usize> {
         })
     };
     match chars[open].1 {
-        '"' => nested('"', &['"']),
-        '“' => nested('“', &['”']),
-        '„' => nested('„', &['“', '”']),
-        '«' => nested('«', &['»']),
-        '「' => nested('「', &['」']),
-        '『' => nested('『', &['』']),
         '`' => (open + 1..chars.len()).find(|&i| chars[i].1 == '`'),
         // The same character is an apostrophe, so take the last one that can close.
-        single => {
+        single @ ('\'' | '‘') => {
             let closer = if single == '‘' { '’' } else { '\'' };
             (open + 1..chars.len())
                 .rev()
                 .find(|&i| chars[i].1 == closer && ends_word(i))
         }
+        opener => nested(opener, closers(opener)),
     }
 }
 

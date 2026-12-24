@@ -73,11 +73,15 @@ pub struct ButlerUrlError;
 pub struct ButlerUrl(SocketAddr);
 
 impl ButlerUrl {
-    /// Parse `http://<loopback-ip>:<port>` with an optional trailing slash.
+    /// Parse `http://<loopback-ip>:<port>` with an optional trailing slash. The address
+    /// must be in its usual spelling, without a zone id or leading zeros.
     pub fn parse(raw: &str) -> Result<Self, ButlerUrlError> {
-        let addr = raw.strip_prefix("http://").ok_or(ButlerUrlError)?;
-        let addr = addr.strip_suffix('/').unwrap_or(addr);
-        let addr: SocketAddr = addr.parse().map_err(|_| ButlerUrlError)?;
+        let spelled = raw.strip_prefix("http://").ok_or(ButlerUrlError)?;
+        let spelled = spelled.strip_suffix('/').unwrap_or(spelled);
+        let addr: SocketAddr = spelled.parse().map_err(|_| ButlerUrlError)?;
+        if spelled.contains('%') || addr.to_string() != spelled {
+            return Err(ButlerUrlError);
+        }
         // `Ipv6Addr::is_loopback` accepts only `::1`, not IPv4-mapped addresses.
         if addr.port() == 0 || !addr.ip().is_loopback() {
             return Err(ButlerUrlError);
@@ -90,10 +94,16 @@ impl ButlerUrl {
     }
 }
 
-/// Everything the model can be asked. There is no variant for free text.
+/// Everything the model can be asked.
 #[derive(Debug, Clone, Copy)]
 pub enum Tier1Request<'a> {
+    /// Classify an utterance, seen only through the pre-masker.
     Intent(&'a MaskedView),
+    /// Order the lines of a brief. These are not masked: they quote the owner's open
+    /// loops, and DMs from peers after redaction. All are escaped, clipped and stripped
+    /// of angle brackets. The reply can only reorder them, see [`Butler::rank_brief`].
+    ///
+    /// [`Butler::rank_brief`]: crate::Butler::rank_brief
     Brief(&'a BriefBundle),
 }
 

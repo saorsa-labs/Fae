@@ -20,8 +20,8 @@ pub use scanner::{
     redact_for_storage, scan, should_block_remote_egress, Redacted, ScanResult, Severity,
 };
 pub use taint::{
-    escape_for_display, is_invisible_format_char, OwnerInputCap, OwnerText, TrustedPrompt,
-    TrustedPromptBuilder, UntrustedText,
+    escape_for_display, is_invisible_format_char, narrow_fullwidth, OwnerInputCap, OwnerText,
+    TrustedPrompt, TrustedPromptBuilder, UntrustedText,
 };
 pub use types::{AgentId, Compartment, DataTier, Label, MembraneError, Recipient, RecipientSet};
 

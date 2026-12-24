@@ -151,6 +151,7 @@ fn effective_intent(verdict: &TurnVerdict, model: &'static str) -> &'static str 
         | TurnVerdict::Clarify(
             ClarifyReason::UnknownRecipient
             | ClarifyReason::MissingMessage
+            | ClarifyReason::MixedMessage
             | ClarifyReason::Hostile,
         ) => "send",
         TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(_)))

@@ -18,6 +18,7 @@ fae-io-v1.workspace = true
 fae-membrane.workspace = true
 fae-vault.workspace = true
 fae-x0x.workspace = true
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

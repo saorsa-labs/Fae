@@ -84,10 +84,21 @@ impl Cursor<'_, '_> {
     /// The rest of the utterance as a message, without quotes that surround all of it.
     fn message(&self) -> Result<OwnerSpan, ClarifyReason> {
         let rest = self.pos..self.u.folded().len();
-        self.u
-            .span(unquoted(self.u.folded(), rest.clone()).unwrap_or(rest))
-            .ok_or(ClarifyReason::MissingMessage)
+        dictated(
+            self.u,
+            unquoted(self.u.folded(), rest.clone()).unwrap_or(rest),
+        )
     }
+}
+
+/// `range` as a message, if it says something and all of it is the owner's own dictation.
+fn dictated(u: &Utterance<'_>, range: Range<usize>) -> Result<OwnerSpan, ClarifyReason> {
+    if u.hides_part_of(&range) {
+        return Err(ClarifyReason::MixedMessage);
+    }
+    u.span(range)
+        .filter(|span| span.as_str().contains(char::is_alphanumeric))
+        .ok_or(ClarifyReason::MissingMessage)
 }
 
 /// Recipient and message of a send request.
@@ -97,7 +108,11 @@ impl Cursor<'_, '_> {
 /// sending words the owner did not dictate.
 pub(crate) fn send_dm(u: &Utterance<'_>, peers: &PeerBook) -> Result<SendDm, ClarifyReason> {
     const FORM: ClarifyReason = ClarifyReason::MissingMessage;
-    let introduced = regex!(r"(?i)^\s*,?\s*(?:saying(?:\s+that)?\b|that\b|:)\s*[:,]?\s*");
+    // A word ends at a space, comma or colon here: in "that's fine", "that" is part of
+    // the message.
+    let introduced = regex!(
+        r"(?i)^\s*,?\s*(?:(?:saying(?:\s+that)?|that)(?:\s*[:,]|\s|[.!?\s]*$)|:\s*[:,]?)\s*"
+    );
     let as_note =
         regex!(r"(?i)^\s+an?\s+(?:quick\s+|short\s+)?(?:line|note|message|text|dm|e-?mail)\b");
 
@@ -115,8 +130,12 @@ pub(crate) fn send_dm(u: &Utterance<'_>, peers: &PeerBook) -> Result<SendDm, Cla
         // "Let Ann know when it arrives" asks for a later message; it does not dictate one.
         let indirect =
             regex!(r"(?i)^\s*,?\s*(?:about|if|when|whether|once|what|where|which|who|how|why)\b");
-        if !c.eat(introduced) && indirect.is_match(c.rest()) {
-            return Err(FORM);
+        if !c.eat(introduced) {
+            let filler = regex!(r"(?i)^[\s,.!]*(?:(?:please|thanks|thank\s+you)[\s,.!]*)+$");
+            if indirect.is_match(c.rest()) || filler.is_match(c.rest()) {
+                return Err(FORM);
+            }
+            c.eat(regex!(r"^\s*,"));
         }
         return done(to, c.message()?);
     }
@@ -145,7 +164,7 @@ pub(crate) fn send_dm(u: &Utterance<'_>, peers: &PeerBook) -> Result<SendDm, Cla
         if !regex!(r"(?i)^\s*(?:,?\s*please)?[\s.!]*$").is_match(c.rest()) {
             return Err(ClarifyReason::UnknownRecipient);
         }
-        return done(to, u.span(body).ok_or(FORM)?);
+        return done(to, dictated(u, body)?);
     }
     let mut noted = c.eat(regex!(
         r"(?i)^an?\s+(?:quick\s+|short\s+)?(?:line|note|message|text|dm|e-?mail)\s+to\s+"
@@ -159,7 +178,7 @@ pub(crate) fn send_dm(u: &Utterance<'_>, peers: &PeerBook) -> Result<SendDm, Cla
     }
     // Recipient directly followed by a quotation that is the whole rest.
     let quoted = unquoted(u.folded(), c.pos..u.folded().len()).ok_or(FORM)?;
-    done(to, u.span(quoted).ok_or(FORM)?)
+    done(to, dictated(u, quoted)?)
 }
 
 /// What to remember: everything after the cue, across lines.
@@ -210,7 +229,8 @@ pub(crate) fn receipt_id(u: &Utterance<'_>) -> Option<OwnerSpan> {
         .then(|| u.span(id.range()))?
 }
 
-fn closers(open: char) -> &'static [char] {
+/// The marks that can close a quotation opened by `open`.
+pub(crate) fn closers(open: char) -> &'static [char] {
     match open {
         '"' => &['"'],
         '\'' => &['\''],
@@ -218,6 +238,10 @@ fn closers(open: char) -> &'static [char] {
         '„' => &['“', '”'],
         '‘' => &['’'],
         '«' => &['»'],
+        '‹' => &['›'],
+        '《' => &['》'],
+        '「' => &['」'],
+        '『' => &['』'],
         '`' => &['`'],
         _ => &[],
     }

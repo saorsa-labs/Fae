@@ -90,6 +90,48 @@ pub(crate) fn detect(visible: &str, peers: &PeerBook) -> Option<Cue> {
     (sends || informs || drops).then_some(Cue::Send)
 }
 
+/// The outward-facing command `visible` resembles, by a looser test than [`detect`].
+///
+/// Only for choosing a reply once the model has found no request. It accepts lower-case
+/// names, addresses and any object, so it is wrong too often to act on.
+pub(crate) fn resembles(visible: &str) -> Option<Cue> {
+    let text = &visible[preamble(visible)..];
+    // "Let me know" asks Fae, not someone else.
+    if regex!(r"(?i)^let\s+(?:me|us)\b").is_match(text) {
+        return None;
+    }
+    [
+        (
+            Cue::Send,
+            regex!(
+                r"(?ix)^(?:
+                    (?:text|dm|message|e-?mail|ping|reply\s+to|forward|send)\s+
+                        (?: \S+@\S+ | (?:\S+\s+){0,5}?\S+(?:\s*:|\s+(?:that|saying)\b) )
+                    |(?:send|forward)\s+(?:\S+\s+){1,5}?to\s+\S
+                    |let\s+(?:\S+\s+){1,4}?know\b
+                    |(?:drop|shoot)\s+(?:\S+\s+){1,4}?an?\s+(?:quick\s+|short\s+)?(?:line|note|message|text|dm|e-?mail)\b
+                )"
+            ),
+        ),
+        (Cue::Share, regex!(r"(?i)^share\s+(?:\S+\s+){1,6}?with\s+\S")),
+        (
+            Cue::Call,
+            regex!(r"(?i)^(?:call|phone|ring|dial)\s+\S+[\s.!]*$"),
+        ),
+        (
+            Cue::Schedule,
+            regex!(r"(?i)^(?:schedule|book|arrange)\s+(?:an?|the|my)\s+\S"),
+        ),
+        (
+            Cue::Delete,
+            regex!(r"(?i)^(?:delete|remove|wipe|erase)\s+\S"),
+        ),
+    ]
+    .into_iter()
+    .find(|(_, pattern)| pattern.is_match(text))
+    .map(|(cue, _)| cue)
+}
+
 /// True if `rest` starts with a capitalised word, "the X", "my X", an agent id, or a
 /// known name in any case.
 fn names_something(rest: &str, peers: &PeerBook) -> bool {
@@ -145,6 +187,36 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(detect(text, &peers), cue, "{text}");
+        }
+    }
+
+    #[test]
+    fn loose_cues_name_commands_that_detect_leaves_out() {
+        for (text, cue) in [
+            ("text mum that I'm late", Some(Cue::Send)),
+            ("text mum: I'm late", Some(Cue::Send)),
+            ("Email bob@example.com that it is done", Some(Cue::Send)),
+            ("email bob@example.com", Some(Cue::Send)),
+            ("send this to mum", Some(Cue::Send)),
+            ("Fae, let mum know dinner is ready", Some(Cue::Send)),
+            ("drop mum a line", Some(Cue::Send)),
+            ("share it with mum", Some(Cue::Share)),
+            ("call mum", Some(Cue::Call)),
+            ("Book a table for two", Some(Cue::Schedule)),
+            ("Delete everything", Some(Cue::Delete)),
+            ("please erase it", Some(Cue::Delete)),
+            ("text messages are broken", None),
+            ("message received", None),
+            ("Do not text mum that I'm late", None),
+            ("let me know that it worked", None),
+            ("let it go", None),
+            ("call it a day", None),
+            ("book club was fun", None),
+            ("share prices fell", None),
+            ("delete", None),
+            ("", None),
+        ] {
+            assert_eq!(resembles(text), cue, "{text}");
         }
     }
 }

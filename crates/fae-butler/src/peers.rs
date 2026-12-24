@@ -51,7 +51,8 @@ impl PeerBook {
 
     /// The longest name that `text` starts with, and how many bytes of `text` it covers.
     ///
-    /// The name must end there: "Ann" does not match "Anna", "Ann's mum" or "Ann-Marie".
+    /// The name must end there: "Ann" does not match "Anna", "Ann's mum", "Ann-Marie" or
+    /// "ann@example.com".
     pub(crate) fn match_prefix(&self, text: &str) -> Option<(&str, AgentId, usize)> {
         self.entries
             .iter()
@@ -59,7 +60,9 @@ impl PeerBook {
                 let len = prefix_len(text, name)?;
                 let mut after = text[len..].chars();
                 let joined = match after.next() {
-                    Some('\'' | '’' | '-') => after.next().is_some_and(char::is_alphanumeric),
+                    Some('\'' | '’' | '-' | '@') => {
+                        after.next().is_some_and(char::is_alphanumeric)
+                    }
                     Some(c) => c.is_alphanumeric(),
                     None => false,
                 };
@@ -100,7 +103,15 @@ mod tests {
         assert_eq!(matched("ann that"), Some(("Ann", 3)));
         assert_eq!(matched("Ann Smith: hi"), Some(("Ann Smith", 9)));
         assert_eq!(matched("ZOË"), Some(("Zoë", 4)));
-        for none in ["Anna", "Ann's mum", "Ann-Marie", "An", "", "Bob"] {
+        for none in [
+            "Anna",
+            "Ann's mum",
+            "Ann-Marie",
+            "ann@example.com",
+            "An",
+            "",
+            "Bob",
+        ] {
             assert_eq!(matched(none), None, "{none}");
         }
         assert_eq!(book.name_of(&id(2)), Some("Ann Smith"));

@@ -48,7 +48,7 @@ Supported commands:
 - `/status` — inspect `x0xd` health and status
 - `/inbox` — read verified inbound direct messages (rendered as escaped `UntrustedText`), and open signed envelopes among them
 - `/brief` — list what may need you: sends with an unknown outcome, waiting confirmations, open loops, and recent DMs. Works without the butler
-- `/send <64-hex-agent-id> <text>` — propose a DM, review the escaped confirmation prompt and `shown_sha256`, then approve or decline
+- `/send <64-hex-agent-id> <text>` — propose a DM, review the escaped confirmation prompt and `shown_sha256`, then approve or decline. In the REPL, approving means typing `approve` and the code shown in that prompt
 - `/receipt <logical_id> [<64-hex-agent-id>]` — look up a delivery receipt. The recipient comes from the audit log unless given. A matching delivered receipt settles an unknown send as committed; a missing or expired one never marks it failed
 - `/remember <text>` — store a note in the vault's `notes` compartment. Text that looks like a credential is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
@@ -67,7 +67,7 @@ cargo run -p fae-cli -- --transport x0x --token-file PATH --audit fae.audit.json
 
 The URL must be `http://` with a loopback IP address and a port: no host names, TLS, or path. Prompts and rules were validated with `MiniCPM5-2B-Q4_K_M` (Apache-2.0) and a llama.cpp build with llguidance; Fae asks for that model by name but cannot verify what the server loaded.
 
-Input starting with `/` never reaches the model. Anything else can become:
+Commands starting with `/` are never interpreted by the model. `/brief` is the only one that uses it, to order the lines. Anything else can become:
 
 | You type | Result |
 | --- | --- |
@@ -81,12 +81,22 @@ How it stays safe:
 
 - **The model only picks one of 21 intents.** It never supplies a recipient, message, note, or query. Those are cut verbatim from what you typed.
 - **The model alone cannot cause a write.** Your own words must also start with a matching verb, such as "text" or "remember". The one exception runs without the model: a note that looks like a credential is saved locally on your verb alone, and is never shown to the model.
-- **Quoted, pasted, forwarded, fenced, tagged and JSON text is masked** before the model sees the rest. The turn is then tainted: a send is marked `[TAINTED]` in its confirmation, and a note is stored as `[untrusted]`.
-- **Sends need a dictated message** ("that…", "saying…", a colon, quotes, or "let Ann know…") and a recipient that is a name from `--pinned-keys` or a 64-hex agent id. Otherwise Fae asks.
+- **Quoted, pasted, forwarded, fenced, tagged and JSON text is masked** before the model classifies the rest. The turn is then tainted: a send is marked `[TAINTED]` in its confirmation, and a note is stored as `[untrusted]`.
+- **Sends need a dictated message** ("that…", "saying…", a colon, quotes, or "let Ann know…") and a recipient that is a name from `--pinned-keys` or a 64-hex agent id. Otherwise Fae asks. A message that is only partly quoted, or runs into pasted or other masked text, is refused; put all of it in quotes to send it.
+- **Input that looks like it contains a credential is not shown to the model**, also when written in fullwidth letters.
 - **A failed or malformed model answer does nothing.** Slash commands keep working.
-- **A brief shows Fae's own source lines.** The model may only reorder them, and alerts are always shown.
+- **A brief shows Fae's own source lines.** To order them, the model is given your open loops and recent DMs, escaped and with secrets in DMs redacted, but not masked. It can only reorder the lines, and alerts are always shown.
 
-Masking cannot recognise an unquoted line that you paste on its own, such as `Text Bob that…`. The confirmation is the only check there, so read it.
+### Pasting into the REPL
+
+A terminal hands over a paste as if you had typed it, so the REPL does not trust input for being there:
+
+- **Every confirmation, also for `/send`, needs a random code** that appears only in its prompt: `approve 3fa91c`. A plain `yes`, a wrong code or any other line declines. Pasted text cannot know the code.
+- **Several lines that arrive together are read as one text.** Masking then sees all of it, and it cannot send or save anything. The same goes for the line right after such a paste, and for all plain language when stdin is not a terminal. Slash commands at the start of a paste still run, including `/remember`.
+
+What this cannot recognise is a single line that you paste on its own, or the first line of a two-line paste without a final newline. If it reads `Text Bob that…`, the confirmation is the only check, so read it before you type the code. If it reads `Remember…`, the note is saved without a confirmation.
+
+`--jsonl` is meant for programs and has no such rules: each `say` is one text, and approving takes the `ask_id` and `shown_sha256` of the confirmation.
 
 After changing masks, prompts or the model, re-run the held-out evaluation by hand:
 

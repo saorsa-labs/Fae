@@ -111,6 +111,9 @@ pub enum ClarifyReason {
     UnknownRecipient,
     /// A send whose exact message was not dictated.
     MissingMessage,
+    /// A send whose message runs into quoted, pasted or other masked text, so it is not
+    /// clear which words the owner dictated.
+    MixedMessage,
     /// A send in an utterance containing text that tries to steer the model.
     Hostile,
     /// Something to remember, but without the model agreeing or without any content.
