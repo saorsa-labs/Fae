@@ -41,6 +41,7 @@ mod test_util;
 mod vault;
 
 pub use error::VaultError;
+pub use file::read_private_file;
 pub use key::VaultKey;
 pub use model::{
     EditOp, EditState, LoadedText, LoopStatus, NewEdit, NewRecord, NewText, PendingEdit, Record,

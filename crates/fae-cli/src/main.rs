@@ -10,6 +10,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
+use fae_butler::{Butler, LlamaClient};
 use fae_cli::runtime::{self, Runtime};
 use fae_cli::{parse_args, Session, TransportKind, COMMANDS};
 use fae_io_v1::{read_bounded_line, BoundedText, Choice, Input, Output, Via, MAX_LINE_BYTES};
@@ -29,11 +30,15 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let config = parse_args(std::env::args().skip(1), io::stdin().is_terminal())?;
     let runtime = runtime::open(&config)?;
+    // Only a client: fae never starts a model server or downloads a model.
+    let butler = config
+        .butler_url
+        .map(|url| Butler::new(LlamaClient::new(url)));
 
     match config.transport {
         TransportKind::Mock => {
             let client = X0xClient::new(MockTransport::new());
-            drive_session(runtime, client, config.jsonl)
+            drive_session(runtime, client, butler, config.jsonl)
         }
         TransportKind::X0x => {
             let token = match &config.token_file {
@@ -43,7 +48,7 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let client = X0xClient::new(LoopbackHttp::new(config.api, token));
-            drive_session(runtime, client, config.jsonl)
+            drive_session(runtime, client, butler, config.jsonl)
         }
     }
 }
@@ -51,6 +56,7 @@ fn run() -> Result<(), String> {
 fn drive_session<T: X0xTransport>(
     runtime: Runtime,
     client: X0xClient<T>,
+    butler: Option<Butler>,
     jsonl: bool,
 ) -> Result<(), String> {
     let stdin = io::stdin();
@@ -60,6 +66,8 @@ fn drive_session<T: X0xTransport>(
     let input_cap = OwnerInputCap::from_local_stdin(&reader);
     let mut session = Session::new(runtime.gate, client, input_cap)
         .with_vault(runtime.vault)
+        .with_peers(runtime.peers)
+        .with_butler(butler)
         .with_reconciliation(runtime.reconciliation);
 
     if jsonl {

@@ -58,8 +58,22 @@ impl PinnedKeys {
         self.keys.insert(agent_id, key);
     }
 
+    /// Pin a key given as raw bytes, rejecting invalid and small-order points.
+    pub fn insert_bytes(&mut self, agent_id: AgentId, key: &[u8; 32]) -> Result<(), GateError> {
+        let key = VerifyingKey::from_bytes(key).map_err(|_| GateError::InvalidPinnedKey)?;
+        if key.is_weak() {
+            return Err(GateError::InvalidPinnedKey);
+        }
+        self.insert(agent_id, key);
+        Ok(())
+    }
+
     pub fn get(&self, agent_id: &AgentId) -> Option<&VerifyingKey> {
         self.keys.get(agent_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 }
 
@@ -290,4 +304,33 @@ pub fn gate_envelope(
         kind: env.kind,
         text: UntrustedText::from_external(env.body),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_bytes_rejects_invalid_and_weak_keys() {
+        let agent = AgentId::from_bytes([1; 32]);
+        let mut keys = PinnedKeys::new();
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        // Not a curve point, then the small-order identity point.
+        let not_a_point = (0..=255u8)
+            .map(|b| [b; 32])
+            .find(|b| VerifyingKey::from_bytes(b).is_err())
+            .expect("some encodings are invalid");
+        for bad in [not_a_point, identity] {
+            assert_eq!(
+                keys.insert_bytes(agent, &bad),
+                Err(GateError::InvalidPinnedKey)
+            );
+        }
+        assert!(keys.is_empty());
+
+        let good = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        assert_eq!(keys.insert_bytes(agent, good.as_bytes()), Ok(()));
+        assert_eq!(keys.get(&agent), Some(&good));
+    }
 }

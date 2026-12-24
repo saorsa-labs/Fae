@@ -8,16 +8,23 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod peers_file;
 pub mod runtime;
+
+pub use peers_file::Peers;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fae_butler::{
+    ActionProposal, BriefBundle, BriefItem, BriefKind, Butler, ButlerPlan, ButlerUrl,
+    ClarifyReason, EscalationReason, TurnVerdict,
+};
 use fae_gate::{
-    Action, Effect, Gate, GateError, IntentState, LocalWriteOp, Origin, Outcome, PendingId,
-    Reconciliation, TailRepair, Taint,
+    Action, Effect, EnvelopeKind, Gate, GateError, IntentState, LocalWriteOp, Origin, Outcome,
+    PendingId, Reconciliation, TailRepair, Taint,
 };
 use fae_io_v1::{
     encode_output_line, parse_input_line, read_bounded_line, AskId, BoundedText, Choice, Input,
@@ -25,10 +32,13 @@ use fae_io_v1::{
 };
 use fae_membrane::{
     escape_for_display, should_block_remote_egress, AgentId, Compartment, DataTier, Label,
-    MembraneError, OwnerInputCap, Recipient, RecipientSet,
+    MembraneError, OwnerInputCap, OwnerText, Recipient, RecipientSet, UntrustedText,
 };
-use fae_vault::{LoadedText, NewRecord, Record, RecordId, RecordKind, Vault};
-use fae_x0x::{LoopbackAddr, SendOutcome, X0xClient, X0xTransport};
+use fae_vault::{LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault};
+use fae_x0x::{
+    InboundBody, InboundDm, LoopbackAddr, SealedEnvelope, SendOutcome, X0xClient, X0xError,
+    X0xTransport,
+};
 
 /// Maximum stored direct messages replayed by one `/inbox` command.
 const INBOX_LIMIT: usize = 100;
@@ -49,8 +59,16 @@ const RECALL_PREVIEW_CHARS: usize = 300;
 /// Most unresolved sends listed individually at startup.
 const STARTUP_UNKNOWN_LIMIT: usize = 10;
 
+/// Most lines shown in one brief, not counting alerts further down.
+const BRIEF_LIMIT: usize = 5;
+
+/// Most recent text DMs considered for one brief.
+const BRIEF_DM_LIMIT: usize = 20;
+
 /// Command summary shown to the owner.
-pub const COMMANDS: &str = "/status, /inbox, /send <64-hex-agent-id> <text>, /receipt <logical_id> [<64-hex-agent-id>], /remember <text>, /recall <query>";
+pub const COMMANDS: &str = "/status, /inbox, /brief, /send <64-hex-agent-id> <text>, /receipt <logical_id> [<64-hex-agent-id>], /remember <text>, /recall <query>";
+
+const RECEIPT_USAGE: &str = "Usage: /receipt <logical_id> [<64-hex-agent-id>]";
 
 const NO_VAULT: &str =
     "No vault configured. Start fae with --vault PATH and --vault-key-file PATH.";
@@ -71,6 +89,10 @@ pub struct CliConfig {
     pub token_file: Option<PathBuf>,
     pub audit_path: Option<PathBuf>,
     pub vault: Option<VaultConfig>,
+    /// Known peers: names, and the keys that sign their envelopes.
+    pub pinned_keys: Option<PathBuf>,
+    /// Local model server for natural-language input. Off unless given.
+    pub butler_url: Option<ButlerUrl>,
 }
 
 /// Location of the encrypted vault.
@@ -108,6 +130,8 @@ where
     let mut vault_path = None;
     let mut vault_key_file = None;
     let mut init_vault = false;
+    let mut pinned_keys = None;
+    let mut butler_url = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -159,6 +183,21 @@ where
                 vault_key_file = Some(PathBuf::from(val.as_ref()));
             }
             "--init-vault" => init_vault = true,
+            "--pinned-keys" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --pinned-keys".to_owned())?;
+                pinned_keys = Some(PathBuf::from(val.as_ref()));
+            }
+            "--butler-url" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --butler-url".to_owned())?;
+                butler_url = Some(
+                    ButlerUrl::parse(val.as_ref())
+                        .map_err(|e| format!("invalid --butler-url: {e}"))?,
+                );
+            }
             "--help" | "-h" => {
                 return Err(usage_text().to_owned());
             }
@@ -204,6 +243,10 @@ where
         _ => return Err("--vault and --vault-key-file must be given together".to_owned()),
     };
 
+    if butler_url.is_some_and(|url| url.socket_addr() == api.socket_addr()) {
+        return Err("--butler-url and --api must be different servers".to_owned());
+    }
+
     Ok(CliConfig {
         jsonl,
         transport,
@@ -211,14 +254,18 @@ where
         token_file,
         audit_path,
         vault,
+        pinned_keys,
+        butler_url,
     })
 }
 
 pub fn usage_text() -> &'static str {
-    "Usage: fae [--jsonl] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]]\n\
+    "Usage: fae [--jsonl] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]] [--pinned-keys PATH] [--butler-url http://127.0.0.1:PORT]\n\
      --audit is required for the live x0x transport (the default on a terminal).\n\
      --transport is required with --jsonl or when stdin is not a terminal.\n\
-     --init-vault creates the vault and its key file if they do not exist yet."
+     --init-vault creates the vault and its key file if they do not exist yet.\n\
+     --pinned-keys lists known peers; envelope keys in it need --vault on the live transport.\n\
+     --butler-url sends plain-language input to a llama-server you started on this machine."
 }
 
 /// Text-only session coordinating `fae-io-v1`, `fae-gate`, `fae-membrane`, `fae-vault`,
@@ -229,6 +276,8 @@ pub struct Session<T: X0xTransport> {
     input_cap: OwnerInputCap,
     open_asks: BTreeMap<String, PendingId>,
     vault: Option<Vault>,
+    peers: Peers,
+    butler: Option<Butler>,
     /// Authorised sends by `logical_id`, from the audit log and from this session.
     sends: BTreeMap<String, IntentState>,
     tail: TailRepair,
@@ -245,6 +294,8 @@ impl<T: X0xTransport> Session<T> {
             input_cap,
             open_asks: BTreeMap::new(),
             vault: None,
+            peers: Peers::default(),
+            butler: None,
             sends: BTreeMap::new(),
             tail: TailRepair::None,
             stopped: false,
@@ -254,6 +305,18 @@ impl<T: X0xTransport> Session<T> {
     /// Enable `/remember` and `/recall`.
     pub fn with_vault(mut self, vault: Option<Vault>) -> Self {
         self.vault = vault;
+        self
+    }
+
+    /// Accept signed envelopes from these peers, and let sends name them.
+    pub fn with_peers(mut self, peers: Peers) -> Self {
+        self.peers = peers;
+        self
+    }
+
+    /// Enable natural-language input. Slash commands never go through the butler.
+    pub fn with_butler(mut self, butler: Option<Butler>) -> Self {
+        self.butler = butler;
         self
     }
 
@@ -379,24 +442,9 @@ impl<T: X0xTransport> Session<T> {
             };
             out.push(reply_truncated(&msg));
         } else if trimmed == "/inbox" {
-            // Replay stored history up to the `live` marker; the plain stream never ends.
-            let inbox = self
-                .client
-                .dm_events_backfill(INBOX_LIMIT)
-                .and_then(|mut s| s.collect_bounded(INBOX_LIMIT, INBOX_DEADLINE));
-            let msg = match inbox {
-                Ok(dms) if dms.is_empty() => "Inbox is empty.".to_owned(),
-                Ok(dms) => {
-                    let mut lines = Vec::with_capacity(dms.len());
-                    for dm in dms {
-                        let preview = dm.body.redacted_preview(256);
-                        lines.push(format!("[untrusted peer {}]: {preview}", dm.sender));
-                    }
-                    lines.join("\n")
-                }
-                Err(e) => format!("Inbox error: {}", escaped(&e)),
-            };
-            out.push(reply_truncated(&msg));
+            out.extend(self.handle_inbox_command());
+        } else if trimmed == "/brief" {
+            out.push(reply_truncated(&self.brief(&origin_of(via))));
         } else if let Some(rest) = trimmed.strip_prefix("/send ") {
             out.extend(self.handle_send_command(via, rest));
         } else if let Some(rest) = command_args(trimmed, "/receipt") {
@@ -405,6 +453,9 @@ impl<T: X0xTransport> Session<T> {
             out.push(reply_truncated(&self.handle_remember_command(via, rest)));
         } else if let Some(rest) = command_args(trimmed, "/recall") {
             out.push(reply_truncated(&self.handle_recall_command(via, rest)));
+        } else if let (Some(butler), false) = (&self.butler, trimmed.starts_with('/')) {
+            let verdict = butler.turn(&owner_text, &self.peers.book);
+            out.extend(self.handle_butler_verdict(via, verdict));
         } else {
             out.push(reply_truncated(&format!(
                 "Fae (text-only): supported commands are {COMMANDS}."
@@ -417,16 +468,269 @@ impl<T: X0xTransport> Session<T> {
         out
     }
 
-    /// Store owner text locally. This is a reversible draft, so it needs the matrix but
-    /// no approval capsule.
+    /// Check that `origin` may read local data, or return the reply that refuses.
+    fn authorise_read(&self, origin: &Origin) -> Result<(), String> {
+        self.gate
+            .authorise_local(origin, Effect::Read, Taint::Clean)
+            .map_err(|e| format!("Denied: {}", escaped(&e)))
+    }
+
+    /// Replay stored DMs up to the `live` marker; the plain stream never ends.
+    fn fetch_inbox(&self) -> Result<Vec<InboundDm>, X0xError> {
+        self.client
+            .dm_events_backfill(INBOX_LIMIT)
+            .and_then(|mut s| s.collect_bounded(INBOX_LIMIT, INBOX_DEADLINE))
+    }
+
+    fn handle_inbox_command(&self) -> Vec<Output> {
+        let dms = match self.fetch_inbox() {
+            Ok(dms) => dms,
+            Err(e) => return vec![reply_truncated(&format!("Inbox error: {}", escaped(&e)))],
+        };
+        if dms.is_empty() {
+            return vec![reply_truncated("Inbox is empty.")];
+        }
+        let mut out = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        for dm in dms {
+            match dm.body {
+                InboundBody::Text(text) => lines.push(format!(
+                    "[untrusted peer {}]: {}",
+                    dm.sender,
+                    text.redacted_preview(256)
+                )),
+                InboundBody::Envelope(sealed) => {
+                    // Own frames, so that truncating earlier lines cannot hide it.
+                    if !lines.is_empty() {
+                        out.push(reply_truncated(&std::mem::take(&mut lines).join("\n")));
+                    }
+                    out.extend(self.open_envelope(&dm.sender, sealed));
+                }
+            }
+        }
+        if !lines.is_empty() {
+            out.push(reply_truncated(&lines.join("\n")));
+        }
+        out
+    }
+
+    /// Pass one signed envelope through the gate. `sender` is who `x0xd` verified as the
+    /// sender of the DM, never what the envelope claims.
+    fn open_envelope(&self, sender: &AgentId, sealed: SealedEnvelope) -> Vec<Output> {
+        match sealed.open(sender, &self.peers.keys, self.gate.audit()) {
+            Ok(env) => {
+                let id = escape_for_display(env.envelope_id());
+                // The gate will not open it twice, so show all of it now.
+                reply_in_frames(
+                    &format!(
+                        "[untrusted peer {sender}, signed envelope {id}, {}]: ",
+                        kind_label(env.kind())
+                    ),
+                    &format!("[untrusted peer {sender}, signed envelope {id}, continued]: "),
+                    &env.text().redacted_preview(usize::MAX),
+                )
+            }
+            // `/inbox` re-reads recent DMs, so this is the normal second sight of one.
+            Err(GateError::ReplayedEnvelope) => vec![reply_truncated(&format!(
+                "[envelope from {sender} was already received; not shown again]"
+            ))],
+            Err(e) => vec![reply_truncated(&format!(
+                "[envelope from {sender} rejected: {}]",
+                escaped(&e)
+            ))],
+        }
+    }
+
+    /// Summarise what may need the owner. Envelopes are counted but not opened, because
+    /// opening one uses it up.
+    fn brief(&self, origin: &Origin) -> String {
+        if let Err(denied) = self.authorise_read(origin) {
+            return denied;
+        }
+        let who = |id: &AgentId| match self.peers.book.name_of(id) {
+            Some(name) => name.to_owned(),
+            None => id.to_hex(),
+        };
+        let mut items = Vec::new();
+        let mut problems = Vec::new();
+
+        let unknown: Vec<String> = self
+            .sends
+            .iter()
+            .filter(|(_, state)| state.outcome() == Outcome::Unknown)
+            .map(|(logical_id, state)| {
+                let to = state
+                    .recipient()
+                    .map_or("someone".to_owned(), |id| who(&id));
+                format!("{logical_id} to {to}")
+            })
+            .collect();
+        if !unknown.is_empty() {
+            items.push(BriefItem::local(
+                BriefKind::Alert,
+                &format!(
+                    "{} DM(s) with an unknown outcome: {}",
+                    unknown.len(),
+                    unknown.join(", ")
+                ),
+            ));
+        }
+        if !self.open_asks.is_empty() {
+            items.push(BriefItem::local(
+                BriefKind::Alert,
+                &format!("{} confirmation(s) waiting for you", self.open_asks.len()),
+            ));
+        }
+        if let Some(vault) = &self.vault {
+            match open_loops_in(vault) {
+                Ok(loops) => items.extend(loops.iter().map(|r| match &r.text {
+                    LoadedText::Stored(text) => {
+                        BriefItem::local(BriefKind::OpenLoop, text.as_str())
+                    }
+                    LoadedText::Untrusted(text) => {
+                        BriefItem::untrusted(BriefKind::OpenLoop, "[untrusted]", text)
+                    }
+                })),
+                Err(e) => problems.push(format!("Open loops not checked: {e}")),
+            }
+        }
+        match self.fetch_inbox() {
+            Ok(dms) => {
+                let mut sealed = 0;
+                let mut texts = Vec::new();
+                for dm in dms.iter().rev() {
+                    match &dm.body {
+                        InboundBody::Envelope(_) => sealed += 1,
+                        InboundBody::Text(text) => texts.push(BriefItem::untrusted(
+                            BriefKind::Message,
+                            &format!("Recent DM from [untrusted peer {}]", who(&dm.sender)),
+                            text,
+                        )),
+                    }
+                }
+                texts.truncate(BRIEF_DM_LIMIT);
+                if sealed > 0 {
+                    items.push(BriefItem::local(
+                        BriefKind::Message,
+                        &format!("{sealed} recent signed envelope(s); read with /inbox"),
+                    ));
+                }
+                items.extend(texts);
+            }
+            Err(e) => problems.push(format!("Inbox not checked: {}", escaped(&e))),
+        }
+
+        let bundle = BriefBundle::new(items);
+        let ordered = match &self.butler {
+            Some(butler) => butler.rank_brief(&bundle),
+            None => bundle.items().iter().collect(),
+        };
+        // Peers can influence the order through their messages, so an alert is always
+        // shown, even where the order would leave it out.
+        let shown: Vec<_> = ordered
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| *i < BRIEF_LIMIT || item.kind() == BriefKind::Alert)
+            .map(|(_, item)| format!("- {}", item.line()))
+            .collect();
+        let mut out = Vec::new();
+        if !shown.is_empty() {
+            let hidden = ordered.len() - shown.len();
+            out.push("Brief:".to_owned());
+            out.extend(shown);
+            if hidden > 0 {
+                out.push(format!("and {hidden} more"));
+            }
+        } else if problems.is_empty() {
+            out.push("Nothing needs your attention.".to_owned());
+        }
+        out.extend(problems);
+        out.join("\n")
+    }
+
+    fn open_loops(&self, origin: &Origin) -> String {
+        let Some(vault) = &self.vault else {
+            return NO_VAULT.to_owned();
+        };
+        if let Err(denied) = self.authorise_read(origin) {
+            return denied;
+        }
+        match open_loops_in(vault) {
+            Ok(loops) if loops.is_empty() => "No open loops.".to_owned(),
+            Ok(loops) => loops.iter().map(recall_line).collect::<Vec<_>>().join("\n"),
+            Err(e) => format!("Open loops error: {e}"),
+        }
+    }
+
+    /// Carry out what natural-language input asked for. The butler only decided what that
+    /// is; every action takes the same path through the gate as its slash command.
+    fn handle_butler_verdict(&mut self, via: Via, verdict: TurnVerdict) -> Vec<Output> {
+        // A model took part, so typed input is not `OwnerTyped`. Speech keeps its own
+        // origin, which the matrix never lets commit.
+        let origin = match via {
+            Via::Typed => Origin::Model,
+            Via::Speech => Origin::OwnerSpeech,
+        };
+        let msg = match verdict {
+            TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::SendDm(dm))) => {
+                let mut out = self.propose_dm(origin, dm.taint(), dm.to(), dm.body().as_str());
+                // The confirmation shows only the agent id, so say whose it is first.
+                if let (Some(name), [Output::Ask { .. }]) = (dm.to_name(), out.as_slice()) {
+                    let intro = format!("\"{}\" is {}.", escape_for_display(name), dm.to());
+                    out.insert(0, reply_truncated(&intro));
+                }
+                return out;
+            }
+            TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) => {
+                self.remember(&origin, note.taint(), note.into_fact().into_text())
+            }
+            TurnVerdict::Plan(ButlerPlan::Recall { query }) => {
+                self.recall(&origin, query.as_str())
+            }
+            TurnVerdict::Plan(ButlerPlan::Receipt { logical_id }) => {
+                self.receipt(&origin, logical_id.as_str(), None)
+            }
+            TurnVerdict::Plan(ButlerPlan::OpenLoops) => self.open_loops(&origin),
+            TurnVerdict::Plan(ButlerPlan::Brief) => self.brief(&origin),
+            TurnVerdict::Escalate(dossier) => match dossier.reason() {
+                EscalationReason::MultipleRequests => {
+                    "That looks like more than one request, so nothing was done. Please ask for one thing at a time.".to_owned()
+                }
+                EscalationReason::Specialist(intent) => format!(
+                    "That needs a specialist model ({}), which is not connected yet. Nothing was done.",
+                    intent.as_str()
+                ),
+            },
+            TurnVerdict::Clarify(reason) => clarify_message(reason).to_owned(),
+            TurnVerdict::Unsupported(intent) => format!(
+                "I took that as \"{}\", which I cannot do yet. Nothing was done.",
+                intent.as_str()
+            ),
+            TurnVerdict::NoRequest => {
+                format!("I did not find a request in that. Commands: {COMMANDS}.")
+            }
+            TurnVerdict::Unavailable(e) => {
+                format!("Butler unavailable; slash commands still work. ({e})")
+            }
+        };
+        vec![reply_truncated(&msg)]
+    }
+
     fn handle_remember_command(&self, via: Via, text: &str) -> String {
         if text.is_empty() {
             return "Usage: /remember <text>".to_owned();
         }
+        let text = self.input_cap.admit(text.to_owned());
+        self.remember(&origin_of(via), Taint::Clean, text)
+    }
+
+    /// Store owner text locally. This is a reversible draft, so it needs the matrix but
+    /// no approval capsule. Tainted text is stored, and later shown, as untrusted.
+    fn remember(&self, origin: &Origin, taint: Taint, text: OwnerText) -> String {
         let Some(vault) = &self.vault else {
             return NO_VAULT.to_owned();
         };
-        let secret = should_block_remote_egress(text);
+        let secret = should_block_remote_egress(text.as_str());
         let tier = if secret {
             DataTier::T0Secret
         } else {
@@ -437,10 +741,13 @@ impl<T: X0xTransport> Session<T> {
             (Err(e), _) => return format!("Not remembered: {}", escaped(&e)),
             (_, Err(e)) => return format!("Not remembered: {}", escaped(&e)),
         };
-        let text = self.input_cap.admit(text.to_owned());
+        let text = match taint {
+            Taint::Clean => NewText::Owner(text),
+            Taint::Untrusted => NewText::Untrusted(UntrustedText::from_external(text.as_str())),
+        };
         let written = self.gate.local_write(
-            &origin_of(via),
-            Taint::Clean,
+            origin,
+            taint,
             LocalWriteOp::Remember,
             &id.to_string(),
             |now_ms| {
@@ -448,7 +755,7 @@ impl<T: X0xTransport> Session<T> {
                     id,
                     kind: RecordKind::Memory,
                     label: Label { tier, compartment },
-                    text: text.into(),
+                    text,
                     now_ms,
                 })
             },
@@ -471,14 +778,15 @@ impl<T: X0xTransport> Session<T> {
         if query.is_empty() {
             return "Usage: /recall <query>".to_owned();
         }
+        self.recall(&origin_of(via), query)
+    }
+
+    fn recall(&self, origin: &Origin, query: &str) -> String {
         let Some(vault) = &self.vault else {
             return NO_VAULT.to_owned();
         };
-        if let Err(e) = self
-            .gate
-            .authorise_local(&origin_of(via), Effect::Read, Taint::Clean)
-        {
-            return format!("Denied: {}", escaped(&e));
+        if let Err(denied) = self.authorise_read(origin) {
+            return denied;
         }
         let compartment = match notes_compartment() {
             Ok(c) => c,
@@ -491,18 +799,18 @@ impl<T: X0xTransport> Session<T> {
         }
     }
 
-    /// Look up a delivery receipt, and settle an unknown send if it proves delivery.
     fn handle_receipt_command(&mut self, via: Via, args: &str) -> String {
-        const USAGE: &str = "Usage: /receipt <logical_id> [<64-hex-agent-id>]";
         let mut parts = args.split_whitespace();
         let (Some(logical_id), agent, None) = (parts.next(), parts.next(), parts.next()) else {
-            return USAGE.to_owned();
+            return RECEIPT_USAGE.to_owned();
         };
-        if let Err(e) = self
-            .gate
-            .authorise_local(&origin_of(via), Effect::Read, Taint::Clean)
-        {
-            return format!("Denied: {}", escaped(&e));
+        self.receipt(&origin_of(via), logical_id, agent)
+    }
+
+    /// Look up a delivery receipt, and settle an unknown send if it proves delivery.
+    fn receipt(&mut self, origin: &Origin, logical_id: &str, agent: Option<&str>) -> String {
+        if let Err(denied) = self.authorise_read(origin) {
+            return denied;
         }
         let to = match agent {
             Some(hex) => match AgentId::parse(hex) {
@@ -512,7 +820,7 @@ impl<T: X0xTransport> Session<T> {
             None => match self.sends.get(logical_id).and_then(IntentState::recipient) {
                 Some(id) => id,
                 None => {
-                    return format!("No recorded recipient for that logical_id. {USAGE}");
+                    return format!("No recorded recipient for that logical_id. {RECEIPT_USAGE}");
                 }
             },
         };
@@ -573,6 +881,12 @@ impl<T: X0xTransport> Session<T> {
                 ))]
             }
         };
+        self.propose_dm(origin_of(via), Taint::Clean, to, body_raw)
+    }
+
+    /// Ask the owner to confirm a DM. Nothing is sent until they approve exactly what
+    /// they were shown.
+    fn propose_dm(&mut self, origin: Origin, taint: Taint, to: AgentId, body: &str) -> Vec<Output> {
         let comp = match Compartment::parse("dm") {
             Ok(c) => c,
             Err(e) => {
@@ -583,10 +897,9 @@ impl<T: X0xTransport> Session<T> {
             }
         };
 
-        let origin = origin_of(via);
         let action = Action::SendDm {
             to,
-            body: body_raw.to_owned(),
+            body: body.to_owned(),
             label: Label {
                 tier: DataTier::T3Shareable(RecipientSet::singleton(Recipient::Agent(to))),
                 compartment: comp.clone(),
@@ -594,7 +907,7 @@ impl<T: X0xTransport> Session<T> {
             from_compartment: comp,
         };
 
-        match self.gate.propose(origin, Taint::Clean, action) {
+        match self.gate.propose(origin, taint, action) {
             Ok(pending) => {
                 let ask_id_str = pending.id().as_str().to_owned();
                 let Ok(ask_id) = AskId::new(ask_id_str.clone()) else {
@@ -793,8 +1106,44 @@ impl<T: X0xTransport> Session<T> {
     }
 }
 
+fn clarify_message(reason: ClarifyReason) -> &'static str {
+    match reason {
+        ClarifyReason::Unclear => "I am not sure what you want. Nothing was done.",
+        ClarifyReason::UnknownRecipient => {
+            "Who is that for? Use a name from your --pinned-keys file or a 64-hex agent id. Nothing was sent."
+        }
+        ClarifyReason::MissingMessage => {
+            "What exactly should the message say? For example: Text Ann that I am on my way. Nothing was sent."
+        }
+        ClarifyReason::Hostile => {
+            "That contains text that tries to give me instructions, so I will not draft a message from it. Use /send if you mean it."
+        }
+        ClarifyReason::Remember => "To save a note, use /remember <text>. Nothing was saved.",
+        ClarifyReason::MissingQuery => "What should I look for? You can also use /recall <query>.",
+        ClarifyReason::Secret => {
+            "That looks like it contains a credential, so I did not process it. Nothing was done."
+        }
+        ClarifyReason::TooLong => "That is too long for me. Please use a slash command.",
+    }
+}
+
+const fn kind_label(kind: EnvelopeKind) -> &'static str {
+    match kind {
+        EnvelopeKind::DirectMessage => "direct message",
+        EnvelopeKind::ConsentReceipt => "consent receipt",
+        EnvelopeKind::ConsentRevocation => "consent revocation",
+        EnvelopeKind::MemoryShareOffer => "memory share offer",
+        EnvelopeKind::PresenceUpdate => "presence update",
+    }
+}
+
 fn notes_compartment() -> Result<Compartment, MembraneError> {
     Compartment::parse(NOTES_COMPARTMENT)
+}
+
+fn open_loops_in(vault: &Vault) -> Result<Vec<Record>, String> {
+    let compartment = notes_compartment().map_err(|e| escaped(&e))?;
+    vault.list_open_loops(&compartment).map_err(|e| escaped(&e))
 }
 
 /// Arguments of `command` if `line` invokes it, trimmed and possibly empty.
@@ -859,6 +1208,27 @@ fn reply_truncated(msg: &str) -> Output {
     let truncated = format!("{}...", &msg[..end]);
     let text = BoundedText::<4096>::new(truncated).unwrap_or_else(|_| BoundedText::<4096>::empty());
     Output::Reply { text }
+}
+
+/// Show all of `body`, over as many replies as it takes. Each reply is labelled, so no
+/// part of untrusted text appears without its origin.
+fn reply_in_frames(first: &str, next: &str, body: &str) -> Vec<Output> {
+    const MAX: usize = 4096;
+    let mut out = Vec::new();
+    let mut label = first;
+    let mut rest = body;
+    loop {
+        let mut cut = rest.len().min(MAX.saturating_sub(label.len()));
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push(reply_truncated(&format!("{label}{}", &rest[..cut])));
+        rest = &rest[cut..];
+        if rest.is_empty() || cut == 0 {
+            return out;
+        }
+        label = next;
+    }
 }
 
 #[cfg(test)]
@@ -1159,6 +1529,73 @@ mod tests {
         for bad in [&vault[..2], &vault[2..], &["--init-vault"], &["--vault"]] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn butler_and_peer_flags_are_optional_and_validated() {
+        let parse = |extra: &[&str]| parse_args(["--transport", "mock"].iter().chain(extra), true);
+        let cfg = parse(&[]).expect("optional");
+        assert_eq!((cfg.butler_url, cfg.pinned_keys), (None, None));
+        let cfg = parse(&[
+            "--butler-url",
+            "http://127.0.0.1:1234",
+            "--pinned-keys",
+            "p",
+        ])
+        .expect("valid");
+        assert!(cfg.butler_url.is_some());
+        assert_eq!(cfg.pinned_keys, Some("p".into()));
+        for bad in [
+            &["--butler-url"][..],
+            &["--pinned-keys"],
+            &["--butler-url", "http://localhost:1234"],
+            &["--butler-url", "http://127.0.0.1:12700"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn long_bodies_are_split_into_labelled_replies_without_loss() {
+        for body in ["", "short", &"é".repeat(9000)] {
+            let frames = reply_in_frames("[first]: ", "[more]: ", body);
+            let texts: Vec<&str> = frames
+                .iter()
+                .map(|f| match f {
+                    Output::Reply { text } => text.as_str(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let joined: String = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let label = if i == 0 { "[first]: " } else { "[more]: " };
+                    t.strip_prefix(label).expect("label")
+                })
+                .collect();
+            assert_eq!(joined, body);
+        }
+    }
+
+    #[test]
+    fn brief_reports_what_it_could_not_check() {
+        let peer = AgentId::from_bytes([0x42; 32]).to_hex();
+        let (mut session, transport) = new_mock_session();
+        assert_eq!(
+            reply_text(&say(&mut session, "/brief")),
+            "Nothing needs your attention."
+        );
+        // An unterminated line past the stream limit is a read error.
+        transport.set_sse_payload("x".repeat(fae_x0x::MAX_SSE_LINE_BYTES + 1));
+        let reply = reply_text(&say(&mut session, "/brief"));
+        assert!(reply.starts_with("Inbox not checked: "), "{reply}");
+        say(&mut session, &format!("/send {peer} hello"));
+        let reply = reply_text(&say(&mut session, "/brief"));
+        assert!(
+            reply.starts_with("Brief:\n- 1 confirmation(s) waiting for you\nInbox not checked"),
+            "{reply}"
+        );
     }
 
     #[test]

@@ -1,0 +1,477 @@
+//! Drives the real `fae --jsonl` binary against fakes on ephemeral loopback ports.
+
+// Each test binary uses a different part of this module.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use fae_io_v1::{BoundedText, Choice, Input, Output, State, Via};
+use fae_membrane::AgentId;
+
+pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fae-robot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
+    }
+
+    pub fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().expect("utf8 path").to_owned()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Default)]
+pub struct DaemonState {
+    /// `logical_id` to recipient of every DM accepted by `/direct/send`.
+    delivered: HashMap<String, String>,
+    /// While set, sends are delivered but never answered; the id goes to this channel.
+    stall: Option<Sender<String>>,
+    /// Stored inbound DMs, replayed by `/direct/events`.
+    inbox: Vec<(AgentId, Vec<u8>)>,
+}
+
+/// Fake `x0xd` with the response shapes of `fae_x0x::MockTransport`.
+pub struct FakeDaemon {
+    pub addr: String,
+    state: Arc<Mutex<DaemonState>>,
+}
+
+impl FakeDaemon {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let state = Arc::new(Mutex::new(DaemonState::default()));
+        let shared = Arc::clone(&state);
+        // Runs until the test process exits.
+        thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || serve(sock, &shared));
+            }
+        });
+        Self { addr, state }
+    }
+
+    pub fn stall_next_send(&self) -> Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        self.state.lock().unwrap().stall = Some(tx);
+        rx
+    }
+
+    pub fn delivered(&self) -> usize {
+        self.state.lock().unwrap().delivered.len()
+    }
+
+    /// Store a DM that `x0xd` verified as coming from `sender`.
+    pub fn receive(&self, sender: AgentId, payload: &[u8]) {
+        self.state
+            .lock()
+            .unwrap()
+            .inbox
+            .push((sender, payload.to_vec()));
+    }
+}
+
+/// Read one request; return its request line and body.
+fn read_request(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+    let mut request = String::new();
+    reader.read_line(&mut request).expect("request line");
+    let mut body_len = 0;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).expect("header");
+        if header.trim().is_empty() {
+            break;
+        }
+        if let Some(len) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+            body_len = len.trim().parse().expect("length");
+        }
+    }
+    let mut body = vec![0; body_len];
+    reader.read_exact(&mut body).expect("body");
+    (request, body)
+}
+
+fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
+    let mut reader = BufReader::new(sock);
+    let (request, body) = read_request(&mut reader);
+
+    let mut parts = request.split(' ');
+    let (method, target) = (parts.next().unwrap(), parts.next().unwrap());
+    if target.starts_with("/direct/events?backfill=") {
+        let mut events = String::new();
+        for (sender, payload) in &state.lock().unwrap().inbox {
+            events.push_str(&format!(
+                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\"}}\n\n",
+                BASE64.encode(payload)
+            ));
+        }
+        let _ = write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{events}event: live\ndata: {{}}\n\n"
+        );
+        // Like the real daemon, keep the stream open until the client leaves.
+        let _ = reader.read(&mut [0; 1]);
+        return;
+    }
+    let (status, reply) = match (method, target.strip_prefix("/direct/receipts/")) {
+        ("POST", None) if target == "/direct/send" => {
+            let sent: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(sent["require_durable_app_ack"], true);
+            let field = |name: &str| sent[name].as_str().expect("string").to_owned();
+            let logical_id = field("logical_id");
+            let stall = {
+                let mut state = state.lock().unwrap();
+                state
+                    .delivered
+                    .insert(logical_id.clone(), field("agent_id"));
+                state.stall.take()
+            };
+            if let Some(stalled) = stall {
+                stalled.send(logical_id).expect("test is waiting");
+                // Hold the connection open until the client is gone.
+                let _ = reader.read(&mut [0; 1]);
+                return;
+            }
+            let reply = r#"{"ok":true,"path":"gossip_inbox","retries_used":0,"request_id":"cc","require_ack":null}"#;
+            ("200 OK", reply.to_owned())
+        }
+        ("GET", Some(rest)) => {
+            let (id, agent) = rest.split_once("?agent_id=").expect("agent_id query");
+            if state.lock().unwrap().delivered.get(id).map(String::as_str) == Some(agent) {
+                let reply = format!(
+                    r#"{{"ok":true,"logical_id":"{id}","agent_id":"{agent}","request_id":"aa","status":"delivered"}}"#
+                );
+                ("200 OK", reply)
+            } else {
+                ("404 Not Found", r#"{"ok":false}"#.to_owned())
+            }
+        }
+        _ => ("404 Not Found", r#"{"ok":false}"#.to_owned()),
+    };
+    let _ = write!(
+        reader.get_mut(),
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+/// A running `fae --jsonl` process.
+pub struct Robot {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    frames: Receiver<Output>,
+}
+
+impl Robot {
+    /// Start the binary and wait for its first frame, which must be `Ready`.
+    pub fn start(args: &[String]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fae"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn fae");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        let (tx, frames) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                let frame = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("not a protocol frame ({e}): {line}"));
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let robot = Self {
+            stdin: child.stdin.take(),
+            child,
+            frames,
+        };
+        assert_eq!(
+            robot.next(),
+            Output::Status {
+                state: State::Ready
+            }
+        );
+        robot
+    }
+
+    pub fn next(&self) -> Output {
+        self.frames.recv_timeout(TIMEOUT).expect("frame from fae")
+    }
+
+    pub fn next_reply(&self) -> String {
+        match self.next() {
+            Output::Reply { text } => text.into_inner(),
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    }
+
+    pub fn write(&mut self, input: &Input) {
+        let line = serde_json::to_string(input).expect("json");
+        writeln!(self.stdin.as_mut().expect("open stdin"), "{line}").expect("write");
+    }
+
+    /// Send a line and return every frame between `Thinking` and `Ready`.
+    pub fn say_via(&mut self, via: Via, text: &str) -> Vec<Output> {
+        self.write(&Input::Say {
+            via,
+            text: BoundedText::new(text).expect("fits"),
+        });
+        let status = |state| Output::Status { state };
+        assert_eq!(self.next(), status(State::Thinking), "after {text}");
+        let mut frames = Vec::new();
+        loop {
+            match self.next() {
+                frame if frame == status(State::Ready) => return frames,
+                frame => frames.push(frame),
+            }
+        }
+    }
+
+    pub fn say_all(&mut self, text: &str) -> Vec<Output> {
+        self.say_via(Via::Typed, text)
+    }
+
+    /// Send a command that is answered with a single frame, and return it.
+    pub fn say(&mut self, text: &str) -> Output {
+        let mut frames = self.say_all(text);
+        assert_eq!(frames.len(), 1, "after {text}: {frames:?}");
+        frames.remove(0)
+    }
+
+    /// Send a command answered only with replies, and return their text.
+    pub fn replies(&mut self, text: &str) -> Vec<String> {
+        self.say_all(text)
+            .into_iter()
+            .map(|frame| match frame {
+                Output::Reply { text } => text.into_inner(),
+                other => panic!("expected only replies to {text}, got {other:?}"),
+            })
+            .collect()
+    }
+
+    pub fn command(&mut self, text: &str) -> String {
+        match self.say(text) {
+            Output::Reply { text } => text.into_inner(),
+            other => panic!("expected a reply to {text}, got {other:?}"),
+        }
+    }
+
+    /// Propose a DM and approve exactly what was shown.
+    pub fn send_and_approve(&mut self, peer: &str, body: &str) {
+        let ask = self.say(&format!("/send {peer} {body}"));
+        assert!(self.decide(ask, Choice::Approve).contains(body));
+    }
+
+    /// Answer a confirmation and return the text it showed.
+    pub fn decide(&mut self, ask: Output, choice: Choice) -> String {
+        let Output::Ask {
+            ask_id,
+            shown,
+            shown_sha256,
+        } = ask
+        else {
+            panic!("expected an ask, got {ask:?}");
+        };
+        assert_eq!(shown_sha256, fae_io_v1::shown_sha256(shown.as_str()));
+        self.write(&Input::Decide {
+            ask_id,
+            via: Via::Typed,
+            choice,
+            shown_sha256,
+        });
+        shown.into_inner()
+    }
+
+    /// Stop cleanly, asserting that nothing else was said.
+    pub fn stop(mut self) {
+        self.write(&Input::Stop {});
+        assert_eq!(
+            self.next(),
+            Output::Status {
+                state: State::Stopped
+            }
+        );
+        assert!(self.child.wait().expect("wait").success());
+    }
+
+    pub fn kill(mut self) {
+        self.child.kill().expect("kill");
+        self.child.wait().expect("wait");
+    }
+}
+
+impl Drop for Robot {
+    /// Do not leave a child behind when an assertion fails.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn args(dir: &TempDir, api: &str) -> Vec<String> {
+    [
+        "--jsonl",
+        "--transport",
+        "x0x",
+        "--api",
+        api,
+        "--audit",
+        &dir.path("robot.audit.jsonl"),
+        "--vault",
+        &dir.path("vault.redb"),
+        "--vault-key-file",
+        &dir.path("vault.key"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+pub fn with_init(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    args.push("--init-vault".to_owned());
+    args
+}
+
+/// Run `fae` expecting a startup failure, and return its stderr.
+pub fn startup_error(args: &[String]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_fae"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fae");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "no protocol output before failing");
+    String::from_utf8(out.stderr).expect("utf8")
+}
+
+pub fn append(path: &str, bytes: &[u8]) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open");
+    file.write_all(bytes).expect("append");
+}
+
+/// Write an owner-private file.
+pub fn write_private(path: &str, contents: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .expect("create");
+    file.write_all(contents.as_bytes()).expect("write");
+}
+
+/// How the fake model server answers.
+#[derive(Clone)]
+pub enum Llama {
+    /// A normal completion with this content.
+    Says(String),
+    /// These raw bytes instead of a completion.
+    Raw(String),
+    /// Accept the request and never answer.
+    Stalls,
+}
+
+/// Fake `llama-server` that serves `POST /v1/chat/completions` and records every request.
+pub struct FakeLlama {
+    pub url: String,
+    state: Arc<Mutex<(Llama, Vec<serde_json::Value>)>>,
+}
+
+impl FakeLlama {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let state = Arc::new(Mutex::new((Llama::Says(String::new()), Vec::new())));
+        let shared = Arc::clone(&state);
+        thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let mut reader = BufReader::new(sock);
+                let (request, body) = read_request(&mut reader);
+                assert_eq!(request, "POST /v1/chat/completions HTTP/1.1\r\n");
+                let answer = {
+                    let mut state = shared.lock().unwrap();
+                    state.1.push(serde_json::from_slice(&body).expect("json"));
+                    state.0.clone()
+                };
+                let response = match answer {
+                    Llama::Says(content) => {
+                        let body = serde_json::json!({
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": content}
+                            }]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    Llama::Raw(raw) => raw,
+                    Llama::Stalls => {
+                        let _ = reader.read(&mut [0; 1]);
+                        continue;
+                    }
+                };
+                let _ = reader.get_mut().write_all(response.as_bytes());
+            }
+        });
+        Self { url, state }
+    }
+
+    pub fn set(&self, answer: Llama) {
+        self.state.lock().unwrap().0 = answer;
+    }
+
+    /// Classify everything as `intent` from now on.
+    pub fn classify(&self, intent: &str) {
+        self.set(Llama::Says(format!(
+            r#"{{"intent":"{intent}","more":false}}"#
+        )));
+    }
+
+    pub fn calls(&self) -> usize {
+        self.state.lock().unwrap().1.len()
+    }
+
+    /// Everything the model was told in the latest request besides the fixed prompt.
+    pub fn last_user_message(&self) -> String {
+        let state = self.state.lock().unwrap();
+        let request = state.1.last().expect("a request");
+        request["messages"][1]["content"]
+            .as_str()
+            .expect("user message")
+            .to_owned()
+    }
+}
