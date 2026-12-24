@@ -1,0 +1,69 @@
+/// The `fae --jsonl` process. The shim owns it and its pipes, so that every way of quitting, a logout
+/// included, stops it with the same code.
+namespace fae_ui
+
+/// How long `fae` gets to stop. While it is sending an approved message its own HTTP deadline of 20 s
+/// decides, because killing it then would leave nobody knowing whether the message went out.
+const STOP_MS: u64 = 2_000
+const STOP_WHILE_SENDING_MS: u64 = 22_000
+
+/// How much of the end of `fae`'s stderr is kept to explain why it stopped.
+const STDERR_KEPT: u64 = 1_500
+
+/// The command line for `fae`: the program, `--jsonl`, and what the user put after `--`.
+pub fn fae_command(cfg: Config) -> Vec<str> needs { Native } {
+    let program = cfg.fae.clone()
+    if program.is_empty() {
+        let raw: [u8; 1024] = [0; 1024]
+        let n = Native.fae_beside(mut raw)
+        program = if n > 0 { std.text.from_utf8_lossy(raw[0..n]) } else { "fae" }
+    }
+    let argv: Vec<str> = [move program, "--jsonl"]
+    for a in cfg.fae_args { argv.push(a.clone()) }
+    argv
+}
+
+/// Starts `argv`, or returns why it could not.
+pub fn start_child(argv: Vec<str>) -> Option<str> needs { Native } {
+    let packed = std.bytes.Bytes.new()
+    for a in argv {
+        packed.push_str(a)
+        packed.push_byte(0)
+    }
+    let code = Native.child_start(packed.view_of())
+    if code == 0 { return .None }
+    let raw: [u8; 256] = [0; 256]
+    Native.error_text(code, mut raw)
+    let n: u64 = 0
+    while n < 256 && raw[n] != 0 { n += 1 }
+    .Some("Cannot start ${argv[0]}: ${std.text.from_utf8_lossy(raw[0..n])}.")
+}
+
+pub fn send_line(line: str) -> bool needs { Native } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    Native.child_write(out.view_of()) == 1
+}
+
+/// Asks `fae` to stop, waits for it, and kills it if it does not. Returns how it ended.
+pub fn stop_child(sending: bool) -> str needs { Native } {
+    describe_status(Native.child_stop(if sending { STOP_WHILE_SENDING_MS } else { STOP_MS }))
+}
+
+/// A `waitpid` status in words.
+pub fn describe_status(status: i32) -> str {
+    if status < 0 { return "was not running" }
+    let signal = status & 127
+    if signal != 0 { return "was ended by signal $signal" }
+    let code = (status >> 8) & 255
+    if code == 0 { "exited" } else { "exited with status $code" }
+}
+
+/// Appends to what is kept of `fae`'s stderr.
+pub fn keep_tail(mut tail: str, more: str) {
+    tail.push(more)
+    if tail.len() <= STDERR_KEPT { return }
+    let from = tail.floor_char_boundary(tail.len() - STDERR_KEPT)
+    tail = tail[from..tail.len()].clone()
+}

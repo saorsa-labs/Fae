@@ -1,0 +1,33 @@
+/// Bindings to `native/shim.m`: what neither `pkg/ui` nor `std` offers in 0.0.22.
+namespace fae_ui
+
+pub extern service Native {
+    fn now_ns() -> u64 = "fae_ui_now_ns"
+    fn preflight() -> u32 = "fae_ui_preflight"
+    fn startup_deadline(ms: u64, code: u32) = "fae_ui_startup_deadline"
+    fn startup_ok() = "fae_ui_startup_ok"
+    fn lock() -> u32 = "fae_ui_lock"
+    fn panel_install(host: u64) -> u32 = "fae_ui_panel_install"
+    fn sync_presents(on: u32) = "fae_ui_sync_presents"
+    fn glyph_install(host: u64, click_id: u32, open_id: u32, quit_id: u32) -> u32 = "fae_ui_glyph_install"
+    fn glyph_set(state: u32, label: [u8]) -> u32 = "fae_ui_glyph_set"
+    fn glyph_remove() = "fae_ui_glyph_remove"
+    fn quit_install(host: u64, quit_id: u32) -> u32 = "fae_ui_quit_install"
+    fn quit_signal() -> i32 = "fae_ui_quit_signal"
+    fn fae_beside(mut path: [u8]) -> u64 = "fae_ui_fae_beside"
+    fn child_start(argv: [u8]) -> i32 = "fae_ui_child_start"
+    fn child_pid() -> i32 = "fae_ui_child_pid"
+    fn child_fd(which: u32) -> i32 = "fae_ui_child_fd"
+    fn child_read(which: u32, mut buf: [u8]) -> i64 = "fae_ui_child_read"
+    fn child_write(line: [u8]) -> u32 = "fae_ui_child_write"
+    fn child_deciding(on: u32) = "fae_ui_child_deciding"
+    fn child_stop(ms: u64) -> i32 = "fae_ui_child_stop"
+    fn error_text(code: i32, mut buf: [u8]) = "fae_ui_error_text"
+    fn ax_dialog_label(label: [u8]) -> u32 = "fae_ui_ax_dialog_label"
+    fn ax_fix_parents() -> u32 = "fae_ui_ax_fix_parents"
+    fn vo_install(host: u64, force: u32) = "fae_ui_vo_install"
+    fn vo_sync() = "fae_ui_vo_sync"
+    fn vo_remove() = "fae_ui_vo_remove"
+    fn log_open(path: [u8]) -> u32 = "fae_ui_log_open"
+    fn log_line(line: [u8]) = "fae_ui_log_line"
+}

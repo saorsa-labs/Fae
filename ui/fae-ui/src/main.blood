@@ -1,0 +1,53 @@
+namespace fae_ui
+
+/// The status `fae` itself uses for a bad command line.
+pub const EXIT_USAGE: u8 = 2
+/// EX_UNAVAILABLE: no usable desktop, use the terminal.
+pub const EXIT_UNAVAILABLE: u8 = 69
+
+const STARTUP_LIMIT_MS: u64 = 5_000
+
+/// Why this host cannot show the UI, if it cannot.
+pub fn unusable_host() -> Option<str> needs { Native } {
+    Native.startup_deadline(STARTUP_LIMIT_MS, EXIT_UNAVAILABLE.to_u32())
+    match Native.preflight() {
+        0 => .None
+        1 => .Some("no GUI session")
+        _ => .Some("no Metal device")
+    }
+}
+
+priv fn start_up(cfg: Config) -> u8 needs { ui.WindowHost, Native, std.sys.Stdio } {
+    if unusable_host() is .Some(why) {
+        std.sys.Stdio.eprintln("fae-ui: $why here. $TERMINAL_HINT")
+        return EXIT_UNAVAILABLE
+    }
+    match Native.lock() {
+        1 => {}
+        0 => {
+            std.sys.Stdio.eprintln("fae-ui: already running; look for its menu bar item.")
+            return 1
+        }
+        _ => std.sys.Stdio.eprintln("fae-ui: cannot use the lock file, so nothing stops a second fae-ui from starting.")
+    }
+    if !cfg.log.is_empty() && Native.log_open(std.bytes.of_str(cfg.log).view_of()) != 1 {
+        std.sys.Stdio.eprintln("fae-ui: cannot write ${cfg.log}")
+        return 1
+    }
+    run_panel(cfg, { _r, _a => .None })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let cfg = parse_args(std.os.args()) catch {
+        UsageError { why } => {
+            std.sys.Stdio.eprintln("fae-ui: $why")
+            std.sys.Stdio.eprintln(USAGE)
+            return EXIT_USAGE
+        }
+    }
+    if cfg.help {
+        std.sys.Stdio.eprintln(USAGE)
+        return 0
+    }
+    provide { ui.WindowHost, ui.MacUnsafeHost, Native } { start_up(cfg) }
+}

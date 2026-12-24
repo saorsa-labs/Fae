@@ -53,6 +53,10 @@ Supported commands:
 - `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
 
+## Desktop UI (macOS)
+
+[`ui/fae-ui`](ui/fae-ui/README.md) is an optional text-only front end: a menu bar item and a small panel that run `fae --jsonl`. It is a separate package in Blood with an Objective-C shim, outside the Cargo workspace, so what this README says about the workspace does not cover it, and CI does not build it.
+
 ## Natural language (butler)
 
 Off unless you pass `--butler-url`. Fae never downloads a model or starts a server; run [`llama-server`](https://github.com/ggml-org/llama.cpp) yourself:

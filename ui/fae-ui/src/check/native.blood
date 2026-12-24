@@ -1,0 +1,27 @@
+/// Bindings to `native/probe.m`.
+namespace fae_ui.check
+
+pub extern service Probe {
+    fn install(host: u64) = "fae_ui_probe_install"
+    fn frames() -> u64 = "fae_ui_probe_frames"
+    fn trigger(host: u64, event_id: u32) = "fae_ui_probe_trigger"
+    fn sample(mut out: [u64]) = "fae_ui_probe_sample"
+    fn front_pid() -> i32 = "fae_ui_probe_front_pid"
+    fn menu_pid() -> i32 = "fae_ui_probe_menu_pid"
+    fn own_pid() -> i32 = "fae_ui_probe_own_pid"
+    fn panel_key(host: u64) -> u32 = "fae_ui_probe_panel_key"
+    fn panel_visible(host: u64) -> u32 = "fae_ui_probe_panel_visible"
+    fn refresh_hz() -> u32 = "fae_ui_probe_refresh_hz"
+    fn user_idle_ms() -> u64 = "fae_ui_probe_user_idle_ms"
+    fn usage(mut out: [u64]) = "fae_ui_probe_usage"
+    fn pid_alive(pid: i32) -> u32 = "fae_ui_probe_pid_alive"
+    fn kill_child() -> u32 = "fae_ui_probe_kill_child"
+    fn glyph_click() -> u32 = "fae_ui_probe_glyph_click"
+    fn glyph_menu(title: [u8]) -> u32 = "fae_ui_probe_glyph_menu"
+    fn glyph_label(mut buf: [u8]) -> u64 = "fae_ui_probe_glyph_label"
+    fn glyph_changed() -> u32 = "fae_ui_probe_glyph_changed"
+    fn command_key(host: u64, key: u8) = "fae_ui_probe_command_key"
+    fn ax_dump(host: u64, mut buf: [u8]) -> u64 = "fae_ui_probe_ax_dump"
+    fn ax_top(host: u64, text: [u8]) -> i64 = "fae_ui_probe_ax_top"
+    fn ax_press(host: u64, label: [u8]) -> u32 = "fae_ui_probe_ax_press"
+}

@@ -1,0 +1,164 @@
+/// The view's own guards, through the same input path the window uses.
+namespace fae_ui.view_tests
+
+priv fn button_id(key: str) -> ui.Id { ui.key("stage").child("choices").child(key) }
+
+priv struct Bench {
+    w: ui.Scene<fae_ui.Msg>
+    m: fae_ui.Model
+}
+
+priv fn draw(m: fae_ui.Model, mut v: ui.View<fae_ui.Msg>) { fae_ui.draw_panel(m, mut v) }
+
+priv fn on(mut m: fae_ui.Model, move msg: fae_ui.Msg, move cmds: ui.Cmds<fae_ui.Msg>) -> ui.Cmds<fae_ui.Msg> {
+    fae_ui.update(mut m, move msg, mut cmds)
+    cmds
+}
+
+priv fn step(mut b: Bench) {
+    let shell = ui.FakeShell {}
+    let _ = b.w.step_with(b.m, mut shell, ui.OutlineText {}, draw)
+}
+
+priv fn open(move m: fae_ui.Model) -> Bench {
+    let w = ui.Scene.open<fae_ui.Msg>(64, fae_ui.BAR_W, fae_ui.STAGE_H)
+    w.prefer(.Instant)
+    let b = Bench { w: move w, m: move m }
+    step(mut b)
+    b
+}
+
+priv fn send(mut b: Bench, move msg: fae_ui.Msg) {
+    let _ = ui.dispatch_with(mut b.w, mut b.m, move msg, draw, on)
+    step(mut b)
+}
+
+priv fn input(mut b: Bench, i: ui.Input) {
+    let _ = b.w.input_with(mut b.m, i, draw, on)
+    step(mut b)
+}
+
+/// A focused Stage, armed or still dwelling.
+priv fn stage(armed: bool) -> Bench {
+    let m = fae_ui.Model { down: false }
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.receive(mut m, .Ask { ask_id: "a", shown: "Send DM: hi", shown_sha256: "s" }, mut cmds)
+    let b = open(move m)
+    send(mut b, .GlyphClick)
+    send(mut b, .Focus { on: true })
+    if armed {
+        let gen = b.m.gen
+        send(mut b, .StageShown { gen })
+        send(mut b, .DwellDone { gen })
+    }
+    b
+}
+
+test "the Bar's field takes focus on summon, is labelled, and sends on Return" {
+    let b = open(fae_ui.Model { down: false })
+    send(mut b, .Hotkey)
+    assert b.w.a11y.speak(fae_ui.bar_field_id()).contains("Ask Fae")
+    input(mut b, .Commit { text: "/" })
+    input(mut b, .Commit { text: "x" })
+    assert b.m.draft == "/x"
+    input(mut b, .Key { key: ui.KeyIn.Enter })
+    assert b.m.outbox == [fae_ui.encode_say("/x")]
+}
+
+test "Approve reads as dimmed until armed, and the other two never do" {
+    let b = stage(false)
+    assert b.w.a11y.speak(button_id("approve")) == "Approve, button, dimmed"
+    assert b.w.a11y.speak(button_id("later")) == "Not now, button"
+    assert b.w.a11y.speak(button_id("decline")) == "Decline, button"
+    let c = stage(true)
+    assert c.w.a11y.speak(button_id("approve")) == "Approve, button"
+}
+
+test "the Stage is a dialog whose value is the text being approved" {
+    let b = stage(false)
+    let said = b.w.a11y.speak(ui.key("stage"))
+    assert said.contains("dialog")
+    assert said.contains("Send DM: hi")
+}
+
+// `fae-ui-check a11y` reads the label back from the native element. If the second assertion fails, Blood
+// has learnt to label a dialog and the shim's override can go.
+test "the Stage dialog has a label, which Blood's own tree cannot carry" {
+    assert fae_ui.STAGE_LABEL == "Fae approval request"
+    assert !stage(false).w.a11y.speak(ui.key("stage")).contains(fae_ui.STAGE_LABEL)
+}
+
+test "the unlock announcement exists only while armed, and repeats the card" {
+    assert fae_ui.unlock_text(stage(false).m) is .None
+    assert fae_ui.unlock_text(stage(true).m) == .Some("Approve is ready. Send DM: hi")
+}
+
+test "an accessibility press on Approve meets the same guard" {
+    let b = stage(false)
+    input(mut b, .Activate { id: button_id("approve") })
+    assert b.m.outbox.is_empty()
+    assert b.m.face == fae_ui.Face.Stage
+    let c = stage(true)
+    input(mut c, .Activate { id: button_id("approve") })
+    assert c.m.decided == 1
+}
+
+test "Return approves only when armed" {
+    let b = stage(false)
+    input(mut b, .Key { key: ui.KeyIn.Enter })
+    assert b.m.blocked == 1
+    let c = stage(true)
+    input(mut c, .Key { key: ui.KeyIn.Enter })
+    assert c.m.decided == 1
+}
+
+test "Esc parks from the answer field" {
+    let b = stage(true)
+    input(mut b, .Key { key: ui.KeyIn.Escape })
+    assert b.m.face == fae_ui.Face.Hidden
+    assert b.m.outbox.is_empty()
+    assert b.m.cards[0].parked
+}
+
+priv fn key_event(key: ui.KeyIn, repeat: bool) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat }, x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0 }
+}
+
+// `ui.Input` cannot carry auto-repeat, so the two filters are called directly. `fae-ui-check dwell`
+// covers the whole path in a real window.
+test "a repeating key is taken, a fresh one passes on" {
+    assert fae_ui.field_enter(key_event(ui.KeyIn.Enter, true), .StageEnter) is .Take
+    assert fae_ui.field_enter(key_event(ui.KeyIn.Enter, false), .StageEnter) is .Send
+    assert fae_ui.field_enter(key_event(ui.KeyIn.Tab, true), .StageEnter) is .Pass
+    assert fae_ui.button_repeat(key_event(ui.KeyIn.Enter, true)) is .Take
+    assert fae_ui.button_repeat(key_event(ui.KeyIn.Space, true)) is .Take
+    assert fae_ui.button_repeat(key_event(ui.KeyIn.Space, false)) is .Pass
+}
+
+test "the Bar grows for something to read, and shows all of it" {
+    assert fae_ui.panel_h(fae_ui.Model {}) == fae_ui.BAR_H
+    let b = open(fae_ui.Model { down: false, replies: ["first", "second"], alerts: ["Sent DM"] })
+    assert fae_ui.panel_h(b.m) == fae_ui.BAR_OPEN_H
+    let list = ui.key("bar").child("replies")
+    assert b.w.a11y.speak(list.child("reply0")).contains("first")
+    assert b.w.a11y.speak(list.child("reply1")).contains("second")
+    assert b.w.a11y.speak(list.child("alert1")).contains("Sent DM")
+}
+
+test "the status line puts what blocks the user first" {
+    assert fae_ui.bar_status(fae_ui.Model {}).starts_with("Disconnected")
+    assert fae_ui.bar_status(fae_ui.Model { down: false, outstanding: [.Say] }) == "Working…"
+    assert fae_ui.bar_status(fae_ui.Model { down: false, outstanding: [.Say], notice: "Too long" }) == "Too long"
+}
+
+priv fn card(shown: str) -> fae_ui.Card { fae_ui.Card { ask_id: "a", shown: shown.clone(), shown_sha256: "s", arrived_ms: 0 } }
+
+test "a long approval gets a tall Stage, and one that may not fit says so" {
+    let m = fae_ui.Model { face: .Stage, current: "a", cards: [card("Send DM: hi")] }
+    assert fae_ui.panel_h(m) == fae_ui.STAGE_H
+    m.cards = [card("x".repeat(500))]
+    assert fae_ui.panel_h(m) == fae_ui.STAGE_TALL_H
+    assert !fae_ui.stage_title(m.cards[0]).contains("Page Down")
+    assert fae_ui.stage_title(card("x".repeat(1_000))).contains("Page Down")
+    assert fae_ui.stage_title(card("x\n".repeat(30))).contains("Page Down")
+}

@@ -1,0 +1,66 @@
+/// `fae-ui [options] -- <fae arguments>`. What follows `--` goes to `fae` untouched, so a new `fae`
+/// flag needs no change here.
+namespace fae_ui
+
+pub struct Config {
+    /// The `fae` to run; empty picks the one beside this program, else the one in `PATH`.
+    fae: str = ""
+    start_hidden: bool = false
+    log: str = ""
+    help: bool = false
+    fae_args: Vec<str> = []
+    /// Behave as if VoiceOver were running. Only the self-check sets it.
+    voiceover: bool = false
+}
+
+@derive(Eq, Show)
+pub struct UsageError { why: str }
+
+pub const USAGE: str = """
+usage: fae-ui [--fae PATH] [--start-hidden] [--log PATH] -- --transport mock|x0x [fae arguments]
+
+  fae-ui -- --transport mock
+  fae-ui -- --transport x0x --token-file PATH --audit PATH
+"""
+
+/// `fae --jsonl` never picks a transport by itself, and neither does this.
+priv fn require_transport(fae_args: Vec<str>) fails { UsageError } {
+    let given = false
+    for i in 0..fae_args.len() {
+        if fae_args[i] != "--transport" { continue }
+        let value = if i + 1 < fae_args.len() { fae_args[i + 1].clone() } else { "" }
+        if value != "mock" && value != "x0x" { fail UsageError { why: "--transport wants mock or x0x, not '$value'" } }
+        given = true
+    }
+    if !given {
+        fail UsageError { why: "--jsonl requires explicit --transport mock|x0x after -- (refusing implicit live transport)" }
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> Config fails { UsageError } {
+    let c = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--" {
+            c.fae_args = args.slice(i, args.len())
+            break
+        }
+        match name {
+            "--start-hidden" => c.start_hidden = true
+            "--help" | "-h" => {
+                c.help = true
+                return c
+            }
+            "--fae" | "--log" => {
+                if i >= args.len() || args[i].is_empty() || args[i] == "--" { fail UsageError { why: "$name wants a path" } }
+                if name == "--fae" { c.fae = args[i].clone() } else { c.log = args[i].clone() }
+                i += 1
+            }
+            _ => fail UsageError { why: "unknown option '$name' (arguments for fae go after --)" }
+        }
+    }
+    require_transport(c.fae_args)?
+    c
+}

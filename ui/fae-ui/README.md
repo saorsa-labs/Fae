@@ -1,0 +1,124 @@
+# fae-ui
+
+A text-only desktop front end for [`fae`](../../README.md) on macOS, in three parts:
+
+- **Glyph**: the menu bar item. A circle is calm, an ellipsis is busy, and a filled bubble wants your attention.
+- **Bar**: a small panel where you type to Fae and read what it answers.
+- **Stage**: the same panel while Fae waits for you to approve or decline a message.
+
+It draws and passes on text, and `fae --jsonl` does the rest. The UI has no speech input or output, no web view, and no network code. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.22 with an Objective-C shim, and is not part of the Cargo workspace.
+
+## Build
+
+Needs macOS 15 or later on Apple silicon, Xcode's command line tools, and Blood 0.0.22. From the repository root:
+
+```sh
+cargo build -p fae-cli --locked
+export PATH="$HOME/.blood/toolchains/v0.0.22:$PATH"
+cd ui/fae-ui
+mkdir -p build
+blood build fae_ui.main -o build/fae-ui
+```
+
+## Run
+
+```sh
+# Against fae's built-in mock; nothing leaves the process
+build/fae-ui --fae ../../target/debug/fae -- --transport mock
+
+# Against a live x0xd
+build/fae-ui --fae ../../target/debug/fae -- --transport x0x --token-file PATH --audit fae.audit.jsonl
+```
+
+Everything after `--` goes to `fae` unchanged, with `--jsonl` added, so vaults, `--pinned-keys` and `--butler-url` work as they do in the terminal. There is no default transport: without `--transport mock` or `--transport x0x`, `fae-ui` exits with status 2.
+
+| Option | Effect |
+| --- | --- |
+| `--fae PATH` | The `fae` to run. Otherwise the one beside `fae-ui`, then the one in `PATH` |
+| `--start-hidden` | Show only the Glyph |
+| `--log PATH` | Append a JSON line per event: kinds, sizes and process ids, never message text |
+
+`fae`'s own error output is copied to `fae-ui`'s. Without a GUI session or a Metal device, as over ssh, `fae-ui` exits with status 69 and points to the terminal `fae`.
+
+## Use
+
+| Do this | To |
+| --- | --- |
+| Ctrl+Opt+Cmd+F | Show or hide the panel |
+| Click the Glyph | The same, but it opens a waiting approval first |
+| Right-click or Ctrl+click the Glyph | Open Bar, Quit Fae |
+| Return in the Bar | Send. In an empty field: review a waiting approval |
+| Page Up, Page Down | Scroll a long answer or approval |
+| Esc, Cmd+W | Hide the panel. An approval stays waiting |
+| Cmd+Q | Quit, and stop `fae` |
+
+The panel takes the keyboard without making `fae-ui` the active app. If VoiceOver is running, it does become active, so that VoiceOver follows, and hands back to the app you were in.
+
+### Approving
+
+The Stage shows exactly the text that `fae` hashed. If the text and its digest do not match, `fae-ui` declines without showing it and tells you.
+
+- **Approve** is locked until the Stage has been on screen with the keyboard for 400 ms. Losing the keyboard or a change of text locks it again, and a held-down key never counts. Then click it or press Return.
+- **Decline** works at any time, as does typing `no` and Return.
+- **Not now**, or Esc, tells `fae` nothing. The Glyph keeps asking.
+
+Then the Bar returns with the outcome, such as `Sent DM …`, `Declined.` or `DM outcome unknown …`. If you close the Bar first, the Glyph asks for attention when the outcome arrives.
+
+### When `fae` stops
+
+The Bar says how it ended and what it printed. Waiting approvals are gone, because `fae` forgets them. `fae` is never restarted by itself: press Return in the Bar to start it again.
+
+Quit, Cmd+Q, Ctrl+C, `SIGTERM` and `SIGHUP` ask `fae` to stop, wait 2 s, then kill it. If `fae` is sending an approved message, they wait up to 22 s, because killing it then would leave the outcome unknown. A second signal ends both at once. Logging out waits 2 s, and leaves a `fae` that is still sending to finish by itself. If `fae-ui` crashes, `fae` sees the end of its input and exits.
+
+## Limitations
+
+- **Pasted text counts as typed.** The terminal `fae` treats a paste with suspicion, but `--jsonl` has no way to say that text was pasted. Line breaks in a paste become spaces, so a paste cannot submit itself. Read it before you press Return.
+- **Notes are saved without a confirmation**, as always with `--jsonl`.
+- **One request at a time.** What you type while Fae is working stays in the field.
+- **4,096 bytes per message**, a limit of `fae-io-v1`.
+- **Approvals expire.** `fae` drops them after 120 s. From 115 s on, `fae-ui` declines one instead of opening or approving it. No timer runs for this, so the Glyph keeps asking until you look.
+- **You can approve a long text without scrolling to its end.** The Stage's title says when there may be more.
+- **Quitting right after approving hides the outcome.** With `--audit` it is in the log, and `fae` reports an unknown one the next time it starts.
+- **One `fae-ui` per user.** That does not stop a terminal `fae` from using the same `--audit` file; do not share it.
+- **Ctrl+Opt are also VoiceOver's own keys.** If it takes the shortcut, use the Glyph.
+- **Blood is pinned to 0.0.22.** The shim changes the behaviour of classes inside Blood's `ui` package. If one is missing, `fae-ui` prints `not available: …` when it starts. Run the self-check after any upgrade.
+- **CI does not cover this directory.** It runs on Linux.
+
+## Verify
+
+```sh
+blood check && blood test && blood lint
+blood build fae_ui.check.main -o build/fae-ui-check
+FAE=../../target/debug/fae scripts/self-check.sh
+```
+
+The self-check takes about a minute and takes the keyboard for moments at a time, so leave the Mac alone while it runs. It always uses the mock transport, prints one `PASS` or `FAIL` per check, and keeps its logs in a temporary directory.
+
+If a focus check fails, look at its `front_lost` lines. `"to_fae_ui":true` is a fault in `fae-ui`. `"panel_key":false` with `"to_fae_ui":false` means that something else took the keyboard, which happens to any panel while the Mac is in use; run it again.
+
+| Check | Proves |
+| --- | --- |
+| `no-transport`, `headless` | Exit status 2 and 69, each with its message. `headless` runs with the window server out of reach |
+| `life-*` | `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGKILL` and the quit event that a logout sends all end `fae-ui` and leave no `fae` behind |
+| `roundtrip` | Real `fae`: startup notices, `/status`, approve, decline, not now, the size limit, Cmd+H and Cmd+Q |
+| `dwell` | Early, repeated and doubled Return cannot approve |
+| `a11y`, `a11y-voiceover` | Focus, labels, parents, the disabled Approve, its one announcement, and which app is in front |
+| `faults` | A stand-in `fae` sends many replies and a forged approval, dies, stops, and stops listening |
+| `sending` | Quitting waits for a message that is being sent |
+| `focus-100`, `focus-200` | Time to show the Bar 100 and 200 ms after hiding it, with the front app left alone |
+| `idle` | No wake-ups, draws or GPU frames while hidden. `IDLE_MS` sets how long it counts |
+
+By hand, because no script can judge them:
+
+1. With VoiceOver on (Cmd+F5): it should land on "Ask Fae", read an approval as "Fae approval request" with its text, read Approve as dimmed and then say once that it is ready, and return to your app on Esc.
+2. Ctrl+Opt+Cmd+F over a text editor and over a full-screen app.
+3. Log out with `fae-ui` running. The logout should not be held up.
+
+## Layout
+
+- `src/model.blood`: the state machine and the approval guard. No window, clock or process.
+- `src/wire.blood`: the client half of `fae-io-v1`.
+- `src/view.blood`: Bar and Stage.
+- `src/app.blood`: the event loop. `src/child.blood`: the `fae` process.
+- `native/shim.m`: the Glyph, quitting, `fae`'s pipes, accessibility and VoiceOver.
+- `src/check/`, `native/probe.m`: the self-check. The linker leaves both out of `fae-ui`.

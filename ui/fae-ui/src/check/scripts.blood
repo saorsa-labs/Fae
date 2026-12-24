@@ -1,0 +1,478 @@
+/// The scripts. Each takes one step per tick; `run.step` is the step being taken.
+namespace fae_ui.check
+
+/// Prompt, startup notices, approve, decline, park and quit against real `fae --jsonl --transport mock`.
+pub fn step_roundtrip(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => {
+            run.expect("fae started and its start-up has ended", !a.m.down && a.m.outstanding.is_empty())
+            if run.notices {
+                run.expect("both startup notices are kept", a.m.replies.len() == 2 && replied(a, "interrupted write") && replied(a, "unknown outcome"))
+                run.expect("the glyph says that there is something to read", glyph_says("Fae, new reply"))
+            }
+            run.expect("the menu opens the Bar", menu("Open Bar"))
+            wait_ms(mut a, 200)
+        }
+        1 => {
+            run.expect("the Bar is up", a.m.face is .Bar)
+            if run.notices { run.expect("the notices are still there", a.m.replies.len() == 2) }
+            run.expect("the glyph is calm", glyph_says("Fae, calm"))
+            type_line(mut r, "/status")
+            wait_ms(mut a, 400)
+        }
+        2 => {
+            run.expect("/status is answered in place of the notices", a.m.replies.len() == 1 && replied(a, "health=healthy") && a.m.outstanding.is_empty())
+            type_send(mut r, "hello from the Bar")
+            wait_ms(mut a, 900)
+        }
+        3 => {
+            run.expect("the ask replaces the Bar and arms", a.m.face is .Stage && a.m.is_armed())
+            run.expect("the glyph says that an approval is waiting", glyph_says("Fae, approval waiting"))
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 400)
+        }
+        4 => {
+            run.expect("Return approved it, and the Bar shows that fae sent it", a.m.decided == 1 && a.m.face is .Bar && alerted(a, "Sent DM"))
+            run.expect("the decision has ended", a.m.outstanding.is_empty() && glyph_says("Fae, calm"))
+            type_send(mut r, "second message")
+            wait_ms(mut a, 400)
+        }
+        5 => {
+            run.expect("the second ask is on the Stage", a.m.face is .Stage)
+            run.expect("Decline accepts a press", press(r.window_handle(.Panel), "Decline") == 1)
+            wait_ms(mut a, 400)
+        }
+        6 => {
+            run.expect("the Bar shows the decline", a.m.decided == 2 && a.m.face is .Bar && alerted(a, "Declined."))
+            type_send(mut r, "third message")
+            wait_ms(mut a, 400)
+        }
+        7 => {
+            run.expect("the third ask is on the Stage", a.m.face is .Stage)
+            post_key(mut r, ESCAPE, false)
+            wait_ms(mut a, 200)
+        }
+        8 => {
+            run.expect("Esc parks it", a.m.face is .Hidden && a.m.decided == 2 && glyph_says("Fae, approval waiting"))
+            run.expect("a click on the glyph reopens it", Probe.glyph_click() == 1)
+            wait_ms(mut a, 900)
+        }
+        9 => {
+            run.expect("it arms again", a.m.face is .Stage && a.m.is_armed())
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 400)
+        }
+        10 => {
+            run.expect("the parked message is sent", a.m.decided == 3 && alerted(a, "Sent DM"))
+            fae_ui.send(mut r, mut a, .BarEdited { text: "é".repeat(2_049) })
+            fae_ui.send(mut r, mut a, .BarEnter)
+            wait_ms(mut a, 200)
+        }
+        11 => {
+            run.expect("4098 bytes are refused here, not by fae", a.m.notice.contains("4098 bytes") && a.m.outstanding.is_empty() && !a.m.down)
+            Probe.command_key(r.window_handle(.Panel), 'h')
+            wait_ms(mut a, 200)
+        }
+        12 => {
+            let host = r.window_handle(.Panel)
+            run.expect("Cmd+H leaves the panel up", a.m.face is .Bar && Probe.panel_visible(host) == 1)
+            run.quitting = true
+            Probe.command_key(host, 'q')
+            wait_ms(mut a, 1_000)
+        }
+        _ => run.expect("Cmd+Q quits", false)
+    }
+}
+
+/// The approval guard, driven through the window's own event queue.
+pub fn step_dwell(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 200) }
+        1 => { type_send(mut r, "on my way"); wait_ms(mut a, 150) }
+        2 => {
+            run.expect("the Stage is up, focused and dwelling", a.m.face is .Stage && a.m.focused && a.m.arm is .Dwelling)
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 50)
+        }
+        3 => {
+            run.expect("an early Return is refused", a.m.decided == 0 && a.m.blocked == 1)
+            wait_ms(mut a, 500)
+        }
+        4 => {
+            run.expect("the Stage arms after the dwell", a.m.is_armed())
+            post_key(mut r, RETURN, true)
+            wait_ms(mut a, 50)
+        }
+        5 => {
+            run.expect("a repeating Return is swallowed", a.m.decided == 0 && a.m.blocked == 1)
+            post_key(mut r, ESCAPE, false)
+            wait_ms(mut a, 100)
+        }
+        6 => {
+            run.expect("Esc parks and decides nothing", a.m.face is .Hidden && a.m.decided == 0 && !a.m.is_armed())
+            let _ = Probe.glyph_click()
+            wait_ms(mut a, 150)
+        }
+        7 => {
+            run.expect("reopening starts a new dwell", a.m.face is .Stage && a.m.arm is .Dwelling)
+            type_line(mut r, "no")
+            wait_ms(mut a, 150)
+        }
+        8 => {
+            run.expect("no and Return declines without waiting", a.m.decided == 1 && a.m.face is .Bar)
+            type_send(mut r, "hello")
+            wait_ms(mut a, 800)
+        }
+        9 => {
+            run.expect("the second card arms", a.m.is_armed())
+            post_key(mut r, RETURN, false)
+            // The other half of a double press must not reach anything.
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 300)
+        }
+        _ => {
+            run.expect("Return approves once armed, and only once", a.m.decided == 2 && alerted(a, "Sent DM") && a.m.alerts.len() == 1)
+            run.done = true
+        }
+    }
+}
+
+/// Returns the tree, one element per line, and prints it on stderr.
+priv fn dump_ax(host: u64) -> str needs { Probe, std.sys.Stdio } {
+    let raw = std.Vec.zeroed_u8(262_144)
+    let n = Probe.ax_dump(host, mut raw)
+    let text = std.text.from_utf8_lossy(raw[0..n])
+    std.sys.Stdio.eprintln(text)
+    text
+}
+
+/// Whether one element has every one of `parts`.
+priv fn ax_has(tree: str, parts: Vec<str>) -> bool {
+    for line in tree.lines() {
+        if (parts.all { p => line.contains(p) }) { return true }
+    }
+    false
+}
+
+priv fn press(host: u64, label: str) -> u32 needs { Probe } {
+    Probe.ax_press(host, std.bytes.of_str(label).view_of())
+}
+
+/// Whether the front is where it belongs: with this app while the panel is up under VoiceOver, else
+/// with whoever had it before.
+priv fn front_is_right(run: Run, up: bool) -> bool needs { Probe } {
+    Probe.front_pid() == (if run.voiceover && up { Probe.own_pid() } else { run.front_pid })
+}
+
+/// The tree AppKit hands VoiceOver, presses made through it, and who is in front.
+pub fn step_a11y(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    let host = r.window_handle(.Panel)
+    match run.step {
+        0 => {
+            run.front_pid = Probe.front_pid()
+            fae_ui.send(mut r, mut a, .Hotkey)
+            wait_ms(mut a, 500)
+        }
+        1 => {
+            let tree = dump_ax(host)
+            run.expect("the Bar's field has the keyboard", ax_has(tree, ["\"focused\":true", "\"label\":\"Ask Fae\""]))
+            run.expect("every element's parent is the window or an element in it",
+                ax_has(tree, ["\"parent\":\"AXWindow\""]) && !tree.contains("AXUnknown") && !tree.contains("\"parent\":\"none\"") && !tree.contains("\"in_window\":false"))
+            run.expect(if run.voiceover { "summoning made this app active" } else { "summoning left the front app alone" }, front_is_right(run, true))
+            type_send(mut r, "on my way")
+            wait_ms(mut a, 200)
+        }
+        2 => {
+            let tree = dump_ax(host)
+            run.expect("the Stage's field has the keyboard", ax_has(tree, ["\"focused\":true", "\"label\":\"Type no to decline\""]))
+            run.expect("the Stage dialog has its own label", ax_has(tree, ["\"subrole\":\"AXDialog\"", "\"label\":\"${fae_ui.STAGE_LABEL}\""]))
+            run.expect("the dialog's value is the text being approved", ax_has(tree, ["\"subrole\":\"AXDialog\"", "on my way"]))
+            run.expect("Approve is disabled while dwelling", a.m.arm is .Dwelling && ax_has(tree, ["\"label\":\"Approve\"", "\"enabled\":false"]))
+            run.expect("nothing says yet that Approve is ready", a.unlocks_said == 0)
+            run.expect("a press on Approve is refused while dwelling", press(host, "Approve") == 0 && a.m.decided == 0)
+            wait_ms(mut a, 600)
+        }
+        3 => {
+            let tree = dump_ax(host)
+            run.expect("Approve is enabled once armed", a.m.is_armed() && ax_has(tree, ["\"label\":\"Approve\"", "\"enabled\":true"]))
+            run.expect("arming announced it once", a.unlocks_said == 1)
+            // Redraws while armed must stay silent.
+            r.invalidate(.Panel)
+            wait_ms(mut a, 200)
+        }
+        4 => {
+            run.expect("redrawing an armed Stage announces nothing more", a.m.is_armed() && a.unlocks_said == 1)
+            run.expect("Approve accepts a press once armed", press(host, "Approve") == 1)
+            wait_ms(mut a, 400)
+        }
+        5 => {
+            let tree = dump_ax(host)
+            run.expect("that press approved, and the outcome can be read", a.m.decided == 1 && ax_has(tree, ["Sent DM"]))
+            run.expect("the Bar's field has the keyboard again", ax_has(tree, ["\"focused\":true", "\"label\":\"Ask Fae\""]))
+            type_send(mut r, "hello")
+            wait_ms(mut a, 200)
+        }
+        6 => { run.expect("Not now accepts a press", press(host, "Not now") == 1); wait_ms(mut a, 500) }
+        7 => {
+            run.expect("that press parked the card", a.m.face is .Hidden && a.m.decided == 1 && a.m.cards.len() == 1)
+            run.expect("the front app is the one from before", front_is_right(run, false))
+            let _ = Probe.glyph_click()
+            wait_ms(mut a, 200)
+        }
+        8 => { run.expect("Decline accepts a press", press(host, "Decline") == 1); wait_ms(mut a, 300) }
+        9 => {
+            run.expect("that press declined", a.m.decided == 2 && a.m.cards.is_empty())
+            run.expect("a Stage closed before it armed announced nothing", a.unlocks_said == 1 && a.m.unlocks == 1)
+            fae_ui.send(mut r, mut a, .Dismiss)
+            wait_ms(mut a, 400)
+        }
+        _ => {
+            run.expect("the front app is again the one from before", front_is_right(run, false))
+            run.done = true
+        }
+    }
+}
+
+/// Summons the Bar again and again, `gap_ms` after it was dismissed. Each summon runs from the hotkey
+/// event to the later of two moments: the first frame's GPU work is done, and the panel is key.
+pub fn step_focus(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    let host = r.window_handle(.Panel)
+    if run.step == 0 { run.began_ns = fae_ui.Native.now_ns() }
+    if run.step % 2 == 0 {
+        if run.step / 2 == run.samples { report_focus(mut run); return }
+        run.front_pid = Probe.front_pid()
+        run.menu_pid = Probe.menu_pid()
+        Probe.trigger(host, fae_ui.HOTKEY_ID)
+        wait_ms(mut a, 220)
+        return
+    }
+    let mark: [u64; 4] = [0; 4]
+    Probe.sample(mut mark)
+    // `NSApp.isActive` is no use here: it reads true whenever a non-activating panel is key.
+    let front = Probe.front_pid()
+    let key = Probe.panel_key(host) == 1
+    if front == run.front_pid && front != Probe.own_pid() && Probe.menu_pid() == run.menu_pid && key {
+        run.kept += 1
+    } else {
+        // Tells fae-ui taking the front from someone clicking another app during the run.
+        let l = fae_ui.LogLine.new("front_lost")
+        l.num("sample", run.step / 2)
+        l.flag("to_fae_ui", front == Probe.own_pid())
+        l.flag("front_changed", front != run.front_pid)
+        l.flag("menu_changed", Probe.menu_pid() != run.menu_pid)
+        l.flag("panel_key", key)
+        l.num("since_user_input_ms", Probe.user_idle_ms())
+        report(move l)
+    }
+    if mark[0] > 0 && mark[2] > 0 && mark[3] > 0 && a.m.face is .Bar {
+        run.summons.push(minus(if mark[2] > mark[3] { mark[2] } else { mark[3] }, mark[0]))
+    }
+    if !(a.m.face is .Hidden) { fae_ui.send(mut r, mut a, .Dismiss) }
+    wait_ms(mut a, run.gap_ms)
+}
+
+priv fn report_focus(mut run: Run) needs { fae_ui.Native, Probe, std.sys.Stdio } {
+    let ran_ms = minus(fae_ui.Native.now_ns(), run.began_ns) / fae_ui.MS_NS
+    let touched = Probe.user_idle_ms() + 50 < ran_ms
+    let p95 = percentile(run.summons, 95)
+    let l = fae_ui.LogLine.new("focus")
+    l.num("gap_ms", run.gap_ms)
+    l.num("samples", run.summons.len())
+    l.text("p50_ms", ms_text(percentile(run.summons, 50)))
+    l.text("p95_ms", ms_text(p95))
+    l.text("max_ms", ms_text(percentile(run.summons, 100)))
+    l.num("front_app_kept", run.kept)
+    l.flag("user_input_during_run", touched)
+    report(move l)
+    run.expect("every summon showed the Bar", run.summons.len() == run.samples)
+    run.expect("the front app kept the front every time, and the panel was key", run.kept == run.samples)
+    run.expect("95% were up within 100 ms, one screen refresh included", p95 + 1_000 * fae_ui.MS_NS / Probe.refresh_hz().to_u64() < 100 * fae_ui.MS_NS)
+    run.done = true
+}
+
+/// `Run.step` while an idle count waits for its baseline, and while it counts.
+const IDLE_BASELINE: u64 = 100
+const IDLE_COUNTING: u64 = 101
+
+/// Shows the Bar with an answer in it, dismisses it, lets that settle, and counts what happens then.
+pub fn step_idle(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    let host = r.window_handle(.Panel)
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 300) }
+        1 => { type_line(mut r, "/status"); wait_ms(mut a, 300) }
+        2 => {
+            run.expect("the Bar was drawn, visible and key", a.m.face is .Bar && Probe.frames() > 0
+                && Probe.panel_visible(host) == 1 && Probe.panel_key(host) == 1)
+            fae_ui.send(mut r, mut a, .Dismiss)
+            wait_ms(mut a, 2_000)
+        }
+        3 => {
+            run.expect("the Bar was dismissed", a.m.face is .Hidden && Probe.panel_visible(host) == 0 && Probe.panel_key(host) == 0)
+            // This tick is a message, so one more turn draws it. `each_idle_turn` takes the baseline there.
+            wait_ms(mut a, run.idle_ms + 50)
+            run.step = IDLE_BASELINE - 1
+        }
+        _ => {
+            let usage: [u64; 4] = [0; 4]
+            Probe.usage(mut usage)
+            // The turn that delivers this tick is the measurement's own, and so is its frame.
+            let woke = minus(a.turns - run.idle.turns, 1)
+            let draws = run.draws - run.idle.draws
+            let frames = Probe.frames() - run.idle.frames
+            let idle_wakeups = minus(usage[0], run.idle.usage[0])
+            let l = fae_ui.LogLine.new("idle")
+            l.text("window_ms", ms_text(fae_ui.Native.now_ns() - run.began_ns))
+            l.num("ui_wakeups", woke)
+            l.num("draws", draws)
+            l.num("gpu_frames", frames)
+            l.num("process_idle_wakeups", idle_wakeups)
+            l.num("process_interrupt_wakeups", minus(usage[1], run.idle.usage[1]))
+            l.text("cpu_ms", ms_text(minus(usage[2], run.idle.usage[2])))
+            l.num("footprint_bytes", usage[3])
+            l.flag("child_watched", a.out_fd >= 0)
+            report(move l)
+            run.expect("nothing happened while hidden", woke == 0 && draws == 0 && frames == 0 && idle_wakeups == 0)
+            run.done = true
+        }
+    }
+}
+
+/// Runs on the turns that are not ticks.
+pub fn each_idle_turn(a: fae_ui.App, mut run: Run) needs { fae_ui.Native, Probe, std.sys.Stdio } {
+    if run.step == IDLE_BASELINE {
+        run.step = IDLE_COUNTING
+        run.idle.turns = a.turns
+        run.idle.draws = a.draws
+        run.idle.frames = Probe.frames()
+        Probe.usage(mut run.idle.usage)
+        run.began_ns = fae_ui.Native.now_ns()
+    } else if run.step == IDLE_COUNTING {
+        let l = fae_ui.LogLine.new("idle_wake")
+        l.text("at_ms", ms_text(fae_ui.Native.now_ns() - run.began_ns))
+        report(move l)
+    }
+}
+
+priv fn text_top(host: u64, text: str) -> i64 needs { Probe } { Probe.ax_top(host, std.bytes.of_str(text).view_of()) }
+
+/// What real `fae` never does on demand, from `scripts/fake-fae.py`: each line typed is a cue for it.
+pub fn step_faults(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 200) }
+        1 => { type_line(mut r, "slow"); wait_ms(mut a, 300) }
+        2 => {
+            run.expect("the glyph is busy until the turn ends, though a reply has come", glyph_says("Fae, busy") && a.m.replies.len() == 1)
+            let _ = Probe.glyph_changed()
+            fae_ui.send(mut r, mut a, .BarEdited { text: "another" })
+            fae_ui.send(mut r, mut a, .BarEnter)
+            wait_ms(mut a, 700)
+        }
+        3 => {
+            run.expect("a second request has to wait, and is not lost", a.m.draft == "another" && !a.m.notice.is_empty())
+            run.expect("the turn ended with both replies", a.m.outstanding.is_empty() && a.m.replies.len() == 2)
+            run.expect("calm and busy have different pictures", glyph_says("Fae, calm") && Probe.glyph_changed() == 1)
+            fae_ui.send(mut r, mut a, .BarEdited { text: "" })
+            type_line(mut r, "many")
+            wait_ms(mut a, 1_000)
+        }
+        4 => {
+            run.expect("all 40 long replies of one turn are kept", a.m.replies.len() == 40 && a.m.replies[0].len() == 4_096 && a.m.outstanding.is_empty())
+            type_line(mut r, "forge")
+            wait_ms(mut a, 400)
+        }
+        5 => {
+            run.expect("a forged ask never reaches the Stage", a.m.face is .Bar && a.m.cards.is_empty() && a.m.shown_rev == 1)
+            run.expect("it was declined, and the Bar says why", alerted(a, "Declined ask-forged") && a.m.alerts.len() == 2 && a.m.alerts[1].contains("checksum"))
+            type_line(mut r, "long")
+            wait_ms(mut a, 400)
+        }
+        6 => {
+            run.expect("a long ask gets the tall Stage", a.m.face is .Stage && fae_ui.panel_h(a.m) == fae_ui.STAGE_TALL_H)
+            run.top = text_top(r.window_handle(.Panel), "Send DM to Ann: word0")
+            post_key(mut r, PAGE_DOWN, false)
+            wait_ms(mut a, 500)
+        }
+        7 => {
+            let top = text_top(r.window_handle(.Panel), "Send DM to Ann: word0")
+            run.expect("Page Down scrolls it", run.top > 0 && top == run.top + fae_ui.PAGE_PT.to_i64())
+            type_line(mut r, "no")
+            wait_ms(mut a, 300)
+        }
+        8 => { type_line(mut r, "ask"); wait_ms(mut a, 200) }
+        9 => {
+            run.expect("an honest ask does", a.m.face is .Stage)
+            // The fake answers a decline by dying.
+            run.expect("Decline accepts a press", press(r.window_handle(.Panel), "Decline") == 1)
+            wait_ms(mut a, 400)
+        }
+        10 => {
+            run.expect("fae's death is shown with what it said", a.m.down && a.m.face is .Bar && alerted(a, "exited with status 3") && alerted(a, "the vault is locked"))
+            run.expect("attention has its own picture", glyph_says("Fae, disconnected") && Probe.glyph_changed() == 1)
+            run.idle.turns = a.turns
+            wait_ms(mut a, 500)
+        }
+        11 => {
+            run.expect("a dead fae does not keep the loop busy", a.turns - run.idle.turns <= 3)
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 500)
+        }
+        12 => {
+            run.expect("Return starts it again", !a.m.down && a.m.outstanding.is_empty() && a.m.alerts.is_empty())
+            type_line(mut r, "ask")
+            wait_ms(mut a, 200)
+        }
+        13 => {
+            run.expect("the ask is on the Stage", a.m.face is .Stage)
+            // Dies on its own while the Stage is up.
+            run.expect("fae can be killed", Probe.kill_child() == 1)
+            wait_ms(mut a, 300)
+        }
+        14 => {
+            run.expect("the Stage closes and its card is gone", a.m.down && a.m.face is .Bar && a.m.cards.is_empty() && alerted(a, "signal 9"))
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 500)
+        }
+        15 => {
+            run.child = fae_ui.Native.child_pid()
+            type_line(mut r, "stop")
+            wait_ms(mut a, 400)
+        }
+        16 => {
+            run.expect("status stopped disconnects", a.m.down && Probe.pid_alive(run.child) == 0)
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 500)
+        }
+        17 => {
+            run.child = fae_ui.Native.child_pid()
+            type_line(mut r, "deaf")
+            wait_ms(mut a, 300)
+        }
+        18 => {
+            run.expect("the menu quits, though fae no longer listens", menu("Quit Fae"))
+            run.quitting = true
+            wait_ms(mut a, 1_000)
+        }
+        _ => run.expect("the menu quits", false)
+    }
+}
+
+/// Quits while `fae` is sending an approved message, which takes `scripts/fake-fae.py` 4 s: longer than
+/// a quit normally waits. The driver looks for the line the fake prints once it is through.
+pub fn step_sending(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 200) }
+        1 => { type_line(mut r, "ask"); wait_ms(mut a, 800) }
+        2 => {
+            run.expect("the ask arms", a.m.is_armed())
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 200)
+        }
+        3 => {
+            run.expect("the approval is with fae", a.m.approving() && glyph_says("Fae, busy"))
+            run.expect("the menu quits", menu("Quit Fae"))
+            run.quitting = true
+            wait_ms(mut a, 1_000)
+        }
+        _ => run.expect("the menu quits", false)
+    }
+}

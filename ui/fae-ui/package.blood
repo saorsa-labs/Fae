@@ -1,0 +1,20 @@
+/// Fae's text-only desktop UI: Glyph (menu bar item), Bar (ask) and Stage (approve).
+Package {
+    name: "fae_ui"
+    entry: "fae_ui.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["fae_ui_*"]
+        macos: Link {
+            c_sources: ["native/shim.m", "native/probe.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AppKit", "CoreGraphics", "Metal", "QuartzCore", "Security"]
+        }
+    }
+}
