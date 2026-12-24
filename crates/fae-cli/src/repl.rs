@@ -350,6 +350,7 @@ pub fn run<T: X0xTransport, W: Write>(
 
         let ask = show(outputs, writer)?;
         writer.flush().map_err(|e| e.to_string())?;
+        show(session.confirm_shown(), writer)?;
         if let Some((ask_id, shown_sha256)) = ask {
             match approval_code() {
                 Ok(code) => {

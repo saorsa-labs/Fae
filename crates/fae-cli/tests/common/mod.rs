@@ -5,13 +5,13 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -49,6 +49,8 @@ pub struct DaemonState {
     stall: Option<Sender<String>>,
     /// Stored inbound DMs, replayed by `/direct/events`.
     inbox: Vec<(AgentId, Vec<u8>)>,
+    /// Leave out `msg_id`, like `x0xd` before 0.65.
+    no_ids: bool,
 }
 
 /// Fake `x0xd` with the response shapes of `fae_x0x::MockTransport`.
@@ -83,6 +85,10 @@ impl FakeDaemon {
         self.state.lock().unwrap().delivered.len()
     }
 
+    pub fn leave_out_ids(&self) {
+        self.state.lock().unwrap().no_ids = true;
+    }
+
     /// Store a DM that `x0xd` verified as coming from `sender`.
     pub fn receive(&self, sender: AgentId, payload: &[u8]) {
         self.state
@@ -91,6 +97,11 @@ impl FakeDaemon {
             .inbox
             .push((sender, payload.to_vec()));
     }
+}
+
+/// The `msg_id` of the DM stored in place `index`.
+pub fn dm_id(index: usize) -> String {
+    format!("{index:08x}{}", "d1c2b3a4".repeat(7))
 }
 
 /// Read one request; return its request line and body.
@@ -121,12 +132,20 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
     let (method, target) = (parts.next().unwrap(), parts.next().unwrap());
     if target.starts_with("/direct/events?backfill=") {
         let mut events = String::new();
-        for (sender, payload) in &state.lock().unwrap().inbox {
+        let stored = state.lock().unwrap();
+        for (i, (sender, payload)) in stored.inbox.iter().enumerate() {
+            // Every delivery has its own id, which reading it again does not change.
+            let id = if stored.no_ids {
+                String::new()
+            } else {
+                format!(",\"msg_id\":\"{}\"", dm_id(i))
+            };
             events.push_str(&format!(
-                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\"}}\n\n",
+                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\"{id}}}\n\n",
                 BASE64.encode(payload)
             ));
         }
+        drop(stored);
         let _ = write!(
             reader.get_mut(),
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{events}event: live\ndata: {{}}\n\n"
@@ -414,19 +433,62 @@ pub enum Llama {
     Raw(String),
     /// Accept the request and never answer.
     Stalls,
+    /// Relay everything to this server.
+    Forward(SocketAddr),
+}
+
+struct LlamaState {
+    answer: Llama,
+    requests: Vec<serde_json::Value>,
+    /// What the server behind [`Llama::Forward`] answered, and how long it took.
+    relayed: Vec<(String, Duration)>,
+}
+
+/// Pass a completion request on, and return the raw response.
+fn relay(server: SocketAddr, body: &[u8]) -> std::io::Result<String> {
+    let mut sock = TcpStream::connect_timeout(&server, TIMEOUT)?;
+    sock.set_read_timeout(Some(TIMEOUT))?;
+    write!(
+        sock,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {server}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    sock.write_all(body)?;
+    let mut response = String::new();
+    sock.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+/// The text the model produced, or the whole response if it is not a completion.
+fn completion_text(response: &str) -> String {
+    response
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .and_then(|body| {
+            Some(
+                body["choices"][0]["message"]["content"]
+                    .as_str()?
+                    .to_owned(),
+            )
+        })
+        .unwrap_or_else(|| response.to_owned())
 }
 
 /// Fake `llama-server` that serves `POST /v1/chat/completions` and records every request.
 pub struct FakeLlama {
     pub url: String,
-    state: Arc<Mutex<(Llama, Vec<serde_json::Value>)>>,
+    state: Arc<Mutex<LlamaState>>,
 }
 
 impl FakeLlama {
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("addr"));
-        let state = Arc::new(Mutex::new((Llama::Says(String::new()), Vec::new())));
+        let state = Arc::new(Mutex::new(LlamaState {
+            answer: Llama::Says(String::new()),
+            requests: Vec::new(),
+            relayed: Vec::new(),
+        }));
         let shared = Arc::clone(&state);
         thread::spawn(move || {
             for sock in listener.incoming().flatten() {
@@ -435,8 +497,9 @@ impl FakeLlama {
                 assert_eq!(request, "POST /v1/chat/completions HTTP/1.1\r\n");
                 let answer = {
                     let mut state = shared.lock().unwrap();
-                    state.1.push(serde_json::from_slice(&body).expect("json"));
-                    state.0.clone()
+                    let request = serde_json::from_slice(&body).expect("json");
+                    state.requests.push(request);
+                    state.answer.clone()
                 };
                 let response = match answer {
                     Llama::Says(content) => {
@@ -455,6 +518,14 @@ impl FakeLlama {
                         )
                     }
                     Llama::Raw(raw) => raw,
+                    Llama::Forward(server) => {
+                        let start = Instant::now();
+                        let response =
+                            relay(server, &body).unwrap_or_else(|e| format!("relay failed: {e}"));
+                        let answer = (completion_text(&response), start.elapsed());
+                        shared.lock().unwrap().relayed.push(answer);
+                        response
+                    }
                     Llama::Stalls => {
                         let _ = reader.read(&mut [0; 1]);
                         continue;
@@ -467,7 +538,7 @@ impl FakeLlama {
     }
 
     pub fn set(&self, answer: Llama) {
-        self.state.lock().unwrap().0 = answer;
+        self.state.lock().unwrap().answer = answer;
     }
 
     /// Classify everything as `intent` from now on.
@@ -478,13 +549,23 @@ impl FakeLlama {
     }
 
     pub fn calls(&self) -> usize {
-        self.state.lock().unwrap().1.len()
+        self.state.lock().unwrap().requests.len()
+    }
+
+    /// Every relayed answer after the first `calls` calls, with how long it took.
+    pub fn exchanges_since(&self, calls: usize) -> Vec<(String, Duration)> {
+        self.state.lock().unwrap().relayed[calls..].to_vec()
+    }
+
+    /// Everything sent to the model after the first `calls` calls.
+    pub fn requests_since(&self, calls: usize) -> String {
+        serde_json::to_string(&self.state.lock().unwrap().requests[calls..]).expect("json")
     }
 
     /// Everything the model was told in the latest request besides the fixed prompt.
     pub fn last_user_message(&self) -> String {
         let state = self.state.lock().unwrap();
-        let request = state.1.last().expect("a request");
+        let request = state.requests.last().expect("a request");
         request["messages"][1]["content"]
             .as_str()
             .expect("user message")

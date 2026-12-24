@@ -157,6 +157,18 @@ impl AcceptedEnvelope {
     }
 }
 
+/// Whether the message carrying an envelope is one the owner has already been shown.
+///
+/// This only decides what is audited. Every check is the same for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Not known to have been shown. A rejection is audited.
+    New,
+    /// The same stored message, read again. Its rejection is audited already or, for an
+    /// envelope that was accepted, is no evidence of a replay.
+    Reread,
+}
+
 /// Validate an inbound `envelope_id` strictly before accepting or signing.
 fn is_valid_envelope_id(id: &str) -> bool {
     !id.is_empty()
@@ -176,20 +188,37 @@ fn is_valid_envelope_id(id: &str) -> bool {
 /// 5. `envelope.sender_id == *transport_sender`.
 /// 6. Strict Ed25519 signature verification (`verify_strict`) against `PinnedKeys`.
 /// 7. Replay protection over `(sender_id, envelope_id)`, rejecting on any store error.
+///
+/// # Showing an accepted envelope
+///
+/// Acceptance is audited before this returns. If that fails the envelope is not used up.
+/// Its id is stored only by [`AuditLog::confirm_envelopes_shown`], which the caller must
+/// call after showing it. A crash in between means that it is accepted, audited and shown
+/// once more by the next process, never that it is lost. So two `envelope_accepted`
+/// records for one id mean that showing it was interrupted.
+///
+/// That is only right for envelopes whose sole effect is to be shown. One that does
+/// anything else has to be stored first.
 pub fn gate_envelope(
     raw: &[u8],
     transport_sender: &AgentId,
     keys: &PinnedKeys,
     audit: &AuditLog,
+    delivery: Delivery,
 ) -> Result<AcceptedEnvelope, GateError> {
     let sender_hex = transport_sender.to_hex();
+    let reject = |envelope_id: &str, reason: &str| {
+        if delivery == Delivery::New {
+            let _ = audit.record(&AuditRecord::EnvelopeRejected {
+                envelope_id: envelope_id.to_owned(),
+                sender_hex: sender_hex.clone(),
+                reason: reason.to_owned(),
+            });
+        }
+    };
 
     if raw.len() > MAX_ENVELOPE_BYTES {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: "<oversized>".to_owned(),
-            sender_hex,
-            reason: "envelope_too_large".to_owned(),
-        });
+        reject("<oversized>", "envelope_too_large");
         return Err(GateError::EnvelopeTooLarge {
             len: raw.len(),
             max: MAX_ENVELOPE_BYTES,
@@ -200,11 +229,7 @@ pub fn gate_envelope(
         Ok(env) => env,
         Err(err) => {
             let gate_err = GateError::from_serde_json(&err);
-            let _ = audit.record(&AuditRecord::EnvelopeRejected {
-                envelope_id: "<unparsed>".to_owned(),
-                sender_hex,
-                reason: "invalid_json".to_owned(),
-            });
+            reject("<unparsed>", "invalid_json");
             return Err(gate_err);
         }
     };
@@ -212,38 +237,22 @@ pub fn gate_envelope(
     let safe_id = sanitize_audit_id(&env.envelope_id);
 
     if !is_valid_envelope_id(&env.envelope_id) {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: safe_id,
-            sender_hex,
-            reason: "invalid_envelope_id".to_owned(),
-        });
+        reject(&safe_id, "invalid_envelope_id");
         return Err(GateError::InvalidEnvelopeId);
     }
 
     if env.schema_version != SUPPORTED_ENVELOPE_SCHEMA_VERSION {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: safe_id,
-            sender_hex,
-            reason: "unsupported_schema_version".to_owned(),
-        });
+        reject(&safe_id, "unsupported_schema_version");
         return Err(GateError::UnsupportedSchemaVersion(env.schema_version));
     }
 
     if &env.sender_id != transport_sender {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: safe_id,
-            sender_hex,
-            reason: "sender_mismatch".to_owned(),
-        });
+        reject(&safe_id, "sender_mismatch");
         return Err(GateError::EnvelopeSenderMismatch);
     }
 
     let Some(verifying_key) = keys.get(transport_sender) else {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: safe_id,
-            sender_hex,
-            reason: "unknown_sender_key".to_owned(),
-        });
+        reject(&safe_id, "unknown_sender_key");
         return Err(GateError::UnknownSenderKey);
     };
 
@@ -254,11 +263,7 @@ pub fn gate_envelope(
             arr
         }
         _ => {
-            let _ = audit.record(&AuditRecord::EnvelopeRejected {
-                envelope_id: safe_id,
-                sender_hex,
-                reason: "invalid_signature_encoding".to_owned(),
-            });
+            reject(&safe_id, "invalid_signature_encoding");
             return Err(GateError::InvalidSignatureEncoding);
         }
     };
@@ -268,35 +273,31 @@ pub fn gate_envelope(
         .verify_strict(&env.canonical_signing_bytes(), &sig)
         .is_err()
     {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: safe_id,
-            sender_hex,
-            reason: "invalid_signature".to_owned(),
-        });
+        reject(&safe_id, "invalid_signature");
         return Err(GateError::InvalidSignature);
     }
 
     // Replay check runs strictly AFTER signature verification so unauthenticated
-    // forgeries cannot poison the seen-envelope table.
-    let verdict = audit.check_and_record_envelope_replay(transport_sender, &env.envelope_id);
-    let rejection = match verdict {
-        Ok(ReplayVerdict::Fresh) => None,
-        Ok(ReplayVerdict::Replayed) => Some(("replayed_envelope", GateError::ReplayedEnvelope)),
-        Err(e) => Some(("replay_store_failed", e)),
-    };
-    if let Some((reason, err)) = rejection {
-        let _ = audit.record(&AuditRecord::EnvelopeRejected {
-            envelope_id: env.envelope_id,
-            sender_hex,
-            reason: reason.to_owned(),
-        });
-        return Err(err);
+    // forgeries cannot reserve an id or reach the store.
+    match audit.reserve_envelope(transport_sender, &env.envelope_id) {
+        Ok(ReplayVerdict::Fresh) => {}
+        Ok(ReplayVerdict::Replayed) => {
+            reject(&env.envelope_id, "replayed_envelope");
+            return Err(GateError::ReplayedEnvelope);
+        }
+        Err(e) => {
+            reject(&env.envelope_id, "replay_store_failed");
+            return Err(e);
+        }
     }
 
-    audit.record(&AuditRecord::EnvelopeAccepted {
+    if let Err(e) = audit.record(&AuditRecord::EnvelopeAccepted {
         envelope_id: env.envelope_id.clone(),
         sender_hex,
-    })?;
+    }) {
+        audit.release_envelope(transport_sender, &env.envelope_id);
+        return Err(e);
+    }
 
     Ok(AcceptedEnvelope {
         envelope_id: env.envelope_id,

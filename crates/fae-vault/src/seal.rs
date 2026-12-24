@@ -28,6 +28,7 @@ const ROW_VERSION: u8 = 1;
 const AAD_DOMAIN: &[u8] = b"fae.vault.aad.v1\0";
 const AEAD_KEY_DOMAIN: &[u8] = b"fae.vault.key.aead.v1\0";
 const REPLAY_KEY_DOMAIN: &[u8] = b"fae.vault.key.replay.v1\0";
+const READ_KEY_DOMAIN: &[u8] = b"fae.vault.key.read.v1\0";
 
 /// Purpose of a sealed box.
 #[derive(Clone, Copy)]
@@ -37,6 +38,7 @@ pub(crate) enum Part {
     KeyCheck = 3,
     Manifest = 4,
     Replay = 5,
+    ReadDms = 6,
 }
 
 /// Keys of one open vault.
@@ -44,19 +46,19 @@ pub(crate) struct Sealer {
     /// Zeroized on drop by the crate's `zeroize` feature.
     cipher: XChaCha20Poly1305,
     replay_key: Zeroizing<[u8; 32]>,
+    read_key: Zeroizing<[u8; 32]>,
     vault_id: [u8; VAULT_ID_BYTES],
 }
 
 impl Sealer {
-    /// Derive independent encryption and replay-digest keys for this vault.
+    /// Derive independent encryption and digest keys for this vault.
     pub(crate) fn new(key: &VaultKey, vault_id: [u8; VAULT_ID_BYTES]) -> Self {
-        let aead_key = Zeroizing::new(hmac_sha256(key.as_bytes(), &[AEAD_KEY_DOMAIN, &vault_id]));
+        let derive =
+            |domain| Zeroizing::new(hmac_sha256(key.as_bytes(), &[domain, vault_id.as_slice()]));
         Self {
-            cipher: XChaCha20Poly1305::new((&*aead_key).into()),
-            replay_key: Zeroizing::new(hmac_sha256(
-                key.as_bytes(),
-                &[REPLAY_KEY_DOMAIN, &vault_id],
-            )),
+            cipher: XChaCha20Poly1305::new((&*derive(AEAD_KEY_DOMAIN)).into()),
+            replay_key: derive(REPLAY_KEY_DOMAIN),
+            read_key: derive(READ_KEY_DOMAIN),
             vault_id,
         }
     }
@@ -157,6 +159,11 @@ impl Sealer {
     /// Keyed digest standing in for a replay entry on disk.
     pub(crate) fn replay_token(&self, entry: &[u8]) -> [u8; 32] {
         hmac_sha256(&self.replay_key, &[entry])
+    }
+
+    /// Keyed digest standing in for the id of a DM that was read.
+    pub(crate) fn read_token(&self, dm_id: &[u8; 32]) -> [u8; 32] {
+        hmac_sha256(&self.read_key, &[dm_id])
     }
 }
 

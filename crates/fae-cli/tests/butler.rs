@@ -314,7 +314,7 @@ fn brief_shows_only_source_lines() {
     s.daemon.receive(ANN, b"Dinner is not at 19:00");
     s.daemon.receive(ANN, &envelope);
     let line = |text: &str| format!("- Recent DM from [untrusted peer Ann]: {text}");
-    let sealed = "- 1 recent signed envelope(s); read with /inbox";
+    let sealed = "- 1 unread signed envelope(s); read with /inbox";
 
     // A grounded reply changes the order, and the owner still sees the whole line.
     s.llama.set(Llama::Says(

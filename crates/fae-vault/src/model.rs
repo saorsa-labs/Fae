@@ -1,6 +1,6 @@
 use std::fmt;
 
-use fae_membrane::{escape_for_display, Label, OwnerText, UntrustedText};
+use fae_membrane::{Label, OwnerText, UntrustedText};
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
@@ -110,10 +110,6 @@ pub struct StoredText(Zeroizing<String>);
 impl StoredText {
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    pub fn to_escaped_display(&self) -> String {
-        escape_for_display(&self.0)
     }
 }
 

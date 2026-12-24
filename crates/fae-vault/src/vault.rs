@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -28,6 +29,9 @@ pub const MAX_RECORDS: u64 = 65_536;
 pub const MAX_PENDING_EDITS: u64 = 4_096;
 /// Most results one search returns.
 pub const MAX_SEARCH_HITS: usize = 50;
+/// Most DMs remembered as read. Far more than one `/inbox` lists, so the ones forgotten
+/// are too old to be listed again.
+pub const MAX_READ_DMS: usize = 1024;
 /// Longest stored `logical_id` or failure reason of a pending edit.
 const MAX_STATE_TEXT_BYTES: usize = 1024;
 
@@ -43,6 +47,9 @@ pub(crate) const REPLAY_SEEN: Table = TableDefinition::new(REPLAY_SEEN_NAME);
 
 const HEADER_KEY: &[u8] = b"header";
 const MANIFEST_KEY: &[u8] = b"manifest";
+/// Optional, and not covered by the manifest, so vaults with and without it open in every
+/// version. Losing it only makes read messages count as unread.
+const READ_DMS_KEY: &[u8] = b"inbox_read";
 const MAGIC: &[u8; 8] = b"FAEVAULT";
 const KEY_CHECK: &[u8] = b"fae.vault.key-check.v1";
 /// The vault is small and mostly served from the index, so redb's 1 GiB default
@@ -402,6 +409,68 @@ impl Vault {
         self.write(&mut state, |txn| remove(txn, PENDING_EDITS, id))
     }
 
+    // ── Read DMs ────────────────────────────────────────────────────────────────
+
+    /// Those of `dm_ids` that were marked as read and not forgotten since.
+    pub fn read_dms(&self, dm_ids: &[[u8; 32]]) -> Result<HashSet<[u8; 32]>, VaultError> {
+        let _state = self.lock()?;
+        let read: HashSet<[u8; 32]> = self.load_read_tokens()?.into_iter().collect();
+        Ok(dm_ids
+            .iter()
+            .filter(|id| read.contains(&self.sealer().read_token(id)))
+            .copied()
+            .collect())
+    }
+
+    /// Remember that these DMs were read, oldest first. Only the newest [`MAX_READ_DMS`]
+    /// are kept. A damaged list is replaced.
+    pub fn mark_dms_read(&self, dm_ids: &[[u8; 32]]) -> Result<(), VaultError> {
+        let mut state = self.lock()?;
+        let mut tokens = match self.load_read_tokens() {
+            Err(VaultError::WrongKeyOrCorrupt | VaultError::Corrupt(_)) => Vec::new(),
+            other => other?,
+        };
+        let mut known: HashSet<[u8; 32]> = tokens.iter().copied().collect();
+        let before = tokens.len();
+        tokens.extend(
+            dm_ids
+                .iter()
+                .map(|id| self.sealer().read_token(id))
+                .filter(|token| known.insert(*token)),
+        );
+        if tokens.len() == before {
+            return Ok(());
+        }
+        let newest = &tokens[tokens.len().saturating_sub(MAX_READ_DMS)..];
+        let sealed = self.sealer().seal(
+            Part::ReadDms,
+            META_NAME,
+            READ_DMS_KEY,
+            newest.as_flattened(),
+        )?;
+        self.write(&mut state, |txn| put(txn, META, READ_DMS_KEY, &sealed))
+    }
+
+    /// Digests of the DMs marked as read, oldest first.
+    fn load_read_tokens(&self) -> Result<Vec<[u8; 32]>, VaultError> {
+        let meta = self
+            .begin_read()?
+            .open_table(META)
+            .map_err(VaultError::storage)?;
+        let Some(sealed) = meta.get(READ_DMS_KEY).map_err(VaultError::storage)? else {
+            return Ok(Vec::new());
+        };
+        let tokens =
+            self.sealer()
+                .unseal(Part::ReadDms, META_NAME, READ_DMS_KEY, sealed.value())?;
+        let mut r = Reader::new(&tokens);
+        let tokens = (0..tokens.len() / 32)
+            .map(|_| r.array())
+            .collect::<Result<_, _>>()?;
+        r.finish()?;
+        Ok(tokens)
+    }
+
     // ── Internals ───────────────────────────────────────────────────────────────
 
     pub(crate) fn sealer(&self) -> &Sealer {
@@ -604,7 +673,12 @@ fn check_revision(current: u64, expected: u64) -> Result<(), VaultError> {
     }
 }
 
-fn put(txn: &WriteTransaction, table: Table, key: &[u8], value: &[u8]) -> Result<(), VaultError> {
+pub(crate) fn put(
+    txn: &WriteTransaction,
+    table: Table,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), VaultError> {
     let mut table = txn.open_table(table).map_err(VaultError::storage)?;
     table.insert(key, value).map_err(VaultError::storage)?;
     Ok(())

@@ -1,7 +1,7 @@
 use ed25519_dalek::SigningKey;
 use fae_gate::{
-    gate_envelope, AuditLog, EnvelopeKind, GateError, PeerEnvelope, PinnedKeys, ReplayStore,
-    ReplayVerdict,
+    gate_envelope, AuditLog, Delivery, EnvelopeKind, GateError, PeerEnvelope, PinnedKeys,
+    ReplayStore, ReplayVerdict,
 };
 use fae_membrane::{
     AgentId, Label, OwnerInputCap, OwnerText, Recipient, RecipientSet, UntrustedText,
@@ -430,9 +430,9 @@ fn tampered_or_missing_rows_fail_the_open() {
         let (fx, vault) = Fixture::new();
         let a = add(&vault, DataTier::T2Private, "notes", owner("one"), 1);
         let b = add(&vault, DataTier::T2Private, "notes", owner("two"), 1);
-        let _ = vault
+        vault
             .replay_store()
-            .check_and_insert(&AgentId::from_bytes([1; 32]), "env")
+            .record(&AgentId::from_bytes([1; 32]), "env")
             .unwrap();
         drop(vault);
         fx.tamper(|txn| change(txn, &a, &b));
@@ -492,16 +492,20 @@ fn no_plaintext_reaches_the_disk() {
     vault
         .mark_edit_submitted(&edit, "logical-marker", 2)
         .unwrap();
-    let _ = vault
+    vault
         .replay_store()
-        .check_and_insert(&agent, "envelope-marker")
+        .record(&agent, "envelope-marker")
         .unwrap();
+    let dm = *b"dm-marker-0123456789-abcdefghijk";
+    vault.mark_dms_read(&[dm]).unwrap();
     drop(vault);
 
     let raw = std::fs::read(fx.path()).unwrap();
     let hex = agent.to_hex();
+    let dm_hex = AgentId::from_bytes(dm).to_hex();
     for needle in [
         b"marker".as_slice(),
+        dm_hex.as_bytes(),
         agent.as_bytes(),
         hex.as_bytes(),
         key().as_bytes(),
@@ -518,9 +522,13 @@ fn replay_entries_persist_and_quotas_refuse_without_evicting() {
     let a = AgentId::from_bytes([1; 32]);
     let b = AgentId::from_bytes([2; 32]);
     let store = vault.replay_store();
-    assert_eq!(store.check_and_insert(&a, "1"), Ok(ReplayVerdict::Fresh));
-    assert_eq!(store.check_and_insert(&a, "1"), Ok(ReplayVerdict::Replayed));
-    assert_eq!(store.check_and_insert(&b, "1"), Ok(ReplayVerdict::Fresh));
+    for _ in 0..2 {
+        assert_eq!(store.check(&a, "1"), Ok(ReplayVerdict::Fresh), "read-only");
+    }
+    assert_eq!(store.record(&a, "1"), Ok(()));
+    assert_eq!(store.check(&a, "1"), Ok(ReplayVerdict::Replayed));
+    assert_eq!(store.check(&b, "1"), Ok(ReplayVerdict::Fresh));
+    assert_eq!(store.record(&b, "1"), Ok(()));
     drop((store, vault));
 
     let vault = fx.open().unwrap();
@@ -530,22 +538,66 @@ fn replay_entries_persist_and_quotas_refuse_without_evicting() {
         state.replay.max_total = 4;
     }
     let store = vault.replay_store();
-    let full = Err(GateError::ReplayStoreFull);
-    assert_eq!(store.check_and_insert(&a, "1"), Ok(ReplayVerdict::Replayed));
-    assert_eq!(store.check_and_insert(&a, "2"), Ok(ReplayVerdict::Fresh));
+    let full = GateError::ReplayStoreFull;
+    // Recording again is free.
+    assert_eq!(store.record(&a, "1"), Ok(()));
+    assert_eq!(store.record(&a, "2"), Ok(()));
     // `a` hit its own quota; counts from before the reopen are included.
-    assert_eq!(store.check_and_insert(&a, "3"), full);
-    assert_eq!(store.check_and_insert(&b, "2"), Ok(ReplayVerdict::Fresh));
+    assert_eq!(store.check(&a, "3"), Err(full.clone()));
+    assert_eq!(store.record(&a, "3"), Err(full.clone()));
+    assert_eq!(store.record(&b, "2"), Ok(()));
     // Now the total is reached too.
     let c = AgentId::from_bytes([3; 32]);
-    assert_eq!(store.check_and_insert(&c, "1"), full);
-    // Nothing was evicted.
+    assert_eq!(store.check(&c, "1"), Err(full));
+    // Nothing was evicted, and what is known can still be confirmed.
     for (sender, id) in [(&a, "1"), (&a, "2"), (&b, "1"), (&b, "2")] {
-        assert_eq!(
-            store.check_and_insert(sender, id),
-            Ok(ReplayVerdict::Replayed)
-        );
+        assert_eq!(store.check(sender, id), Ok(ReplayVerdict::Replayed));
+        assert_eq!(store.record(sender, id), Ok(()));
     }
+}
+
+#[test]
+fn read_dms_survive_reopen_are_capped_and_optional() {
+    let id = |i: usize| -> [u8; 32] {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        id
+    };
+    let (fx, vault) = Fixture::new();
+    assert!(vault.read_dms(&[id(0)]).unwrap().is_empty());
+    vault.mark_dms_read(&[id(0), id(1), id(0)]).unwrap();
+    drop(vault);
+
+    let vault = fx.open().unwrap();
+    let read = vault.read_dms(&[id(1), id(2), id(0)]).unwrap();
+    assert_eq!(read, HashSet::from([id(0), id(1)]));
+    assert_eq!(vault.load_read_tokens().unwrap().len(), 2);
+
+    // The oldest go first. Marking one again does not write or reorder anything.
+    let more: Vec<_> = (2..=MAX_READ_DMS).map(id).collect();
+    vault.mark_dms_read(&more).unwrap();
+    vault.mark_dms_read(&more[..5]).unwrap();
+    assert_eq!(vault.load_read_tokens().unwrap().len(), MAX_READ_DMS);
+    assert_eq!(
+        vault.read_dms(&[id(0), id(1), id(MAX_READ_DMS)]).unwrap(),
+        HashSet::from([id(1), id(MAX_READ_DMS)])
+    );
+    drop(vault);
+
+    // Damage neither blocks the vault nor passes for a list, and the next mark repairs it.
+    fx.tamper(|txn| put(txn, META, READ_DMS_KEY, b"junk").unwrap());
+    let vault = fx.open().unwrap();
+    assert!(vault.read_dms(&[id(1)]).is_err());
+    vault.mark_dms_read(&[id(7)]).unwrap();
+    assert_eq!(
+        vault.read_dms(&[id(1), id(7)]).unwrap(),
+        HashSet::from([id(7)])
+    );
+    drop(vault);
+
+    // Versions that do not know a `meta` key ignore it, as this one ignores others.
+    fx.tamper(|txn| put(txn, META, b"from_the_future", b"anything").unwrap());
+    assert!(fx.open().is_ok());
 }
 
 #[test]
@@ -573,23 +625,50 @@ fn gate_envelope_rejects_a_replay_after_reopen() {
 
     let audit = audit_for(&vault);
     let forged = raw(&SigningKey::from_bytes(&[1; 32]), "env-2");
-    assert!(gate_envelope(&forged, &sender, &keys, &audit).is_err());
-    assert!(gate_envelope(&raw(&signer, "env-1"), &sender, &keys, &audit).is_ok());
+    assert!(gate_envelope(&forged, &sender, &keys, &audit, Delivery::New).is_err());
+    assert!(gate_envelope(
+        &raw(&signer, "env-1"),
+        &sender,
+        &keys,
+        &audit,
+        Delivery::New
+    )
+    .is_ok());
+    audit.confirm_envelopes_shown().unwrap();
     drop((audit, vault));
 
     let vault = fx.open().unwrap();
     let audit = audit_for(&vault);
     assert!(matches!(
-        gate_envelope(&raw(&signer, "env-1"), &sender, &keys, &audit),
+        gate_envelope(
+            &raw(&signer, "env-1"),
+            &sender,
+            &keys,
+            &audit,
+            Delivery::New
+        ),
         Err(GateError::ReplayedEnvelope)
     ));
     // The forgery did not burn its id.
-    assert!(gate_envelope(&raw(&signer, "env-2"), &sender, &keys, &audit).is_ok());
+    assert!(gate_envelope(
+        &raw(&signer, "env-2"),
+        &sender,
+        &keys,
+        &audit,
+        Delivery::New
+    )
+    .is_ok());
 
     // A store that can no longer promise durability rejects.
     vault.lock().unwrap().poisoned = true;
     assert!(matches!(
-        gate_envelope(&raw(&signer, "env-3"), &sender, &keys, &audit),
+        gate_envelope(
+            &raw(&signer, "env-3"),
+            &sender,
+            &keys,
+            &audit,
+            Delivery::New
+        ),
         Err(GateError::ReplayStoreFailed(_))
     ));
 }

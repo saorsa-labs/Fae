@@ -1,5 +1,5 @@
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -529,6 +529,8 @@ impl AuditSink for InMemoryAuditSink {
 pub struct AuditLog {
     sink: Mutex<Box<dyn AuditSink>>,
     replay: Box<dyn ReplayStore>,
+    /// Envelopes accepted by this process that are not in `replay` yet.
+    unconfirmed: Mutex<BTreeSet<(AgentId, String)>>,
 }
 
 impl AuditLog {
@@ -537,6 +539,7 @@ impl AuditLog {
         Self {
             sink: Mutex::new(sink),
             replay: Box::new(InMemoryReplayStore::default()),
+            unconfirmed: Mutex::default(),
         }
     }
 
@@ -579,12 +582,54 @@ impl AuditLog {
         guard.append_line(&serialized)
     }
 
-    pub(crate) fn check_and_record_envelope_replay(
+    /// Check an envelope id and, if it is fresh, reserve it, so that this process accepts
+    /// it at most once however long recording takes.
+    pub(crate) fn reserve_envelope(
         &self,
         sender: &AgentId,
         envelope_id: &str,
     ) -> Result<ReplayVerdict, GateError> {
-        self.replay.check_and_insert(sender, envelope_id)
+        let mut unconfirmed = self
+            .unconfirmed
+            .lock()
+            .map_err(|_| GateError::LockPoisoned)?;
+        let key = (*sender, envelope_id.to_owned());
+        if unconfirmed.contains(&key) {
+            return Ok(ReplayVerdict::Replayed);
+        }
+        let verdict = self.replay.check(sender, envelope_id)?;
+        if verdict == ReplayVerdict::Fresh {
+            unconfirmed.insert(key);
+        }
+        Ok(verdict)
+    }
+
+    /// Undo [`Self::reserve_envelope`] for an envelope that was not accepted after all.
+    pub(crate) fn release_envelope(&self, sender: &AgentId, envelope_id: &str) {
+        if let Ok(mut unconfirmed) = self.unconfirmed.lock() {
+            unconfirmed.remove(&(*sender, envelope_id.to_owned()));
+        }
+    }
+
+    /// Record every envelope accepted so far as received, which stops it from being
+    /// accepted again after a restart. Call this once they have been shown to the owner.
+    ///
+    /// On an error, the envelopes that could not be recorded stay refused by this process
+    /// and are tried again by the next call, but a later process may accept them again.
+    pub fn confirm_envelopes_shown(&self) -> Result<(), GateError> {
+        let mut unconfirmed = self
+            .unconfirmed
+            .lock()
+            .map_err(|_| GateError::LockPoisoned)?;
+        let mut result = Ok(());
+        unconfirmed.retain(|(sender, id)| match self.replay.record(sender, id) {
+            Ok(()) => false,
+            Err(e) => {
+                result = Err(e);
+                true
+            }
+        });
+        result
     }
 
     /// Reconcile a JSONL audit log into per-`logical_id` outcomes (fail-closed).

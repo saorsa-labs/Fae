@@ -13,7 +13,7 @@ pub mod runtime;
 
 pub use peers_file::Peers;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,8 +23,8 @@ use fae_butler::{
     ClarifyReason, EscalationReason, TurnVerdict,
 };
 use fae_gate::{
-    Action, Effect, EnvelopeKind, Gate, GateError, IntentState, LocalWriteOp, Origin, Outcome,
-    PendingId, Reconciliation, TailRepair, Taint,
+    AcceptedEnvelope, Action, Delivery, Effect, EnvelopeKind, Gate, GateError, IntentState,
+    LocalWriteOp, Origin, Outcome, PendingId, Reconciliation, TailRepair, Taint,
 };
 use fae_io_v1::{
     encode_output_line, parse_input_line, read_bounded_line, AskId, BoundedText, Choice, Input,
@@ -36,8 +36,7 @@ use fae_membrane::{
 };
 use fae_vault::{LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault};
 use fae_x0x::{
-    InboundBody, InboundDm, LoopbackAddr, SealedEnvelope, SendOutcome, X0xClient, X0xError,
-    X0xTransport,
+    InboundBody, InboundDm, LoopbackAddr, SendOutcome, X0xClient, X0xError, X0xTransport,
 };
 
 /// Maximum stored direct messages replayed by one `/inbox` command.
@@ -62,7 +61,7 @@ const STARTUP_UNKNOWN_LIMIT: usize = 10;
 /// Most lines shown in one brief, not counting alerts further down.
 const BRIEF_LIMIT: usize = 5;
 
-/// Most recent text DMs considered for one brief.
+/// Most recent unread text DMs considered for one brief.
 const BRIEF_DM_LIMIT: usize = 20;
 
 /// Command summary shown to the owner.
@@ -283,6 +282,11 @@ pub struct Session<T: X0xTransport> {
     /// Authorised sends by `logical_id`, from the audit log and from this session.
     sends: BTreeMap<String, IntentState>,
     tail: TailRepair,
+    /// Ids of the DMs shown by `/inbox` in this session. The vault, if there is one, also
+    /// knows those of earlier sessions.
+    read: HashSet<[u8; 32]>,
+    /// DMs in outputs that the caller has not confirmed as written out yet.
+    shown: Option<Vec<[u8; 32]>>,
     stopped: bool,
 }
 
@@ -300,6 +304,8 @@ impl<T: X0xTransport> Session<T> {
             butler: None,
             sends: BTreeMap::new(),
             tail: TailRepair::None,
+            read: HashSet::new(),
+            shown: None,
             stopped: false,
         }
     }
@@ -375,6 +381,8 @@ impl<T: X0xTransport> Session<T> {
     }
 
     /// Process a single `fae-io-v1` `Input` frame and return the resulting `Output` frames.
+    ///
+    /// Call [`Self::confirm_shown`] once they are written out.
     pub fn handle_input(&mut self, input: Input) -> Vec<Output> {
         if self.stopped {
             return vec![Output::Status {
@@ -501,7 +509,53 @@ impl<T: X0xTransport> Session<T> {
             .and_then(|mut s| s.collect_bounded(INBOX_LIMIT, INBOX_DEADLINE))
     }
 
-    fn handle_inbox_command(&self) -> Vec<Output> {
+    /// Which of `dms` the owner has been shown before, and a notice if the vault could not
+    /// tell. A DM without an id never counts as read.
+    fn read_among(&self, dms: &[InboundDm]) -> (HashSet<[u8; 32]>, Option<String>) {
+        let ids: Vec<[u8; 32]> = dms.iter().filter_map(|dm| dm.msg_id).collect();
+        let mut read = self.read.clone();
+        let mut problem = None;
+        if let Some(vault) = &self.vault {
+            match vault.read_dms(&ids) {
+                Ok(stored) => read.extend(stored),
+                Err(e) => {
+                    problem = Some(format!(
+                        "Could not load which messages were read, so earlier ones count as unread: {}",
+                        escaped(&e)
+                    ));
+                }
+            }
+        }
+        (read, problem)
+    }
+
+    /// Record that everything in earlier outputs has reached the owner. Call this only
+    /// after writing them out and flushing. Returns warnings to show.
+    ///
+    /// Until then nothing counts as received or read, so a crash can make `/inbox` repeat
+    /// a message but never lose one.
+    pub fn confirm_shown(&mut self) -> Vec<Output> {
+        let Some(dms) = self.shown.take() else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        if let Err(e) = self.gate.audit().confirm_envelopes_shown() {
+            warnings.push(reply_truncated(&format!(
+                "Warning: could not record that envelopes were received, so they may be shown again after a restart: {}",
+                escaped(&e)
+            )));
+        }
+        if let Some(Err(e)) = self.vault.as_ref().map(|vault| vault.mark_dms_read(&dms)) {
+            warnings.push(reply_truncated(&format!(
+                "Warning: could not record which messages were read, so they may count as unread after a restart: {}",
+                escaped(&e)
+            )));
+        }
+        self.read.extend(dms);
+        warnings
+    }
+
+    fn handle_inbox_command(&mut self) -> Vec<Output> {
         let dms = match self.fetch_inbox() {
             Ok(dms) => dms,
             Err(e) => return vec![reply_truncated(&format!("Inbox error: {}", escaped(&e)))],
@@ -509,8 +563,10 @@ impl<T: X0xTransport> Session<T> {
         if dms.is_empty() {
             return vec![reply_truncated("Inbox is empty.")];
         }
-        let mut out = Vec::new();
+        let (read, problem) = self.read_among(&dms);
+        let mut out: Vec<Output> = problem.iter().map(|p| reply_truncated(p)).collect();
         let mut lines: Vec<String> = Vec::new();
+        let mut shown = Vec::new();
         for dm in dms {
             match dm.body {
                 InboundBody::Text(text) => lines.push(format!(
@@ -519,49 +575,35 @@ impl<T: X0xTransport> Session<T> {
                     text.redacted_preview(256)
                 )),
                 InboundBody::Envelope(sealed) => {
-                    // Own frames, so that truncating earlier lines cannot hide it.
-                    if !lines.is_empty() {
-                        out.push(reply_truncated(&std::mem::take(&mut lines).join("\n")));
+                    out.extend(reply_lines(&std::mem::take(&mut lines)));
+                    let delivery = match dm.msg_id {
+                        Some(id) if read.contains(&id) => Delivery::Reread,
+                        _ => Delivery::New,
+                    };
+                    let opened =
+                        sealed.open(&dm.sender, &self.peers.keys, self.gate.audit(), delivery);
+                    out.extend(envelope_replies(&dm.sender, &opened));
+                    // Fae's own trouble, not a verdict on the envelope, so it stays unread. A
+                    // full replay store is final: no entry is ever evicted.
+                    if let Err(
+                        GateError::AuditIo(_)
+                        | GateError::ReplayStoreFailed(_)
+                        | GateError::LockPoisoned,
+                    ) = opened
+                    {
+                        continue;
                     }
-                    out.extend(self.open_envelope(&dm.sender, sealed));
                 }
             }
+            shown.extend(dm.msg_id);
         }
-        if !lines.is_empty() {
-            out.push(reply_truncated(&lines.join("\n")));
-        }
+        out.extend(reply_lines(&lines));
+        self.shown.get_or_insert_default().extend(shown);
         out
     }
 
-    /// Pass one signed envelope through the gate. `sender` is who `x0xd` verified as the
-    /// sender of the DM, never what the envelope claims.
-    fn open_envelope(&self, sender: &AgentId, sealed: SealedEnvelope) -> Vec<Output> {
-        match sealed.open(sender, &self.peers.keys, self.gate.audit()) {
-            Ok(env) => {
-                let id = escape_for_display(env.envelope_id());
-                // The gate will not open it twice, so show all of it now.
-                reply_in_frames(
-                    &format!(
-                        "[untrusted peer {sender}, signed envelope {id}, {}]: ",
-                        kind_label(env.kind())
-                    ),
-                    &format!("[untrusted peer {sender}, signed envelope {id}, continued]: "),
-                    &env.text().redacted_preview(usize::MAX),
-                )
-            }
-            // `/inbox` re-reads recent DMs, so this is the normal second sight of one.
-            Err(GateError::ReplayedEnvelope) => vec![reply_truncated(&format!(
-                "[envelope from {sender} was already received; not shown again]"
-            ))],
-            Err(e) => vec![reply_truncated(&format!(
-                "[envelope from {sender} rejected: {}]",
-                escaped(&e)
-            ))],
-        }
-    }
-
-    /// Summarise what may need the owner. Envelopes are counted but not opened, because
-    /// opening one uses it up.
+    /// Summarise what may need the owner. Unread DMs are clipped, and envelopes only
+    /// counted, so none of them counts as read afterwards.
     fn brief(&self, origin: &Origin) -> String {
         if let Err(denied) = self.authorise_read(origin) {
             return denied;
@@ -614,7 +656,10 @@ impl<T: X0xTransport> Session<T> {
             }
         }
         match self.fetch_inbox() {
-            Ok(dms) => {
+            Ok(mut dms) => {
+                let (read, problem) = self.read_among(&dms);
+                problems.extend(problem);
+                dms.retain(|dm| dm.msg_id.is_none_or(|id| !read.contains(&id)));
                 let mut sealed = 0;
                 let mut texts = Vec::new();
                 for dm in dms.iter().rev() {
@@ -631,7 +676,7 @@ impl<T: X0xTransport> Session<T> {
                 if sealed > 0 {
                     items.push(BriefItem::local(
                         BriefKind::Message,
-                        &format!("{sealed} recent signed envelope(s); read with /inbox"),
+                        &format!("{sealed} unread signed envelope(s); read with /inbox"),
                     ));
                 }
                 items.extend(texts);
@@ -1118,8 +1163,21 @@ impl<T: X0xTransport> Session<T> {
                 }
             };
 
-            let outputs = self.handle_input(input);
+            let mut outputs = self.handle_input(input);
+            // Hold back `Ready` until what was shown is recorded, so that a client that
+            // sees it knows nothing will be repeated.
+            let ready = outputs.pop_if(|last| {
+                matches!(
+                    last,
+                    Output::Status {
+                        state: State::Ready
+                    }
+                )
+            });
             write_outputs(writer, &outputs)?;
+            let mut rest = self.confirm_shown();
+            rest.extend(ready);
+            write_outputs(writer, &rest)?;
             if self.stopped {
                 return Ok(());
             }
@@ -1157,6 +1215,33 @@ fn clarify_message(reason: ClarifyReason) -> &'static str {
             "That looks like it contains a credential, so I did not process it. Nothing was done."
         }
         ClarifyReason::TooLong => "That is too long for me. Please use a slash command.",
+    }
+}
+
+/// What to show for an envelope that went through the gate. `sender` is who `x0xd`
+/// verified as the sender of the DM, never what the envelope claims.
+fn envelope_replies(sender: &AgentId, opened: &Result<AcceptedEnvelope, GateError>) -> Vec<Output> {
+    match opened {
+        Ok(env) => {
+            let id = escape_for_display(env.envelope_id());
+            // The gate will not open it again, so show all of it now.
+            reply_in_frames(
+                &format!(
+                    "[untrusted peer {sender}, signed envelope {id}, {}]: ",
+                    kind_label(env.kind())
+                ),
+                &format!("[untrusted peer {sender}, signed envelope {id}, continued]: "),
+                &env.text().redacted_preview(usize::MAX),
+            )
+        }
+        // `/inbox` re-reads recent DMs, so this is the normal second sight of one.
+        Err(GateError::ReplayedEnvelope) => vec![reply_truncated(&format!(
+            "[envelope from {sender} was already received; not shown again]"
+        ))],
+        Err(e) => vec![reply_truncated(&format!(
+            "[envelope from {sender} rejected: {}]",
+            escaped(e)
+        ))],
     }
 }
 
@@ -1237,31 +1322,53 @@ fn write_outputs<W: Write>(writer: &mut W, outputs: &[Output]) -> Result<(), Str
     writer.flush().map_err(|e| e.to_string())
 }
 
+/// Most bytes in one reply.
+const MAX_REPLY_BYTES: usize = 4096;
+
 fn reply_truncated(msg: &str) -> Output {
-    if let Ok(text) = BoundedText::<4096>::new(msg) {
+    if let Ok(text) = BoundedText::<MAX_REPLY_BYTES>::new(msg) {
         return Output::Reply { text };
     }
     let mut end = 0;
     for (idx, ch) in msg.char_indices() {
-        if idx + ch.len_utf8() > 4090 {
+        if idx + ch.len_utf8() > MAX_REPLY_BYTES - 6 {
             break;
         }
         end = idx + ch.len_utf8();
     }
     let truncated = format!("{}...", &msg[..end]);
-    let text = BoundedText::<4096>::new(truncated).unwrap_or_else(|_| BoundedText::<4096>::empty());
+    let text = BoundedText::new(truncated).unwrap_or_else(|_| BoundedText::empty());
     Output::Reply { text }
+}
+
+/// Show `lines` over as many replies as it takes, without breaking a line.
+fn reply_lines(lines: &[String]) -> Vec<Output> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    for line in lines {
+        if !text.is_empty() {
+            if text.len() + 1 + line.len() > MAX_REPLY_BYTES {
+                out.push(reply_truncated(&std::mem::take(&mut text)));
+            } else {
+                text.push('\n');
+            }
+        }
+        text.push_str(line);
+    }
+    if !text.is_empty() {
+        out.push(reply_truncated(&text));
+    }
+    out
 }
 
 /// Show all of `body`, over as many replies as it takes. Each reply is labelled, so no
 /// part of untrusted text appears without its origin.
 fn reply_in_frames(first: &str, next: &str, body: &str) -> Vec<Output> {
-    const MAX: usize = 4096;
     let mut out = Vec::new();
     let mut label = first;
     let mut rest = body;
     loop {
-        let mut cut = rest.len().min(MAX.saturating_sub(label.len()));
+        let mut cut = rest.len().min(MAX_REPLY_BYTES.saturating_sub(label.len()));
         while !rest.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -1278,7 +1385,9 @@ fn reply_in_frames(first: &str, next: &str, body: &str) -> Vec<Output> {
 mod tests {
     use std::io::Cursor;
 
-    use fae_gate::{AuditLog, Gate, InMemoryAuditHandle, ManualClock};
+    use fae_gate::{
+        AuditLog, Gate, InMemoryAuditHandle, ManualClock, ReplayStore as _, ReplayVerdict,
+    };
     use fae_membrane::{AgentId, UntrustedText};
     use fae_vault::VaultKey;
     use fae_x0x::{MockTransport, X0xClient, X0xError};
@@ -1489,6 +1598,145 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert!(lines.iter().all(|l| l.contains("local_write_")));
         assert!(!lines.iter().any(|l| l.contains("tea")));
+    }
+
+    /// Stored before the scanner could tell, so filed as an ordinary note.
+    #[test]
+    fn a_misfiled_credential_stays_hidden() {
+        let dir = TempDir::new("misfiled");
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let (session, _) = new_mock_session();
+        let mut session = session.with_vault(Some(vault.clone()));
+        for (text, kind) in [
+            ("tea: my password\u{1}is hunter2", RecordKind::Memory),
+            (
+                "tea: my password\u{1}is hunter2",
+                RecordKind::OpenLoop(fae_vault::LoopStatus::Open),
+            ),
+            ("buy tea", RecordKind::OpenLoop(fae_vault::LoopStatus::Open)),
+        ] {
+            vault
+                .insert_record(NewRecord {
+                    id: RecordId::random().expect("id"),
+                    kind,
+                    label: Label {
+                        tier: DataTier::T2Private,
+                        compartment: notes_compartment().expect("valid"),
+                    },
+                    text: NewText::Owner(session.input_cap.admit(text.to_owned())),
+                    now_ms: 1,
+                })
+                .expect("insert");
+        }
+        let origin = Origin::OwnerTyped;
+        for (reply, hidden) in [
+            (reply_text(&say(&mut session, "/recall tea")), 2),
+            (reply_text(&say(&mut session, "/brief")), 1),
+            (session.open_loops(&origin), 1),
+        ] {
+            assert!(!reply.contains("hunter2"), "{reply}");
+            assert_eq!(reply.matches("(hidden: ").count(), hidden, "{reply}");
+            assert!(reply.contains("buy tea"), "{reply}");
+        }
+    }
+
+    /// One text DM and one signed envelope, both with ids, and the peers to open it.
+    fn inbox_with_an_envelope(transport: &MockTransport) -> Peers {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine as _;
+        let sender = AgentId::from_bytes([8; 32]);
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let envelope = fae_gate::PeerEnvelope::sign(
+            &signer,
+            "env-1".to_owned(),
+            sender,
+            EnvelopeKind::DirectMessage,
+            "sealed hi".to_owned(),
+        );
+        let mut payload = fae_x0x::ENVELOPE_DM_PREFIX.to_vec();
+        payload.extend(serde_json::to_vec(&envelope).expect("json"));
+        let frames = [b"plain hi".to_vec(), payload].map(|payload| {
+            format!(
+                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\",\"msg_id\":\"{:064x}\"}}\n\n",
+                BASE64.encode(&payload),
+                payload.len()
+            )
+        });
+        transport.set_sse_payload(frames.concat());
+        let mut peers = Peers::default();
+        peers.keys.insert(sender, signer.verifying_key());
+        peers
+    }
+
+    #[test]
+    fn without_a_vault_read_messages_are_known_for_the_session() {
+        let (session, transport) = new_mock_session();
+        let mut session = session.with_peers(inbox_with_an_envelope(&transport));
+        let unread = reply_text(&say(&mut session, "/brief"));
+        assert!(unread.contains("plain hi"), "{unread}");
+        assert!(unread.contains("1 unread signed envelope(s)"), "{unread}");
+        let inbox = reply_text(&say(&mut session, "/inbox"));
+        assert!(inbox.contains("sealed hi"), "{inbox}");
+        // Not read until the caller says that it was written out.
+        assert_eq!(reply_text(&say(&mut session, "/brief")), unread);
+        assert_eq!(session.confirm_shown(), []);
+        assert_eq!(
+            reply_text(&say(&mut session, "/brief")),
+            "Nothing needs your attention."
+        );
+    }
+
+    #[test]
+    fn nothing_counts_as_received_unless_all_of_it_was_written_out() {
+        /// Takes `room` bytes, then fails like a closed pipe.
+        struct Closing {
+            room: usize,
+        }
+        impl Write for Closing {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.room == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let n = buf.len().min(self.room);
+                self.room -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = TempDir::new("closed-pipe");
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let run = |room: usize| {
+            let audit = AuditLog::in_memory()
+                .0
+                .with_replay_store(Box::new(vault.replay_store()));
+            let gate = Gate::open(audit, Box::new(ManualClock::new(1, 0))).expect("gate");
+            let transport = MockTransport::new();
+            let peers = inbox_with_an_envelope(&transport);
+            let cap = OwnerInputCap::from_local_stdin(&std::io::stdin().lock());
+            let mut session = Session::new(gate, X0xClient::new(transport.clone()), cap)
+                .with_vault(Some(vault.clone()))
+                .with_peers(peers);
+            let input = r#"{"type":"say","via":"typed","text":"/inbox"}"#;
+            let result = session.run_jsonl(&mut Cursor::new(input), &mut Closing { room });
+            let dms = session.fetch_inbox().expect("inbox");
+            let ids: Vec<_> = dms.iter().filter_map(|dm| dm.msg_id).collect();
+            assert_eq!(ids.len(), 2);
+            let verdict = vault
+                .replay_store()
+                .check(&AgentId::from_bytes([8; 32]), "env-1")
+                .expect("check");
+            let read = vault.read_dms(&ids).expect("read state").len();
+            (result.is_ok(), verdict, read)
+        };
+        // Up to the last byte before `Ready`.
+        for room in [60, 200, 330] {
+            assert_eq!(run(room), (false, ReplayVerdict::Fresh, 0), "{room}");
+        }
+        assert_eq!(run(usize::MAX), (true, ReplayVerdict::Replayed, 2));
     }
 
     #[test]
@@ -1793,46 +2041,5 @@ mod tests {
             .iter()
             .any(|o| matches!(o, Output::Reply { text } if text.as_str().contains("Denied"))));
         assert!(transport.recorded_calls().is_empty());
-    }
-
-    /// Stored before the scanner could tell, so filed as an ordinary note.
-    #[test]
-    fn a_misfiled_credential_stays_hidden() {
-        let dir = TempDir::new("misfiled");
-        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
-        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
-        let (session, _) = new_mock_session();
-        let mut session = session.with_vault(Some(vault.clone()));
-        for (text, kind) in [
-            ("tea: my password\u{1}is hunter2", RecordKind::Memory),
-            (
-                "tea: my password\u{1}is hunter2",
-                RecordKind::OpenLoop(fae_vault::LoopStatus::Open),
-            ),
-            ("buy tea", RecordKind::OpenLoop(fae_vault::LoopStatus::Open)),
-        ] {
-            vault
-                .insert_record(NewRecord {
-                    id: RecordId::random().expect("id"),
-                    kind,
-                    label: Label {
-                        tier: DataTier::T2Private,
-                        compartment: notes_compartment().expect("valid"),
-                    },
-                    text: NewText::Owner(session.input_cap.admit(text.to_owned())),
-                    now_ms: 1,
-                })
-                .expect("insert");
-        }
-        let origin = Origin::OwnerTyped;
-        for (reply, hidden) in [
-            (reply_text(&say(&mut session, "/recall tea")), 2),
-            (reply_text(&say(&mut session, "/brief")), 1),
-            (session.open_loops(&origin), 1),
-        ] {
-            assert!(!reply.contains("hunter2"), "{reply}");
-            assert_eq!(reply.matches("(hidden: ").count(), hidden, "{reply}");
-            assert!(reply.contains("buy tea"), "{reply}");
-        }
     }
 }
