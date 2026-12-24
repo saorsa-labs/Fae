@@ -1,0 +1,42 @@
+/// The optional `--log`: one JSON object per line. Never message text, only kinds, sizes and states.
+namespace fae_ui
+
+/// One JSON object being written. `LogLine.new` names the event; `LogLine.finish` closes it.
+pub struct LogLine { priv out: str }
+
+pub fn LogLine.new(event: str) -> LogLine {
+    let out = r#"{"event":"#
+    out.push(std.json.encode(event))
+    LogLine { out }
+}
+
+priv fn push_key(mut l: LogLine, key: str) {
+    l.out.push(",")
+    l.out.push(std.json.encode(key))
+    l.out.push(":")
+}
+
+pub fn LogLine.num(mut l: LogLine, key: str, n: u64) {
+    push_key(mut l, key)
+    std.text.push_u64(mut l.out, n)
+}
+
+pub fn LogLine.flag(mut l: LogLine, key: str, on: bool) {
+    push_key(mut l, key)
+    l.out.push(if on { "true" } else { "false" })
+}
+
+pub fn LogLine.text(mut l: LogLine, key: str, s: str) {
+    push_key(mut l, key)
+    l.out.push(std.json.encode(s))
+}
+
+pub fn LogLine.finish(move l: LogLine) -> str {
+    l.out.push("}")
+    l.out.clone()
+}
+
+pub fn write_log(move l: LogLine) needs { Native } {
+    let line = LogLine.finish(move l)
+    Native.log_line(std.bytes.of_str(line).view_of())
+}

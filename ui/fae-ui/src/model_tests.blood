@@ -1,0 +1,421 @@
+namespace fae_ui.model_tests
+
+priv fn go(mut m: fae_ui.Model, move msg: fae_ui.Msg) {
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.update(mut m, move msg, mut cmds)
+}
+
+priv fn hear(mut m: fae_ui.Model, move f: fae_ui.Frame) {
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.receive(mut m, move f, mut cmds)
+}
+
+/// A model whose `fae` has started and gone quiet.
+priv fn up() -> fae_ui.Model {
+    let m = fae_ui.Model {}
+    fae_ui.connected(mut m)
+    hear(mut m, .Status { state: .Ready })
+    hear(mut m, .Status { state: .Ready })
+    m.outbox = []
+    m
+}
+
+/// What a decision sends: the decision, and the `hello` that marks its end.
+priv fn decision(id: str, choice: fae_ui.Choice) -> Vec<str> {
+    [fae_ui.encode_decide(id, choice, "sha-$id"), fae_ui.encode_hello()]
+}
+
+priv fn prompt(mut m: fae_ui.Model, text: str) {
+    go(mut m, .BarEdited { text: text.clone() })
+    go(mut m, .BarEnter)
+}
+
+priv fn ask(id: str) -> fae_ui.Frame { .Ask { ask_id: id.clone(), shown: "Send DM: $id", shown_sha256: "sha-$id" } }
+
+/// A Stage for card `a`, focused, not yet timed.
+priv fn staged() -> fae_ui.Model {
+    let m = up()
+    hear(mut m, ask("a"))
+    go(mut m, .GlyphClick)
+    go(mut m, .Focus { on: true })
+    m
+}
+
+priv fn armed() -> fae_ui.Model {
+    let m = staged()
+    let gen = m.gen
+    go(mut m, .StageShown { gen })
+    go(mut m, .DwellDone { gen })
+    m
+}
+
+test "nothing approves before the dwell ends" {
+    let m = staged()
+    go(mut m, .StageEnter)
+    go(mut m, .Approve)
+    let gen = m.gen
+    go(mut m, .StageShown { gen })
+    assert m.arm == fae_ui.Arm.Dwelling
+    go(mut m, .StageEnter)
+    go(mut m, .Approve)
+    assert m.outbox.is_empty()
+    assert m.blocked == 4
+    assert m.face == fae_ui.Face.Stage
+}
+
+test "losing focus restarts the dwell, and the old timer cannot arm" {
+    let m = staged()
+    let old = m.gen
+    go(mut m, .StageShown { gen: old })
+    go(mut m, .Focus { on: false })
+    go(mut m, .DwellDone { gen: old })
+    assert !m.is_armed()
+    go(mut m, .Focus { on: true })
+    go(mut m, .DwellDone { gen: old })
+    assert !m.is_armed()
+    assert m.wants_dwell()
+}
+
+test "blur disarms an armed Stage" {
+    let m = armed()
+    go(mut m, .Focus { on: false })
+    go(mut m, .Approve)
+    assert m.outbox.is_empty()
+}
+
+test "the dwell needs focus and the presented card" {
+    let m = up()
+    hear(mut m, ask("a"))
+    go(mut m, .GlyphClick)
+    assert !m.wants_dwell()
+    go(mut m, .StageShown { gen: m.gen })
+    assert m.arm == fae_ui.Arm.Cold
+    go(mut m, .Focus { on: true })
+    go(mut m, .StageShown { gen: m.gen - 1 })
+    assert m.arm == fae_ui.Arm.Cold
+}
+
+test "Esc parks: nothing is sent, the glyph still asks, the hotkey opens the Bar and a click reopens" {
+    let m = armed()
+    go(mut m, .Dismiss)
+    assert m.outbox.is_empty()
+    assert m.face == fae_ui.Face.Hidden
+    assert m.glyph() == fae_ui.Glyph.Attention
+    go(mut m, .Hotkey)
+    assert m.face == fae_ui.Face.Bar
+    go(mut m, .Hotkey)
+    go(mut m, .GlyphClick)
+    assert m.face == fae_ui.Face.Stage
+    assert !m.is_armed()
+}
+
+test "typing no declines at once; any other text blocks approval" {
+    let m = staged()
+    go(mut m, .StageEdited { text: " no " })
+    go(mut m, .StageEnter)
+    assert m.outbox == decision("a", .Decline)
+
+    let n = armed()
+    go(mut n, .StageEdited { text: "not sure" })
+    go(mut n, .StageEnter)
+    assert n.outbox.is_empty()
+    assert n.blocked == 1
+}
+
+test "the Decline button works while dwelling" {
+    let m = staged()
+    go(mut m, .Decline)
+    assert m.outbox == decision("a", .Decline)
+}
+
+test "an ask opens the Stage only for the Bar's own unanswered request" {
+    let m = up()
+    hear(mut m, ask("a"))
+    assert m.face == fae_ui.Face.Hidden
+    go(mut m, .Dismiss)
+
+    let n = up()
+    go(mut n, .Hotkey)
+    hear(mut n, ask("a"))
+    assert n.face == fae_ui.Face.Bar
+    go(mut n, .BarEdited { text: "/send x hi" })
+    go(mut n, .BarEnter)
+    assert n.outbox == [fae_ui.encode_say("/send x hi")]
+    hear(mut n, ask("b"))
+    assert n.face == fae_ui.Face.Stage
+    assert n.current == "b"
+}
+
+test "a repeated ask for the card on screen replaces its text and starts the dwell again" {
+    let m = armed()
+    hear(mut m, .Ask { ask_id: "a", shown: "Send DM: something else", shown_sha256: "sha-2" })
+    assert !m.is_armed()
+    go(mut m, .StageEnter)
+    assert m.outbox.is_empty()
+    assert m.cards.len() == 1
+}
+
+test "another card arriving does not change the one being read" {
+    let m = armed()
+    hear(mut m, ask("b"))
+    assert m.current == "a"
+    assert m.is_armed()
+}
+
+test "Return in an empty Bar opens a waiting card, else does nothing" {
+    let m = up()
+    go(mut m, .Hotkey)
+    go(mut m, .BarEnter)
+    assert m.outbox.is_empty()
+    hear(mut m, ask("a"))
+    go(mut m, .BarEnter)
+    assert m.face == fae_ui.Face.Stage
+}
+
+test "arming counts one unlock, and nothing else does" {
+    let m = staged()
+    let gen = m.gen
+    go(mut m, .StageShown { gen })
+    assert m.unlocks == 0
+    go(mut m, .DwellDone { gen: gen - 1 })
+    assert m.unlocks == 0
+    go(mut m, .DwellDone { gen })
+    assert m.unlocks == 1
+    go(mut m, .DwellDone { gen })
+    go(mut m, .Focus { on: true })
+    go(mut m, .StageEdited { text: "n" })
+    assert m.unlocks == 1
+}
+
+test "a Stage that locks again counts again when it re-arms" {
+    let m = armed()
+    go(mut m, .Focus { on: false })
+    assert m.unlocks == 1
+    go(mut m, .Focus { on: true })
+    let gen = m.gen
+    go(mut m, .StageShown { gen })
+    go(mut m, .DwellDone { gen })
+    assert m.unlocks == 2
+}
+
+test "a Stage closed while dwelling never counts" {
+    let m = staged()
+    let gen = m.gen
+    go(mut m, .StageShown { gen })
+    go(mut m, .Dismiss)
+    go(mut m, .DwellDone { gen })
+    assert m.unlocks == 0
+}
+
+test "the glyph shows attention over busy over calm, each with its own shape" {
+    let m = up()
+    assert m.glyph() == fae_ui.Glyph.Calm
+    go(mut m, .Hotkey)
+    prompt(mut m, "/status")
+    assert m.glyph() == fae_ui.Glyph.Busy
+    hear(mut m, ask("a"))
+    assert m.glyph() == fae_ui.Glyph.Attention
+    assert m.glyph_label() == "Fae, approval waiting"
+    hear(mut m, .Retract { ask_id: "a" })
+    assert m.glyph() == fae_ui.Glyph.Busy
+    hear(mut m, .Status { state: .Ready })
+    assert m.glyph() == fae_ui.Glyph.Calm
+    assert fae_ui.Glyph.Calm.raw() == 0
+    assert fae_ui.Glyph.Busy.raw() == 1
+    assert fae_ui.Glyph.Attention.raw() == 2
+}
+
+test "startup notices stay until the first prompt" {
+    let m = fae_ui.Model {}
+    fae_ui.connected(mut m)
+    assert m.outbox == [fae_ui.encode_hello()]
+    hear(mut m, .Status { state: .Ready })
+    hear(mut m, .Reply { text: "one" })
+    hear(mut m, .Reply { text: "two" })
+    assert m.outstanding.len() == 1
+    hear(mut m, .Status { state: .Ready })
+    assert m.outstanding.is_empty()
+    assert m.glyph_label() == "Fae, new reply"
+    go(mut m, .Hotkey)
+    assert m.glyph() == fae_ui.Glyph.Calm
+    go(mut m, .Hotkey)
+    go(mut m, .Hotkey)
+    assert m.replies == ["one", "two"]
+    prompt(mut m, "hi")
+    assert m.replies.is_empty()
+}
+
+test "every reply of a turn is kept, and the turn lasts until ready" {
+    let m = up()
+    go(mut m, .Hotkey)
+    prompt(mut m, "/inbox")
+    hear(mut m, .Status { state: .Thinking })
+    hear(mut m, .Reply { text: "one" })
+    hear(mut m, .Reply { text: "two" })
+    assert m.replies == ["one", "two"]
+    assert m.glyph() == fae_ui.Glyph.Busy
+    hear(mut m, .Status { state: .Ready })
+    assert m.glyph() == fae_ui.Glyph.Calm
+}
+
+test "one request at a time: the next one waits in the field" {
+    let m = up()
+    go(mut m, .Hotkey)
+    prompt(mut m, "one")
+    prompt(mut m, "two")
+    assert m.outbox == [fae_ui.encode_say("one")]
+    assert m.draft == "two"
+    assert !m.notice.is_empty()
+    hear(mut m, .Status { state: .Ready })
+    go(mut m, .BarEnter)
+    assert m.outbox.len() == 2
+    assert m.notice.is_empty()
+}
+
+test "text over 4096 bytes is refused before it is sent, and kept" {
+    let m = up()
+    go(mut m, .Hotkey)
+    prompt(mut m, "é".repeat(2_049))
+    assert m.outbox.is_empty()
+    assert m.notice.contains("4098")
+    assert m.draft.len() == 4_098
+    prompt(mut m, "é".repeat(2_048))
+    assert m.outbox.len() == 1
+}
+
+test "Return approves once armed, only once, and the outcome appears in the Bar above older replies" {
+    let m = armed()
+    m.replies = ["an inbox"]
+    go(mut m, .StageEnter)
+    assert m.outbox == decision("a", .Approve)
+    assert m.face == fae_ui.Face.Bar
+    assert m.approving()
+    go(mut m, .StageEnter)
+    go(mut m, .Approve)
+    go(mut m, .BarEnter)
+    assert m.outbox.len() == 2
+    hear(mut m, .Reply { text: "Sent DM" })
+    assert m.glyph() == fae_ui.Glyph.Busy
+    hear(mut m, .Status { state: .Ready })
+    assert m.alerts == ["Sent DM"]
+    assert m.replies == ["an inbox"]
+    assert m.glyph() == fae_ui.Glyph.Calm
+}
+
+test "an outcome that arrives after the Bar was closed asks for attention" {
+    let m = armed()
+    go(mut m, .StageEnter)
+    go(mut m, .Dismiss)
+    assert m.glyph() == fae_ui.Glyph.Busy
+    hear(mut m, .Reply { text: "DM outcome unknown" })
+    hear(mut m, .Status { state: .Ready })
+    assert m.glyph_label() == "Fae, new reply"
+    go(mut m, .GlyphClick)
+    assert m.face == fae_ui.Face.Bar
+    assert m.alerts == ["DM outcome unknown"]
+    assert m.glyph() == fae_ui.Glyph.Calm
+}
+
+test "deciding during a say ends the two turns in order" {
+    let m = up()
+    go(mut m, .Hotkey)
+    prompt(mut m, "Text Ann that hi")
+    hear(mut m, ask("a"))
+    go(mut m, .Decline)
+    assert m.outstanding == [fae_ui.Request.Say, fae_ui.Request.Decline]
+    hear(mut m, .Reply { text: "of the say" })
+    hear(mut m, .Status { state: .Ready })
+    hear(mut m, .Reply { text: "Declined." })
+    assert m.replies == ["of the say"]
+    assert m.alerts == ["Declined."]
+}
+
+test "retracting the card on screen goes back to the Bar" {
+    let m = armed()
+    hear(mut m, .Retract { ask_id: "a" })
+    assert m.face == fae_ui.Face.Bar
+    go(mut m, .Approve)
+    assert m.outbox.is_empty()
+}
+
+test "a forged ask is declined, reported, and never shown" {
+    let m = up()
+    go(mut m, .Hotkey)
+    prompt(mut m, "hi")
+    m.outbox = []
+    hear(mut m, .Forged { ask_id: "a", shown_sha256: "sha-a" })
+    assert m.face == fae_ui.Face.Bar
+    assert m.cards.is_empty()
+    assert m.outbox == decision("a", .Decline)
+    assert m.alerts[0].contains("checksum")
+}
+
+test "a forged ask for the card on screen takes it down" {
+    let m = armed()
+    hear(mut m, .Forged { ask_id: "a", shown_sha256: "sha-a" })
+    assert m.face == fae_ui.Face.Bar
+    assert m.cards.is_empty()
+}
+
+test "a card is declined, not approved, once fae is about to forget it" {
+    let m = armed()
+    m.now_ms = fae_ui.ASK_TTL_MS - 1
+    let n = armed()
+    n.now_ms = fae_ui.ASK_TTL_MS
+    go(mut m, .StageEnter)
+    go(mut n, .StageEnter)
+    assert m.outbox == decision("a", .Approve)
+    assert n.outbox == decision("a", .Decline)
+    assert n.face == fae_ui.Face.Bar
+    assert n.alerts[0].contains("expired")
+}
+
+test "an expired card does not open, and a fresh one still does" {
+    let m = up()
+    hear(mut m, ask("a"))
+    m.now_ms = fae_ui.ASK_TTL_MS
+    hear(mut m, ask("b"))
+    go(mut m, .GlyphClick)
+    assert m.outbox == decision("a", .Decline)
+    assert m.face == fae_ui.Face.Stage
+    assert m.current == "b"
+}
+
+test "losing fae clears its cards, closes the Stage and says why" {
+    let m = armed()
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.disconnected(mut m, "fae exited.", mut cmds)
+    assert m.face == fae_ui.Face.Bar
+    assert m.cards.is_empty()
+    assert m.outstanding.is_empty()
+    assert m.alerts == ["fae exited."]
+    assert m.glyph_label() == "Fae, disconnected"
+    go(mut m, .Approve)
+    prompt(mut m, "keep me")
+    assert m.outbox.is_empty()
+    assert m.restart
+    fae_ui.connected(mut m)
+    assert !m.restart
+    assert m.draft == "keep me"
+}
+
+test "losing fae during an approval says that the outcome is unknown" {
+    let m = armed()
+    go(mut m, .StageEnter)
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.disconnected(mut m, "fae exited.", mut cmds)
+    assert m.alerts.len() == 2
+    assert m.alerts[0].contains("no known outcome")
+}
+
+test "Open Bar never closes anything, and Quit works from anywhere" {
+    let m = armed()
+    go(mut m, .OpenBar)
+    assert m.face == fae_ui.Face.Stage
+    go(mut m, .Dismiss)
+    go(mut m, .OpenBar)
+    go(mut m, .OpenBar)
+    assert m.face == fae_ui.Face.Bar
+    go(mut m, .Quit)
+    assert m.quit
+}

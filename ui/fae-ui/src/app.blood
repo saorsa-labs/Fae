@@ -1,0 +1,300 @@
+/// The desktop loop: one `Runner`, one non-activating panel, and the `fae` process behind it.
+///
+/// One window, because `Runner` caps its wait at 16 ms when two are live, even hidden ones.
+namespace fae_ui
+
+@derive(Copy, Eq, Show)
+pub enum Win { Panel }
+
+pub const TERMINAL_HINT: str = "Use the terminal surface instead: run `fae`, for example `fae --transport mock`."
+
+/// kVK_ANSI_F.
+const KEY_F: u32 = 3
+const IDLE_WAIT_MS: u64 = 86_400_000
+pub const MS_NS: u64 = 1_000_000
+
+/// Everything one `Runner` turn reads or changes.
+pub struct App {
+    m: Model = Model {}
+    /// The command line that starts `fae`.
+    argv: Vec<str> = []
+    /// `fae`'s stdout and stderr, or -1.
+    out_fd: i32 = -1
+    err_fd: i32 = -1
+    lines: LineBuf = LineBuf.new()
+    stderr_tail: str = ""
+    /// Pages to scroll by, down being positive.
+    pages: i32 = 0
+    /// Unlock announcements posted to the accessibility system.
+    unlocks_said: u64 = 0
+    /// Turns taken and frames drawn.
+    turns: u64 = 0
+    draws: u64 = 0
+    /// When the caller of `run_panel` wants a turn, 0 for never, and whether this turn is that one.
+    tick_due_ns: u64 = 0
+    ticked: bool = false
+}
+
+priv fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(.Panel, if a.m.face is .Stage { "Fae approval" } else { "Fae" }, ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size.new(BAR_W, panel_h(a.m))
+            focus: .NonActivating
+            close: .Hide
+            visible: !(a.m.face is .Hidden)
+        }
+    })
+    // Cmd+W would otherwise hide the panel without telling the model.
+    sh.on_close(.Dismiss)
+    sh.on_change { w => .Focus { on: w.focused } }
+    // Declared until end of file, after which a descriptor would always be ready.
+    if a.out_fd >= 0 { sh.fd(a.out_fd, .ChildReadable) }
+    if a.err_fd >= 0 { sh.fd(a.err_fd, .ChildReadable) }
+    if a.tick_due_ns > 0 { sh.at("tick", a.tick_due_ns, .Tick) }
+}
+
+priv fn refresh_fds(mut a: App) needs { Native } {
+    a.out_fd = Native.child_fd(0)
+    a.err_fd = Native.child_fd(1)
+}
+
+/// Logs that `fae` is gone and tells the model why.
+priv fn lose_child(mut a: App, mut cmds: ui.Cmds<Msg>) needs { Native } {
+    let how = stop_child(false)
+    let l = LogLine.new("child_gone")
+    l.text("how", how)
+    write_log(move l)
+    let said = a.stderr_tail.trim()
+    disconnected(mut a.m, if said.is_empty() { "fae $how." } else { "fae $how. It said: $said" }, mut cmds)
+}
+
+/// Reads what `fae` wrote until its pipes are drained, and applies it.
+priv fn drain_child(mut a: App, mut cmds: ui.Cmds<Msg>) needs { Native } {
+    let buf: [u8; 4096] = [0; 4096]
+    let ended = false
+    loop {
+        let n = Native.child_read(0, mut buf)
+        if n < 0 { break }
+        if n == 0 { ended = true; break }
+        for f in a.lines.feed(buf[0..n.to_u64()]) {
+            let l = LogLine.new("from_fae")
+            l.text("kind", f.kind())
+            if f is .Reply { text } { l.num("bytes", text.len()) }
+            write_log(move l)
+            if f is .Status { state } && state is .Stopped { ended = true }
+            receive(mut a.m, f.clone(), mut cmds)
+        }
+    }
+    loop {
+        let n = Native.child_read(1, mut buf)
+        if n <= 0 { break }
+        keep_tail(mut a.stderr_tail, std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+    }
+    if ended { lose_child(mut a, mut cmds) }
+    refresh_fds(mut a)
+}
+
+priv fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native } {
+    a.m.now_ms = Native.now_ns() / MS_NS
+    if msg is .Page { down } { a.pages += if down { 1 } else { -1 } }
+    if msg is .ChildReadable { drain_child(mut a, mut cmds) }
+    if msg is .Tick {
+        a.tick_due_ns = 0
+        a.ticked = true
+    }
+    update(mut a.m, move msg, mut cmds)
+    // This turn's frame is presented next. Only one that is about to be revealed needs a transaction.
+    Native.sync_presents(if a.m.face is .Hidden { 0 } else { 1 })
+}
+
+/// Delivers `msg` as if the window had sent it.
+pub fn send(mut r: ui.app.Runner<Win, Msg>, mut a: App, move msg: Msg) needs { ui.WindowHost, Native } {
+    let _ = r.send(mut a, .Panel, move msg, { mut a, move msg, mut cmds => on(mut a, move msg, mut cmds) })
+    r.invalidate(.Panel)
+    // `send` runs after this turn's present; do not sleep before the next one.
+    r.wake_now()
+}
+
+/// Starts `fae`, or says in the Bar why it did not.
+priv fn start(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { ui.WindowHost, Native } {
+    a.lines = LineBuf.new()
+    a.stderr_tail = ""
+    connected(mut a.m)
+    if start_child(a.argv) is .Some(why) {
+        let sink = ui.Cmds.new<Msg>()
+        disconnected(mut a.m, why, mut sink)
+    }
+    refresh_fds(mut a)
+    let l = LogLine.new("child_start")
+    l.flag("ok", !a.m.down)
+    l.num("pid", Native.child_pid().to_u64())
+    write_log(move l)
+    r.invalidate(.Panel)
+    r.wake_now()
+}
+
+/// Blood scrolls only under the pointer, so Page Up and Page Down act as a wheel turned over the text.
+priv fn scroll(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { ui.WindowHost } {
+    if a.pages == 0 { return }
+    // Positions and wheel deltas are in sixteenths of a point, and a positive delta moves up.
+    let delta = 0 - a.pages * PAGE_PT * 16
+    a.pages = 0
+    let _ = r.with_window(.Panel) { mut sh =>
+        let _ = sh.post_event(ui.engine.EV_MOVE, 0, BAR_W.to_i32() * 8, 90 * 16)
+        let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, delta)
+    }
+}
+
+/// Writes out what the model wants to tell `fae`.
+priv fn flush(mut a: App) needs { Native } {
+    // Every turn, not only before a line: it has to be cleared as soon as the outcome is in.
+    Native.child_deciding(if a.m.approving() { 1 } else { 0 })
+    let lines = std.mem.take(mut a.m.outbox)
+    for line in lines {
+        let ok = send_line(line)
+        let l = LogLine.new("to_fae")
+        l.num("bytes", line.len())
+        l.flag("ok", ok)
+        write_log(move l)
+        // The shim has killed it, and end of file will say so.
+        if !ok { return }
+    }
+}
+
+/// Asks a screen reader to say `text`. Returns whether it was posted, not whether anything is listening.
+priv fn say(mut r: ui.app.Runner<Win, Msg>, text: str, polite: bool) -> bool needs { ui.WindowHost } {
+    let posted = false
+    let _ = r.with_window(.Panel) { mut sh => { posted = sh.a11y_announce(text, polite) } }
+    posted
+}
+
+/// What the panel tells a screen reader when it appears or its contents are replaced.
+priv fn announce_face(mut r: ui.app.Runner<Win, Msg>, m: Model, face: Face) needs { ui.WindowHost } {
+    match face {
+        .Hidden => {}
+        .Bar => { let _ = say(mut r, "Ask Fae", true) }
+        .Stage => { if m.card() is .Some(card) { let _ = say(mut r, "Fae needs your approval. ${card.shown}", false) } }
+    }
+}
+
+/// Says that Approve has unlocked: once for each time the Stage arms, and never for a redraw.
+priv fn announce_unlock(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { ui.WindowHost } {
+    let .Some(text) = unlock_text(a.m) else { return }
+    if say(mut r, text, false) { a.unlocks_said += 1 }
+}
+
+/// After the first turn, once the hidden panel exists: leave the Dock, take the hotkey, add the Glyph.
+/// Returns what did not work.
+priv fn install(mut r: ui.app.Runner<Win, Msg>, voiceover: bool) -> Vec<str> needs { ui.WindowHost, Native } {
+    let accessory = false
+    let hotkey = false
+    let _ = r.with_window(.Panel) { mut sh =>
+        accessory = sh.set_dock_icon_visible(false)
+        hotkey = sh.register_hotkey(HOTKEY_ID, KEY_F, ui.Mods { cmd: true, opt: true, ctrl: true })
+    }
+    let host = r.window_handle(.Panel)
+    let failed: Vec<str> = []
+    if Native.quit_install(host, QUIT_ID) != 1 { failed.push("quit") }
+    if Native.panel_install(host) != 1 { failed.push("panel layer") }
+    if Native.ax_dialog_label(std.bytes.of_str(STAGE_LABEL).view_of()) != 1 { failed.push("dialog label") }
+    if Native.ax_fix_parents() != 1 { failed.push("accessibility parents") }
+    if Native.glyph_install(host, GLYPH_CLICK_ID, OPEN_BAR_ID, QUIT_ID) != 1 { failed.push("menu bar item") }
+    if !accessory { failed.push("accessory policy") }
+    if !hotkey { failed.push("hotkey") }
+    Native.vo_install(host, if voiceover { 1 } else { 0 })
+    failed
+}
+
+/// Runs the desktop UI until the user quits, and returns the exit status. `each_turn` runs at the end
+/// of every turn and may end the run with a status of its own.
+pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) -> Option<u8>) -> u8 needs { ui.WindowHost, Native, std.sys.Stdio } {
+    let a = App { argv: fae_command(cfg) }
+    let r = ui.app.Runner.open<Win, Msg>()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(IDLE_WAIT_MS)
+    // `next` opens the panel and then polls in one call; without this it would not come back.
+    r.wake_now()
+
+    let glyph = ""
+    let spoken: Face = .Hidden
+    let spoken_rev: u64 = 0
+    let unlocks: u64 = 0
+    let heard: u64 = 0
+    let draws: u64 = 0
+    let exit: u8 = 0
+    loop {
+        let rev = a.m.shown_rev
+        if !r.next(
+            mut a,
+            shell,
+            { _id, a, mut v => { draws += 1; draw_panel(a.m, mut v) } },
+            { mut a, move msg, mut cmds => on(mut a, move msg, mut cmds) },
+        ) { break }
+        a.turns += 1
+        a.draws = draws
+        if a.turns == 1 {
+            if r.has_open_error(.Panel) {
+                std.sys.Stdio.eprintln("fae-ui: the panel would not open. $TERMINAL_HINT")
+                exit = EXIT_UNAVAILABLE
+                break
+            }
+            Native.startup_ok()
+            let failed = install(mut r, cfg.voiceover)
+            if !failed.is_empty() { std.sys.Stdio.eprintln("fae-ui: not available: ${std.text.join(failed, ", ")}") }
+            Native.sync_presents(0)
+            // Only now: a UI that cannot start never touches the vault or the audit log.
+            start(mut r, mut a)
+            // Through the model, not by setting `face`: that would leave the Bar's field without focus.
+            if !cfg.start_hidden { send(mut r, mut a, .OpenBar) }
+        }
+        if a.m.restart {
+            start(mut r, mut a)
+            // It cleared the old texts, and may have added as many again.
+            heard = 0
+        }
+        // This turn presented what the model held when it began. If the card is still that one,
+        // it is on screen and its dwell may start. Otherwise come back after the next present.
+        if a.m.wants_dwell() {
+            let pending = false
+            let _ = r.with_window(.Panel) { mut sh => { pending = sh.has_pending_submit() } }
+            if rev == a.m.shown_rev && !pending { send(mut r, mut a, .StageShown { gen: a.m.gen }) } else { r.wake_now() }
+        }
+        flush(mut a)
+        scroll(mut r, mut a)
+        let label = a.m.glyph_label()
+        if label != glyph {
+            let _ = Native.glyph_set(a.m.glyph().raw(), std.bytes.of_str(label).view_of())
+            glyph = move label
+        }
+        Native.vo_sync()
+        // Without the keyboard there is nothing to say: the user is leaving.
+        let face: Face = if a.m.focused { a.m.face } else { .Hidden }
+        if face != spoken || a.m.shown_rev != spoken_rev {
+            spoken = face
+            spoken_rev = a.m.shown_rev
+            announce_face(mut r, a.m, face)
+        }
+        if a.m.unlocks != unlocks {
+            unlocks = a.m.unlocks
+            announce_unlock(mut r, mut a)
+        }
+        let texts = a.m.alerts.len() + a.m.replies.len()
+        if texts < heard { heard = 0 }
+        if texts > heard && a.m.face is .Bar && a.m.focused && a.m.outstanding.is_empty() {
+            heard = texts
+            let _ = say(mut r, std.text.join([std.text.join(a.m.alerts, "\n"), std.text.join(a.m.replies, "\n")], "\n").trim(), true)
+        }
+        if a.m.quit { break }
+        if each_turn(mut r, mut a) is .Some(code) { exit = code; break }
+    }
+    Native.vo_remove()
+    Native.glyph_remove()
+    r.close()
+    // Last, with nothing left on screen: this can take a while if a message is being sent.
+    let how = stop_child(a.m.approving())
+    let l = LogLine.new("quit")
+    l.text("fae", how)
+    write_log(move l)
+    let signal = Native.quit_signal()
+    if signal > 0 { 128 + signal.to_u8() } else { exit }
+}

@@ -1,0 +1,396 @@
+/// Glyph, Bar and Stage as one state machine. No window, clock, process or FFI: the loop sets `now_ms`,
+/// delivers `DwellDone`, writes out `outbox`, and acts on `restart` and `quit`.
+namespace fae_ui
+
+/// Continuous key focus the Stage needs before anything can approve.
+pub const DWELL_MS: i64 = 400
+
+/// `fae` forgets an approval request after 120 s without saying so. Stop offering it a little earlier.
+pub const ASK_TTL_MS: u64 = 115_000
+
+pub const HOTKEY_ID: u32 = 1
+pub const GLYPH_CLICK_ID: u32 = 2
+pub const OPEN_BAR_ID: u32 = 3
+pub const QUIT_ID: u32 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Face {
+    Hidden
+    Bar
+    Stage
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arm {
+    Cold
+    Dwelling
+    Armed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Glyph {
+    Calm
+    Busy
+    Attention
+}
+
+/// `Native.glyph_set`'s argument.
+pub fn Glyph.raw(g: Glyph) -> u32 {
+    match g { .Calm => 0, .Busy => 1, .Attention => 2 }
+}
+
+/// Something `fae` has been asked and has not finished. It works one at a time, and ends each with
+/// `ready`: a `say` by itself, a decision because a `hello` follows it.
+@derive(Copy, Eq, Show)
+pub enum Request {
+    Startup
+    Say
+    Approve
+    Decline
+}
+
+@derive(Eq, Show)
+pub struct Card {
+    ask_id: str
+    shown: str
+    shown_sha256: str
+    arrived_ms: u64
+    /// Put off with "not now": still undecided, but no longer opens the Stage by itself.
+    parked: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Hotkey
+    GlyphClick
+    /// From the Glyph's menu.
+    OpenBar
+    Quit
+    /// Esc, or the window being closed.
+    Dismiss
+    Focus { on: bool }
+    BarEdited { text: str }
+    BarEnter
+    StageEdited { text: str }
+    StageEnter
+    /// The Approve button: pointer, keyboard, or an accessibility press.
+    Approve
+    Decline
+    /// The frame showing card `gen` is on screen.
+    StageShown { gen: u64 }
+    DwellDone { gen: u64 }
+    /// For the loop. The model ignores them.
+    Page { down: bool }
+    ChildReadable
+    Tick
+}
+
+pub struct Model {
+    face: Face = .Hidden
+    arm: Arm = .Cold
+    /// Bumped by everything that must restart the dwell, so an older timer cannot arm.
+    gen: u64 = 1
+    /// Bumped when the Stage's contents change. The loop waits for that frame to be presented.
+    shown_rev: u64 = 1
+    focused: bool = false
+    now_ms: u64 = 0
+    draft: str = ""
+    typed: str = ""
+    /// Every reply since the last `say`, or since `fae` started.
+    replies: Vec<str> = []
+    /// Outcomes of decisions and anything that went wrong since then, newest first. Shown above the
+    /// replies, so a long inbox cannot push them out of view.
+    alerts: Vec<str> = []
+    /// Why Return did nothing. Goes away with the next edit.
+    notice: str = ""
+    /// A reply or alert arrived while the Bar was not on screen.
+    unseen: bool = false
+    cards: Vec<Card> = []
+    current: str = ""
+    outstanding: Vec<Request> = []
+    /// `fae` is not running.
+    down: bool = true
+    /// Lines for `fae`, drained by the loop.
+    outbox: Vec<str> = []
+    /// The user asked for `fae` to be started again.
+    restart: bool = false
+    quit: bool = false
+    /// Approvals the guard refused.
+    blocked: u64 = 0
+    decided: u64 = 0
+    /// Times the Stage went from dwelling to armed. The loop announces each one.
+    unlocks: u64 = 0
+}
+
+pub fn Model.glyph(m: Model) -> Glyph {
+    if !m.cards.is_empty() || m.down || m.unseen { return .Attention }
+    if m.outstanding.is_empty() { .Calm } else { .Busy }
+}
+
+pub fn Model.glyph_label(m: Model) -> str {
+    if !m.cards.is_empty() { return "Fae, approval waiting" }
+    if m.down { return "Fae, disconnected" }
+    if m.unseen { return "Fae, new reply" }
+    if m.outstanding.is_empty() { "Fae, calm" } else { "Fae, busy" }
+}
+
+pub fn Model.card(m: Model) -> Option<Card> {
+    for c in m.cards {
+        if c.ask_id == m.current { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn Model.is_armed(m: Model) -> bool { m.arm is .Armed }
+
+/// The Stage has focus and nothing is timing it yet.
+pub fn Model.wants_dwell(m: Model) -> bool { m.face is .Stage && m.focused && m.arm is .Cold }
+
+/// `fae` may be sending an approved message right now.
+pub fn Model.approving(m: Model) -> bool { m.outstanding.contains(.Approve) }
+
+priv fn restart_dwell(mut m: Model) {
+    m.gen += 1
+    m.arm = .Cold
+}
+
+priv fn hide(mut m: Model) {
+    m.face = .Hidden
+    m.typed = ""
+    m.current = ""
+    restart_dwell(mut m)
+}
+
+priv fn open_bar(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    m.face = .Bar
+    m.typed = ""
+    m.current = ""
+    m.unseen = false
+    restart_dwell(mut m)
+    cmds.focus(bar_field_id())
+}
+
+priv fn open_stage(mut m: Model, ask_id: str, mut cmds: ui.Cmds<Msg>) {
+    m.face = .Stage
+    m.current = ask_id.clone()
+    m.typed = ""
+    m.shown_rev += 1
+    restart_dwell(mut m)
+    cmds.focus(stage_field_id())
+}
+
+priv fn first_card(m: Model, include_parked: bool) -> Option<str> {
+    for c in m.cards {
+        if include_parked || !c.parked { return .Some(c.ask_id.clone()) }
+    }
+    .None
+}
+
+priv fn alert(mut m: Model, text: str) {
+    let all: Vec<str> = [text.clone()]
+    all.append_move(std.mem.take(mut m.alerts))
+    m.alerts = move all
+    if !(m.face is .Bar) { m.unseen = true }
+}
+
+/// Esc, "Not now", or the hotkey while the Stage is up. Tells `fae` nothing.
+priv fn park(mut m: Model) {
+    for c in mut m.cards {
+        if c.ask_id == m.current { c.parked = true }
+    }
+    hide(mut m)
+}
+
+priv fn remove_card(mut m: Model, ask_id: str) {
+    m.cards.retain { c => c.ask_id != ask_id }
+}
+
+/// Sends a decision, with the `hello` whose `ready` marks its end.
+priv fn send_decision(mut m: Model, ask_id: str, choice: Choice, shown_sha256: str) {
+    m.outbox.push(encode_decide(ask_id, choice, shown_sha256))
+    m.outbox.push(encode_hello())
+    m.outstanding.push(match choice { .Approve => .Approve, .Decline => .Decline })
+    remove_card(mut m, ask_id)
+}
+
+/// Decides the card on the Stage and goes back to the Bar, where the outcome will appear.
+priv fn decide(mut m: Model, choice: Choice, mut cmds: ui.Cmds<Msg>) {
+    let .Some(card) = m.card() else { return }
+    send_decision(mut m, card.ask_id, choice, card.shown_sha256)
+    m.decided += 1
+    open_bar(mut m, mut cmds)
+}
+
+/// Declines every request that is too old to approve. Runs only when the user does something, so that
+/// waiting costs no timer.
+priv fn drop_expired(mut m: Model) {
+    for c in m.cards.clone() {
+        if m.now_ms < c.arrived_ms + ASK_TTL_MS { continue }
+        send_decision(mut m, c.ask_id, .Decline, c.shown_sha256)
+        alert(mut m, "An approval request expired, so it was declined and nothing was sent. Ask again if you still want it.")
+    }
+}
+
+/// The one place an approval is allowed, whatever asked for it.
+priv fn try_approve(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    if !(m.face is .Stage && m.focused && m.is_armed() && m.typed.trim().is_empty()) {
+        m.blocked += 1
+        return
+    }
+    drop_expired(mut m)
+    if m.card() is .None { open_bar(mut m, mut cmds) } else { decide(mut m, .Approve, mut cmds) }
+}
+
+priv fn summon(mut m: Model, any_card: bool, mut cmds: ui.Cmds<Msg>) {
+    match m.face {
+        .Bar => hide(mut m)
+        .Stage => park(mut m)
+        .Hidden => {
+            drop_expired(mut m)
+            if first_card(m, any_card) is .Some(id) {
+                open_stage(mut m, id, mut cmds)
+            } else {
+                open_bar(mut m, mut cmds)
+            }
+        }
+    }
+}
+
+priv fn bar_enter(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    if m.down {
+        m.restart = true
+        return
+    }
+    let text = m.draft.trim()
+    if text.is_empty() {
+        drop_expired(mut m)
+        if first_card(m, true) is .Some(id) { open_stage(mut m, id, mut cmds) }
+        return
+    }
+    if !m.outstanding.is_empty() {
+        m.notice = "Still working on the last request. Nothing was sent."
+        return
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        m.notice = "Too long: ${text.len()} bytes, and the limit is $MAX_TEXT_BYTES. Nothing was sent."
+        return
+    }
+    m.outbox.push(encode_say(text))
+    m.outstanding.push(.Say)
+    m.draft = ""
+    m.notice = ""
+    m.replies = []
+    m.alerts = []
+}
+
+pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Hotkey => summon(mut m, false, mut cmds)
+        .GlyphClick => summon(mut m, true, mut cmds)
+        .OpenBar => { if m.face is .Hidden { open_bar(mut m, mut cmds) } }
+        .Quit => m.quit = true
+        .Dismiss => match m.face {
+            .Stage => park(mut m)
+            _ => hide(mut m)
+        }
+        .Focus { on } => {
+            if m.focused != on {
+                m.focused = on
+                restart_dwell(mut m)
+            }
+        }
+        .BarEdited { text } => {
+            m.draft = move text
+            m.notice = ""
+        }
+        .BarEnter => { if m.face is .Bar { bar_enter(mut m, mut cmds) } }
+        .StageEdited { text } => m.typed = move text
+        .StageEnter => {
+            if !(m.face is .Stage) { return }
+            let typed = m.typed.trim()
+            if typed == "no" || typed == "No" || typed == "NO" {
+                decide(mut m, .Decline, mut cmds)
+            } else {
+                try_approve(mut m, mut cmds)
+            }
+        }
+        .Approve => try_approve(mut m, mut cmds)
+        .Decline => { if m.face is .Stage { decide(mut m, .Decline, mut cmds) } }
+        .StageShown { gen } => {
+            if gen == m.gen && m.wants_dwell() {
+                m.arm = .Dwelling
+                cmds.after(std.time.millis(DWELL_MS), .DwellDone { gen })
+            }
+        }
+        .DwellDone { gen } => {
+            if gen == m.gen && m.arm is .Dwelling {
+                m.arm = .Armed
+                m.unlocks += 1
+            }
+        }
+        .Page { .. } | .ChildReadable | .Tick => {}
+    }
+}
+
+/// `fae` was started. It says `ready` once by itself and once for the `hello`, with any notices about
+/// earlier runs in between.
+pub fn connected(mut m: Model) {
+    m.down = false
+    m.restart = false
+    m.replies = []
+    m.alerts = []
+    m.notice = ""
+    m.unseen = false
+    m.outstanding = [.Startup, .Startup]
+    m.outbox = [encode_hello()]
+}
+
+/// `fae` is gone, or never started. Its open approvals went with it.
+pub fn disconnected(mut m: Model, why: str, mut cmds: ui.Cmds<Msg>) {
+    let approving = m.approving()
+    m.down = true
+    m.cards = []
+    m.outstanding = []
+    m.outbox = []
+    if m.face is .Stage { open_bar(mut m, mut cmds) }
+    alert(mut m, why)
+    if approving {
+        alert(mut m, "Your last approval has no known outcome: the message may have been sent. With --audit, fae lists such messages when it starts again.")
+    }
+}
+
+/// Applies a frame from `fae`. Only an answer to this Bar's own `say` may bring up the Stage;
+/// any other `ask` changes the Glyph and waits. The loop handles `stopped`.
+pub fn receive(mut m: Model, move frame: Frame, mut cmds: ui.Cmds<Msg>) {
+    match move frame {
+        .Status { state } => {
+            if state is .Ready { let _ = m.outstanding.try_remove(0) }
+        }
+        .Reply { text } => {
+            let deciding = !m.outstanding.is_empty() && (m.outstanding[0] is .Approve || m.outstanding[0] is .Decline)
+            if deciding {
+                alert(mut m, text)
+            } else {
+                m.replies.push(move text)
+                if !(m.face is .Bar) { m.unseen = true }
+            }
+        }
+        .Ask { ask_id, shown, shown_sha256 } => {
+            remove_card(mut m, ask_id)
+            m.cards.push(Card { ask_id: ask_id.clone(), shown: move shown, shown_sha256: move shown_sha256, arrived_ms: m.now_ms })
+            let answers_bar = m.face is .Bar && m.outstanding.contains(.Say)
+            let replaces_shown = m.face is .Stage && m.current == ask_id
+            if answers_bar || replaces_shown { open_stage(mut m, ask_id, mut cmds) }
+        }
+        .Forged { ask_id, shown_sha256 } => {
+            send_decision(mut m, ask_id, .Decline, shown_sha256)
+            alert(mut m, "An approval request did not match its checksum. It was declined without being shown, and nothing was sent.")
+            if m.face is .Stage && m.current == ask_id { open_bar(mut m, mut cmds) }
+        }
+        .Retract { ask_id } => {
+            remove_card(mut m, ask_id)
+            if m.face is .Stage && m.current == ask_id { open_bar(mut m, mut cmds) }
+        }
+        .Bad { why } => alert(mut m, "Ignored a message from fae: $why.")
+    }
+}

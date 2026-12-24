@@ -1,0 +1,34 @@
+namespace fae_ui.args_tests
+
+priv fn why(args: Vec<str>) -> str {
+    let _ = fae_ui.parse_args(args) catch { fae_ui.UsageError { why } => return why }
+    ""
+}
+
+test "options come before --, and everything after it is fae's" {
+    let c = fae_ui.parse_args(["--fae", "/x/fae", "--start-hidden", "--log", "l", "--", "--transport", "x0x", "--fae", "--log"])?
+    assert c.fae == "/x/fae"
+    assert c.start_hidden
+    assert c.log == "l"
+    assert c.fae_args == ["--transport", "x0x", "--fae", "--log"]
+    assert !c.voiceover
+}
+
+test "there is no default transport" {
+    assert why([]).contains("refusing implicit live transport")
+    assert why(["--"]).contains("refusing implicit live transport")
+    assert why(["--", "--audit", "a"]).contains("refusing implicit live transport")
+    assert why(["--", "--transport"]).contains("wants mock or x0x")
+    assert why(["--", "--transport", "live"]).contains("wants mock or x0x")
+    assert why(["--", "--transport", "mock"]) == ""
+}
+
+test "fae's arguments are not taken before --" {
+    assert why(["--transport", "mock"]).contains("go after --")
+    assert why(["--fae"]).contains("wants a path")
+    assert why(["--log", "--", "--transport", "mock"]).contains("wants a path")
+}
+
+test "help needs nothing else" {
+    assert (fae_ui.parse_args(["--help"])?).help
+}

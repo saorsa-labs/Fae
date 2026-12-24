@@ -1,0 +1,71 @@
+namespace fae_ui.wire_tests
+
+const SHOWN: str = "Send DM to 0000000000000000000000000000000000000000000000000000000000000001 (compartment: dm): hello from blood"
+/// What `fae --jsonl --transport mock` sent for `SHOWN`.
+const DIGEST: str = "6d86099319c4d6f0527ac02c3bb4ce898c51e377499087513a5f57e9a6fe09a4"
+
+priv fn feed(mut b: fae_ui.LineBuf, s: str) -> Vec<fae_ui.Frame> { b.feed(std.bytes.of_str(s).view_of()) }
+
+test "the digest matches the one fae computes" {
+    assert fae_ui.shown_digest(SHOWN) == DIGEST
+}
+
+test "frames decode, and an ask must match its digest" {
+    assert fae_ui.decode_frame(r#"{"type":"status","state":"ready"}"#) == fae_ui.Frame.Status { state: .Ready }
+    assert fae_ui.decode_frame(r#"{"type":"reply","text":"a\"b"}"#) == fae_ui.Frame.Reply { text: "a\"b" }
+    assert fae_ui.decode_frame(r#"{"type":"retract","ask_id":"q"}"#) == fae_ui.Frame.Retract { ask_id: "q" }
+    let line = "{\"type\":\"ask\",\"ask_id\":\"q\",\"shown\":\"$SHOWN\",\"shown_sha256\":\"$DIGEST\"}"
+    assert fae_ui.decode_frame(line) == fae_ui.Frame.Ask { ask_id: "q", shown: SHOWN, shown_sha256: DIGEST }
+    let forged = "{\"type\":\"ask\",\"ask_id\":\"q\",\"shown\":\"Something else\",\"shown_sha256\":\"$DIGEST\"}"
+    assert fae_ui.decode_frame(forged) == fae_ui.Frame.Forged { ask_id: "q", shown_sha256: fae_ui.shown_digest("Something else") }
+}
+
+test "junk is Bad, never a trap" {
+    assert fae_ui.decode_frame("") is .Bad
+    assert fae_ui.decode_frame("[]") is .Bad
+    assert fae_ui.decode_frame(r#"{"type":"ask","ask_id":"q"}"#) is .Bad
+    assert fae_ui.decode_frame(r#"{"type":"launch"}"#) == fae_ui.Frame.Bad { why: "unknown frame type" }
+}
+
+test "lines split across reads join up, and several in one read all arrive" {
+    let b = fae_ui.LineBuf.new()
+    assert feed(mut b, r#"{"type":"status","#).is_empty()
+    let got = feed(mut b, "\"state\":\"ready\"}\n\n{\"type\":\"retract\",\"ask_id\":\"q\"}\n{")
+    assert got == [fae_ui.Frame.Status { state: .Ready }, fae_ui.Frame.Retract { ask_id: "q" }]
+}
+
+test "an oversize line is dropped once and the next line still arrives" {
+    let b = fae_ui.LineBuf.new()
+    let long = "x".repeat(fae_ui.MAX_LINE_BYTES + 100)
+    assert feed(mut b, long) == [fae_ui.Frame.Bad { why: "line too long" }]
+    assert feed(mut b, "tail\n{\"type\":\"status\",\"state\":\"ready\"}\n") == [fae_ui.Frame.Status { state: .Ready }]
+}
+
+test "what is sent is escaped JSON in the shape fae-io-v1 reads" {
+    assert fae_ui.encode_say("say \"hi\"\n") == r#"{"type":"say","via":"typed","text":"say \"hi\"\n"}"#
+    assert fae_ui.encode_decide("q", .Decline, "ab") == r#"{"type":"decide","ask_id":"q","via":"typed","choice":"decline","shown_sha256":"ab"}"#
+}
+
+test "every state fae sends is known, and the reserved speech states are not" {
+    assert fae_ui.decode_frame(r#"{"type":"status","state":"thinking"}"#) == fae_ui.Frame.Status { state: .Thinking }
+    assert fae_ui.decode_frame(r#"{"type":"status","state":"stopped"}"#) == fae_ui.Frame.Status { state: .Stopped }
+    assert fae_ui.decode_frame(r#"{"type":"status","state":"listening"}"#) is .Bad
+}
+
+test "an ask outside fae-io-v1's limits is never shown" {
+    let text = "x".repeat(fae_ui.MAX_TEXT_BYTES + 1)
+    let long = "{\"type\":\"ask\",\"ask_id\":\"q\",\"shown\":\"$text\",\"shown_sha256\":\"${fae_ui.shown_digest(text)}\"}"
+    assert fae_ui.decode_frame(long) is .Forged
+    assert fae_ui.decode_frame(r#"{"type":"ask","ask_id":"","shown":"a","shown_sha256":"b"}"#) is .Bad
+}
+
+test "a line that is not UTF-8 is Bad" {
+    let b = fae_ui.LineBuf.new()
+    let raw: [u8; 3] = [0xC3, 0x28, '\n']
+    assert b.feed(raw) == [fae_ui.Frame.Bad { why: "not UTF-8" }]
+}
+
+test "the longest text allowed fits a line even if every byte is escaped" {
+    let c = std.text.from_utf8_lossy([1])
+    assert fae_ui.encode_say(c.repeat(fae_ui.MAX_TEXT_BYTES)).len() < fae_ui.MAX_LINE_BYTES
+}

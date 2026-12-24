@@ -1,0 +1,190 @@
+/// The Bar and the Stage, drawn in the one panel.
+namespace fae_ui
+
+pub const BAR_W: f32 = 560.0
+/// The Bar with only its field and status line, and with something to read.
+pub const BAR_H: f32 = 84.0
+pub const BAR_OPEN_H: f32 = 320.0
+/// The Stage for a short text, and for a long one.
+pub const STAGE_H: f32 = 264.0
+pub const STAGE_TALL_H: f32 = 480.0
+const STAGE_ROWS: u64 = 6
+const STAGE_TALL_ROWS: u64 = 20
+/// How far one press of Page Up or Page Down moves, in points.
+pub const PAGE_PT: i32 = 160
+
+/// Opaque, so approval text never depends on what lies behind the panel.
+const PANEL: ui.Color = ui.Color.from_rgb(0x1B1B1F, 1.0)
+const INK: ui.Color = ui.Color.from_rgb(0xF2F2F5, 1.0)
+const DIM: ui.Color = ui.Color.from_rgb(0xA6A6B0, 1.0)
+const FIELD: ui.Color = ui.Color.from_rgb(0x2C2C33, 1.0)
+const EDGE: ui.Color = ui.Color.from_rgb(0x5A5A66, 1.0)
+
+pub fn bar_field_id() -> ui.Id { ui.key("bar").child("say") }
+
+pub fn stage_field_id() -> ui.Id { ui.key("stage").child("answer") }
+
+/// Enter in a field, minus auto-repeat. `View.key` and the built-in Enter both hide the repeat
+/// flag, so a held key would otherwise approve the moment the dwell ends.
+pub fn field_enter(e: ui.InputEvent, move send: Msg) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key: ui.KeyIn.Enter, repeat } => if repeat { .Take } else { .Send(move send) }
+        _ => .Pass
+    }
+}
+
+/// Swallows auto-repeat of the keys that press a focused button; a fresh press goes through.
+pub fn button_repeat(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key: ui.KeyIn.Enter, repeat: true } | .Key { key: ui.KeyIn.Space, repeat: true } => .Take
+        _ => .Pass
+    }
+}
+
+priv fn field_spec(mut v: ui.View<Msg>) -> ui.FieldSpec {
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 8.0
+        border_w: 1.0
+        bg: .Some(FIELD)
+        border: .Some(EDGE)
+        color: .Some(INK)
+        font: ui.Font.sized(17.0, 0)
+    })
+    ui.FieldSpec { h: .Fixed(38.0), style }
+}
+
+priv fn text_style(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, 0) })
+}
+
+priv fn panel_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(PANEL) }) }
+
+/// A locked button is an outline with dim text; a live one is filled.
+priv fn button_style(mut v: ui.View<Msg>, live: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(EDGE)
+        bg: .Some(if live { EDGE } else { PANEL })
+        color: .Some(if live { INK } else { DIM })
+        font: ui.Font.sized(13.0, 0)
+    })
+}
+
+priv fn has_text(m: Model) -> bool { !m.alerts.is_empty() || !m.replies.is_empty() }
+
+/// At most how many rows `text` takes. Counts bytes, 40 to a row, which overstates every script.
+priv fn rows(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() { n += 1 + line.len() / 40 }
+    n
+}
+
+/// The Stage's title, which says so when the text may go on below the edge.
+pub fn stage_title(card: Card) -> str {
+    if rows(card.shown) > STAGE_TALL_ROWS { "Fae needs your approval. Page Down shows the rest." } else { "Fae needs your approval" }
+}
+
+/// The panel's height for what it shows.
+pub fn panel_h(m: Model) -> f32 {
+    if m.face is .Stage {
+        return if m.card() is .Some(card) && rows(card.shown) > STAGE_ROWS { STAGE_TALL_H } else { STAGE_H }
+    }
+    if has_text(m) { BAR_OPEN_H } else { BAR_H }
+}
+
+/// The Bar's one-line status.
+pub fn bar_status(m: Model) -> str {
+    if !m.notice.is_empty() { return m.notice.clone() }
+    if m.down { return "Disconnected from fae. Return starts it again. Esc closes." }
+    if !m.outstanding.is_empty() { return "Working…" }
+    if !m.cards.is_empty() { return "An approval is waiting. Clear the field and press Return to review it." }
+    "Return sends. Esc closes."
+}
+
+pub fn draw_bar(m: Model, mut v: ui.View<Msg>) {
+    let spec = field_spec(mut v)
+    let body = text_style(mut v, 13.0, INK)
+    let status = text_style(mut v, 12.0, DIM)
+    let panel = panel_style(mut v)
+    v.col("bar", ui.Box { style: panel, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        v.field("say", "Ask Fae", m.draft, spec, { move text => Msg.BarEdited { text: move text } })
+        v.on_input { move e => field_enter(e, .BarEnter) }
+        if has_text(m) {
+            v.scroll("replies", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                // Counted from the oldest, so an alert keeps its key when a newer one goes above it.
+                for i in 0..m.alerts.len() { v.text("alert${m.alerts.len() - i}", m.alerts[i], body) }
+                for i in 0..m.replies.len() { v.text("reply$i", m.replies[i], body) }
+            }
+        }
+        v.text("status", bar_status(m), status)
+    }
+}
+
+/// The Stage dialog's accessibility label. `View.describe_dialog` takes none, so `install` hands this
+/// to the shim, which answers with it for the dialog element.
+pub const STAGE_LABEL: str = "Fae approval request"
+
+/// What a screen reader says when Approve unlocks. It repeats the text being approved, because a
+/// high-priority announcement cuts off the first reading, which began only `DWELL_MS` earlier.
+pub fn unlock_text(m: Model) -> Option<str> {
+    if !m.is_armed() { return .None }
+    match m.card() {
+        .Some(card) => .Some("Approve is ready. ${card.shown}")
+        .None => .None
+    }
+}
+
+pub fn stage_hint(m: Model) -> str {
+    if m.is_armed() { return "Return approves. Type no and Return to decline. Esc for not now." }
+    if m.focused { "Approve unlocks in a moment. Type no and Return to decline." } else { "Click here to answer." }
+}
+
+pub fn draw_stage(m: Model, card: Card, mut v: ui.View<Msg>) {
+    let armed = m.is_armed()
+    let spec = field_spec(mut v)
+    let title = text_style(mut v, 15.0, INK)
+    let body = text_style(mut v, 13.0, INK)
+    let hint = text_style(mut v, 12.0, DIM)
+    let panel = panel_style(mut v)
+    let live = button_style(mut v, true)
+    let approve = button_style(mut v, armed)
+    v.col("stage", ui.Box { style: panel, w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+        v.describe_dialog()
+        v.describe(0, card.shown)
+        v.text("title", stage_title(card), title)
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.text("shown", card.shown, body)
+        }
+        v.field("answer", "Type no to decline", m.typed, spec, { move text => Msg.StageEdited { text: move text } })
+        v.on_input { move e => field_enter(e, .StageEnter) }
+        v.row("choices", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.button_styled("approve", "Approve", approve, .Approve)
+            if !armed { v.describe(ui.DISABLED, "") }
+            v.on_input { move e => button_repeat(e) }
+            v.button_styled("later", "Not now", live, .Dismiss)
+            v.on_input { move e => button_repeat(e) }
+            v.button_styled("decline", "Decline", live, .Decline)
+            v.on_input { move e => button_repeat(e) }
+        }
+        v.text("hint", stage_hint(m), hint)
+    }
+}
+
+/// Hotkeys, the Glyph's events and Esc are bound outside both faces, so they work in either and while hidden.
+pub fn draw_panel(m: Model, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Hotkey { id: HOTKEY_ID }, ui.Mods {}, .Hotkey)
+    v.key(ui.KeyIn.Hotkey { id: GLYPH_CLICK_ID }, ui.Mods {}, .GlyphClick)
+    v.key(ui.KeyIn.Hotkey { id: OPEN_BAR_ID }, ui.Mods {}, .OpenBar)
+    v.key(ui.KeyIn.Hotkey { id: QUIT_ID }, ui.Mods {}, .Quit)
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.key(.PageUp, ui.Mods {}, .Page { down: false })
+    v.key(.PageDown, ui.Mods {}, .Page { down: true })
+    if m.face is .Stage && m.card() is .Some(card) {
+        draw_stage(m, card, mut v)
+    } else {
+        draw_bar(m, mut v)
+    }
+}

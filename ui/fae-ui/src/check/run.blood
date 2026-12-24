@@ -1,0 +1,140 @@
+/// What every scripted check shares: its position, its verdict, and ways to act on the UI.
+namespace fae_ui.check
+
+@derive(Copy, Eq, Show)
+pub enum Script {
+    RoundTrip
+    Dwell
+    A11y
+    Focus
+    Idle
+    Faults
+    Sending
+}
+
+pub fn script_named(name: str) -> Option<Script> {
+    match name {
+        "roundtrip" => .Some(.RoundTrip)
+        "dwell" => .Some(.Dwell)
+        "a11y" => .Some(.A11y)
+        "focus" => .Some(.Focus)
+        "idle" => .Some(.Idle)
+        "faults" => .Some(.Faults)
+        "sending" => .Some(.Sending)
+        _ => .None
+    }
+}
+
+pub struct Run {
+    script: Script
+    /// The two startup notices a prepared audit log should cause.
+    notices: bool = false
+    voiceover: bool = false
+    gap_ms: u64 = 100
+    samples: u64 = 30
+    idle_ms: u64 = 20_000
+    step: u64 = 0
+    failures: u64 = 0
+    done: bool = false
+    /// The last step asked the UI to quit, so ending without a verdict is a pass.
+    quitting: bool = false
+    child: i32 = 0
+    front_pid: i32 = 0
+    menu_pid: i32 = 0
+    kept: u64 = 0
+    summons: Vec<u64> = []
+    began_ns: u64 = 0
+    /// Where a text was before it was scrolled.
+    top: i64 = 0
+    idle: IdleBase
+    /// Frames drawn before this turn.
+    draws: u64 = 0
+}
+
+@derive(Copy)
+pub struct IdleBase {
+    turns: u64 = 0
+    draws: u64 = 0
+    frames: u64 = 0
+    usage: [u64; 4] = [0; 4]
+}
+
+/// Prints one JSON result line.
+pub fn report(move l: fae_ui.LogLine) needs { std.sys.Stdio } {
+    let line = fae_ui.LogLine.finish(move l)
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(line)
+    }
+}
+
+pub fn Run.expect(mut run: Run, what: str, ok: bool) needs { std.sys.Stdio } {
+    if !ok { run.failures += 1 }
+    let l = fae_ui.LogLine.new("check")
+    l.num("step", run.step)
+    l.text("what", what)
+    l.flag("ok", ok)
+    report(move l)
+}
+
+pub fn wait_ms(mut a: fae_ui.App, ms: u64) needs { fae_ui.Native } {
+    a.tick_due_ns = fae_ui.Native.now_ns() + ms * fae_ui.MS_NS
+}
+
+pub fn post_key(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, code: i32, repeat: bool) needs { ui.WindowHost } {
+    let mods: u32 = if repeat { ui.engine.MOD_REPEAT } else { 0 }
+    let _ = r.with_window(.Panel) { mut sh => { let _ = sh.post_event(ui.engine.EV_KEY, mods, code, 0) } }
+}
+
+pub const RETURN: i32 = 13
+pub const ESCAPE: i32 = 27
+pub const PAGE_DOWN: i32 = 63_277
+
+/// Types ASCII `text` and presses Return, through the window's own event queue.
+pub fn type_line(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) needs { ui.WindowHost } {
+    let bytes = std.bytes.of_str(text)
+    let _ = r.with_window(.Panel) { mut sh =>
+        for b in bytes { let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, b.to_i32()) }
+    }
+    post_key(mut r, RETURN, false)
+}
+
+pub const PEER: str = "0000000000000000000000000000000000000000000000000000000000000001"
+
+/// Asks real `fae` for an approval, as the user would.
+pub fn type_send(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) needs { ui.WindowHost } {
+    type_line(mut r, "/send $PEER $text")
+}
+
+/// The first alert contains `part`.
+pub fn alerted(a: fae_ui.App, part: str) -> bool { !a.m.alerts.is_empty() && a.m.alerts[0].contains(part) }
+
+pub fn replied(a: fae_ui.App, part: str) -> bool {
+    (a.m.replies.any { text => text.contains(part) })
+}
+
+pub fn glyph_says(label: str) -> bool needs { Probe } {
+    let raw: [u8; 128] = [0; 128]
+    let n = Probe.glyph_label(mut raw)
+    std.text.from_utf8_lossy(raw[0..n]) == label
+}
+
+pub fn menu(title: str) -> bool needs { Probe } { Probe.glyph_menu(std.bytes.of_str(title).view_of()) == 1 }
+
+pub fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// `ns` as milliseconds with three decimals.
+pub fn ms_text(ns: u64) -> str {
+    let us = ns / 1_000
+    let frac = us % 1_000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1_000}.$pad$frac"
+}
+
+/// Nearest-rank percentile of `xs`; 0 when empty.
+pub fn percentile(xs: Vec<u64>, pct: u64) -> u64 {
+    if xs.is_empty() { return 0 }
+    let sorted = xs.clone()
+    sorted.sort()
+    let rank = (sorted.len() * pct + 99) / 100
+    sorted[if rank == 0 { 0 } else { rank - 1 }]
+}

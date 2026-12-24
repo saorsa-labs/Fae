@@ -1,0 +1,104 @@
+/// Drives the real UI through its own event queue and checks what happens. Built from
+/// `fae_ui.check.main`, so none of this is in `fae-ui`. It always runs `fae` with `--transport mock`.
+namespace fae_ui.check
+
+const USAGE: str = """
+usage: fae-ui-check roundtrip|dwell|a11y|focus|idle|faults|sending --fae PATH
+                    [--audit PATH] [--voiceover-mode] [--gap-ms N] [--samples N] [--idle-ms N]
+"""
+
+priv fn number(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+priv fn turn(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) -> Option<u8> needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    if a.turns == 1 {
+        Probe.install(r.window_handle(.Panel))
+        run.child = fae_ui.Native.child_pid()
+        wait_ms(mut a, 500)
+        r.wake_now()
+    }
+    if a.ticked {
+        a.ticked = false
+        match run.script {
+            .RoundTrip => step_roundtrip(mut r, mut a, mut run)
+            .Dwell => step_dwell(mut r, mut a, mut run)
+            .A11y => step_a11y(mut r, mut a, mut run)
+            .Focus => step_focus(mut r, mut a, mut run)
+            .Idle => step_idle(mut r, mut a, mut run)
+            .Faults => step_faults(mut r, mut a, mut run)
+            .Sending => step_sending(mut r, mut a, mut run)
+        }
+        run.step += 1
+        // The step may have set a new deadline, which only the next `shell` pass declares.
+        r.wake_now()
+    } else if run.script is .Idle {
+        each_idle_turn(a, mut run)
+    }
+    run.draws = a.draws
+    if run.done || (run.quitting && run.failures > 0) { .Some(0) } else { .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let script = if args.is_empty() { Option<Script>.None } else { script_named(args[0]) }
+    let .Some(script) = script else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let run = Run { script, idle: IdleBase {} }
+    let cfg = fae_ui.Config { start_hidden: true, fae_args: ["--transport", "mock"] }
+    let i: u64 = 1
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--voiceover-mode" {
+            run.voiceover = true
+            cfg.voiceover = true
+            continue
+        }
+        let value = if i < args.len() { args[i].clone() } else { "" }
+        i += 1
+        match name {
+            "--fae" => cfg.fae = move value
+            "--audit" => {
+                run.notices = true
+                cfg.fae_args.push("--audit")
+                cfg.fae_args.push(move value)
+            }
+            "--gap-ms" | "--samples" | "--idle-ms" => {
+                let .Some(n) = number(value) else {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2
+                }
+                match name {
+                    "--gap-ms" => run.gap_ms = n
+                    "--samples" => run.samples = n
+                    _ => run.idle_ms = n
+                }
+            }
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        }
+    }
+    provide { ui.WindowHost, ui.MacUnsafeHost, fae_ui.Native, Probe } {
+        if fae_ui.unusable_host() is .Some(why) {
+            std.sys.Stdio.eprintln("fae-ui-check: $why here.")
+            return fae_ui.EXIT_UNAVAILABLE
+        }
+        let code = fae_ui.run_panel(cfg) { mut r, mut a => turn(mut r, mut a, mut run) }
+        run.expect("fae is gone", Probe.pid_alive(run.child) == 0)
+        if code != 0 || !(run.done || run.quitting) { run.failures += 1 }
+        let l = fae_ui.LogLine.new("done")
+        l.text("check", args[0])
+        l.num("failures", run.failures)
+        report(move l)
+        if run.failures == 0 { 0 } else { 1 }
+    }
+}

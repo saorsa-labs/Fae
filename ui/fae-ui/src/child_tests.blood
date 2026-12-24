@@ -1,0 +1,19 @@
+namespace fae_ui.child_tests
+
+test "a wait status reads as words" {
+    assert fae_ui.describe_status(0) == "exited"
+    assert fae_ui.describe_status(256) == "exited with status 1"
+    assert fae_ui.describe_status(9) == "was ended by signal 9"
+    assert fae_ui.describe_status(-1) == "was not running"
+}
+
+test "only the end of a long stderr is kept, cut between characters" {
+    let tail = ""
+    fae_ui.keep_tail(mut tail, "short")
+    assert tail == "short"
+    fae_ui.keep_tail(mut tail, "é".repeat(2_000))
+    fae_ui.keep_tail(mut tail, "the reason")
+    assert tail.len() <= 1_501
+    assert tail.starts_with("é")
+    assert tail.ends_with("the reason")
+}

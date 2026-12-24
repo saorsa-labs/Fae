@@ -1,0 +1,152 @@
+/// The client half of `fae-io-v1` (`crates/fae-io-v1/src/lib.rs`): one JSON object per line.
+namespace fae_ui
+
+/// Limits from `fae-io-v1`. A text within `MAX_TEXT_BYTES` always fits a line, however it is escaped.
+pub const MAX_LINE_BYTES: u64 = 32_768
+pub const MAX_TEXT_BYTES: u64 = 4_096
+pub const MAX_ASK_ID_BYTES: u64 = 64
+
+/// `listening` and `speaking` are reserved for speech, which this client does not have.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Ready
+    Thinking
+    Stopped
+}
+
+/// A frame `fae` sent.
+@derive(Eq, Show)
+pub enum Frame {
+    Status { state: State }
+    Reply { text: str }
+    Ask { ask_id: str, shown: str, shown_sha256: str }
+    /// An `ask` whose digest does not cover its text, or whose text is over the limit. Its text is withheld, so nothing can show it.
+    Forged { ask_id: str, shown_sha256: str }
+    Retract { ask_id: str }
+    /// Not a frame this client knows. Never acted on.
+    Bad { why: str }
+}
+
+/// The frame's name for the log.
+pub fn Frame.kind(f: Frame) -> str {
+    match f {
+        .Status { .. } => "status"
+        .Reply { .. } => "reply"
+        .Ask { .. } => "ask"
+        .Forged { .. } => "forged"
+        .Retract { .. } => "retract"
+        .Bad { .. } => "bad"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    Approve
+    Decline
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push(std.json.encode(s))
+}
+
+pub fn encode_hello() -> str { r#"{"type":"hello","version":1}"# }
+
+pub fn encode_say(text: str) -> str {
+    let out = r#"{"type":"say","via":"typed","text":"#
+    push_json_str(mut out, text)
+    out.push("}")
+    out
+}
+
+pub fn encode_decide(ask_id: str, choice: Choice, shown_sha256: str) -> str {
+    let out = r#"{"type":"decide","ask_id":"#
+    push_json_str(mut out, ask_id)
+    out.push(r#","via":"typed","choice":"#)
+    push_json_str(mut out, match choice { .Approve => "approve", .Decline => "decline" })
+    out.push(r#","shown_sha256":"#)
+    push_json_str(mut out, shown_sha256)
+    out.push("}")
+    out
+}
+
+priv fn decode_state(name: str) -> Frame {
+    match name {
+        "ready" => .Status { state: .Ready }
+        "thinking" => .Status { state: .Thinking }
+        "stopped" => .Status { state: .Stopped }
+        _ => .Bad { why: "unknown state" }
+    }
+}
+
+priv fn valid_ask_id(id: str) -> bool { !id.is_empty() && id.len() <= MAX_ASK_ID_BYTES }
+
+priv fn decode_ask(move ask_id: str, move shown: str, move claimed: str) -> Frame {
+    if !valid_ask_id(ask_id) { return .Bad { why: "bad ask id" } }
+    let digest = shown_digest(shown)
+    // `fae` refuses anything but 64 hex digits, so decline with a digest that is one.
+    if digest != claimed || shown.len() > MAX_TEXT_BYTES { return .Forged { ask_id: move ask_id, shown_sha256: move digest } }
+    .Ask { ask_id: move ask_id, shown: move shown, shown_sha256: move digest }
+}
+
+priv fn decode_fields(line: str) -> Frame fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match c.field("type")?.as_str()? {
+        "status" => decode_state(c.field("state")?.as_str()?)
+        "reply" => .Reply { text: c.field("text")?.as_str()? }
+        "retract" => .Retract { ask_id: c.field("ask_id")?.as_str()? }
+        "ask" => decode_ask(c.field("ask_id")?.as_str()?, c.field("shown")?.as_str()?, c.field("shown_sha256")?.as_str()?)
+        _ => .Bad { why: "unknown frame type" }
+    }
+}
+
+pub fn decode_frame(line: str) -> Frame {
+    decode_fields(line) catch { std.json.Bad { .. } => .Bad { why: "malformed frame" } }
+}
+
+/// Lowercase hex SHA-256 of `shown` under `fae-io-v1`'s domain separator.
+pub fn shown_digest(shown: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("fae.io.v1.shown").view_of())
+    let nul: [u8; 1] = [0]
+    h.update(nul)
+    h.update(std.bytes.of_str(shown).view_of())
+    let digest: [u8; 32] = [0; 32]
+    h.finish_into(mut digest)
+    std.enc.hex_32(digest)
+}
+
+/// Splits a byte stream into lines, holding at most `MAX_LINE_BYTES` of an unfinished one.
+pub struct LineBuf {
+    priv partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv skipping: bool = false
+}
+
+pub fn LineBuf.new() -> LineBuf { LineBuf {} }
+
+priv fn decode_line(bytes: [u8]) -> Frame {
+    let line = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .Bad { why: "not UTF-8" } }
+    decode_frame(line)
+}
+
+/// Feeds `chunk` and returns the frames it completed. An oversize line is one `Bad` frame, and
+/// the rest of it is dropped.
+pub fn LineBuf.feed(mut b: LineBuf, chunk: [u8]) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for c in chunk {
+        if c == '\n' {
+            if !b.skipping && b.partial.len() > 0 { out.push(decode_line(b.partial.view_of())) }
+            b.partial.clear()
+            b.skipping = false
+        } else if !b.skipping {
+            if b.partial.len() >= MAX_LINE_BYTES {
+                b.partial.clear()
+                b.skipping = true
+                out.push(.Bad { why: "line too long" })
+            } else {
+                b.partial.push_byte(c)
+            }
+        }
+    }
+    out
+}
