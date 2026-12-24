@@ -12,15 +12,19 @@ name = "fae"
 path = "src/main.rs"
 
 [dependencies]
+fae-butler.workspace = true
 fae-gate.workspace = true
 fae-io-v1.workspace = true
 fae-membrane.workspace = true
 fae-vault.workspace = true
 fae-x0x.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 ed25519-dalek.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

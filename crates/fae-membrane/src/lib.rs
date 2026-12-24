@@ -20,8 +20,8 @@ pub use scanner::{
     redact_for_storage, scan, should_block_remote_egress, Redacted, ScanResult, Severity,
 };
 pub use taint::{
-    escape_for_display, OwnerInputCap, OwnerText, TrustedPrompt, TrustedPromptBuilder,
-    UntrustedText,
+    escape_for_display, is_invisible_format_char, narrow_fullwidth, OwnerInputCap, OwnerText,
+    TrustedPrompt, TrustedPromptBuilder, UntrustedText,
 };
 pub use types::{AgentId, Compartment, DataTier, Label, MembraneError, Recipient, RecipientSet};
 
@@ -64,6 +64,16 @@ mod tests {
         assert!(AgentId::parse(&"a".repeat(63)).is_err());
         assert!(AgentId::parse(&"a".repeat(65)).is_err());
         assert!(AgentId::parse(&format!("{}zz", "a".repeat(62))).is_err());
+    }
+
+    #[test]
+    fn owner_text_slice_is_verbatim_or_nothing() {
+        let cap = OwnerInputCap::from_local_stdin(&std::io::stdin().lock());
+        let text = cap.admit("naïve text".to_owned());
+        assert_eq!(text.slice(0..6).expect("slice").as_str(), "naïve");
+        assert_eq!(text.slice(0..0).expect("empty").as_str(), "");
+        assert_eq!(text.slice(0..3), None, "splits ï");
+        assert_eq!(text.slice(0..99), None);
     }
 
     #[test]

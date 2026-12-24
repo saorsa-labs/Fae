@@ -4,22 +4,36 @@
 use fae_gate::{AuditLog, Gate, Reconciliation, SystemClock, TailRepair};
 use fae_vault::{Vault, VaultError, VaultKey};
 
-use crate::{CliConfig, VaultConfig};
+use crate::peers_file::Peers;
+use crate::{CliConfig, TransportKind, VaultConfig};
 
-/// Gate, optional vault, and what the audit log says about earlier runs.
+/// Gate, optional vault, known peers, and what the audit log says about earlier runs.
 pub struct Runtime {
     /// Its audit log uses the vault's durable replay store when there is a vault, and an
     /// in-memory one otherwise.
     pub gate: Gate,
     pub vault: Option<Vault>,
+    pub peers: Peers,
     pub reconciliation: Reconciliation,
 }
 
-/// Open the vault, then the audit log, then the gate. Any failure aborts startup.
+/// Load the peers, then open the vault, the audit log and the gate. Any failure aborts
+/// startup.
 ///
-/// The vault comes first because it takes an exclusive lock, which stops a second
+/// The vault comes before the audit log because it takes an exclusive lock, which stops a second
 /// process with the same configuration before it touches the audit log.
 pub fn open(config: &CliConfig) -> Result<Runtime, String> {
+    let peers = match &config.pinned_keys {
+        Some(path) => Peers::load(path).map_err(|e| format!("pinned keys file: {e}"))?,
+        None => Peers::default(),
+    };
+    // Otherwise a captured envelope would be accepted again after every restart.
+    if config.transport == TransportKind::X0x && config.vault.is_none() && !peers.keys.is_empty() {
+        return Err(
+            "envelope keys in --pinned-keys require --vault, which keeps replay protection across restarts"
+                .to_owned(),
+        );
+    }
     let vault = config.vault.as_ref().map(open_vault).transpose()?;
     let (audit, reconciliation) = match &config.audit_path {
         Some(path) => AuditLog::open_file_and_reconcile(path)
@@ -42,6 +56,7 @@ pub fn open(config: &CliConfig) -> Result<Runtime, String> {
     Ok(Runtime {
         gate,
         vault,
+        peers,
         reconciliation,
     })
 }

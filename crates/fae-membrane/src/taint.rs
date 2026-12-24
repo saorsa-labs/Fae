@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::StdinLock;
+use std::ops::Range;
 
 use serde::{Deserialize, Deserializer};
 
@@ -10,7 +11,7 @@ use crate::scanner::{redact_for_storage, scan, Redacted, ScanResult};
 /// soft hyphen, bidi controls, Unicode tags, variation selectors, fillers) that
 /// must be escaped in display prompts and stripped before secret scanning so
 /// they cannot hide text or split secret keywords.
-pub(crate) fn is_invisible_format_char(c: char) -> bool {
+pub fn is_invisible_format_char(c: char) -> bool {
     let code = c as u32;
     matches!(
         code,
@@ -55,6 +56,14 @@ pub(crate) fn strip_invisible_format_chars(input: &str) -> Cow<'_, str> {
             .filter(|&c| !is_invisible_format_char(c))
             .collect(),
     )
+}
+
+/// Map a fullwidth ASCII character to plain ASCII. Everything else is unchanged.
+pub fn narrow_fullwidth(c: char) -> char {
+    match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+        c => c,
+    }
 }
 
 /// Escape backslashes, ASCII/C1 control characters (`Cc`), line/paragraph
@@ -269,6 +278,13 @@ impl OwnerText {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Copy out a byte range. A verbatim part of owner text is still owner text.
+    ///
+    /// Returns `None` if the range is out of bounds or splits a character.
+    pub fn slice(&self, range: Range<usize>) -> Option<Self> {
+        self.0.get(range).map(|part| Self(part.to_owned()))
     }
 }
 

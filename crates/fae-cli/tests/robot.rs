@@ -4,316 +4,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+mod common;
 
+use common::*;
 use ed25519_dalek::SigningKey;
-use fae_cli::{parse_args, runtime};
-use fae_gate::{
-    gate_envelope, AuditLog, EnvelopeKind, GateError, Outcome, PeerEnvelope, PinnedKeys,
-};
-use fae_io_v1::{BoundedText, Choice, Input, Output, State, Via};
+use fae_gate::{AuditLog, EnvelopeKind, Outcome, PeerEnvelope};
 use fae_membrane::AgentId;
-
-const TIMEOUT: Duration = Duration::from_secs(20);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("fae-robot-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        Self(dir)
-    }
-
-    fn path(&self, name: &str) -> String {
-        self.0.join(name).to_str().expect("utf8 path").to_owned()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-#[derive(Default)]
-struct DaemonState {
-    /// `logical_id` to recipient of every DM accepted by `/direct/send`.
-    delivered: HashMap<String, String>,
-    /// While set, sends are delivered but never answered; the id goes to this channel.
-    stall: Option<Sender<String>>,
-}
-
-/// Fake `x0xd` with the response shapes of `fae_x0x::MockTransport`.
-struct FakeDaemon {
-    addr: String,
-    state: Arc<Mutex<DaemonState>>,
-}
-
-impl FakeDaemon {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
-        let state = Arc::new(Mutex::new(DaemonState::default()));
-        let shared = Arc::clone(&state);
-        // Runs until the test process exits.
-        thread::spawn(move || {
-            for sock in listener.incoming().flatten() {
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || serve(sock, &shared));
-            }
-        });
-        Self { addr, state }
-    }
-
-    fn stall_next_send(&self) -> Receiver<String> {
-        let (tx, rx) = mpsc::channel();
-        self.state.lock().unwrap().stall = Some(tx);
-        rx
-    }
-
-    fn delivered(&self) -> usize {
-        self.state.lock().unwrap().delivered.len()
-    }
-}
-
-fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
-    let mut reader = BufReader::new(sock);
-    let mut request = String::new();
-    reader.read_line(&mut request).expect("request line");
-    let mut body_len = 0;
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header).expect("header");
-        if header.trim().is_empty() {
-            break;
-        }
-        if let Some(len) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-            body_len = len.trim().parse().expect("length");
-        }
-    }
-    let mut body = vec![0; body_len];
-    reader.read_exact(&mut body).expect("body");
-
-    let mut parts = request.split(' ');
-    let (method, target) = (parts.next().unwrap(), parts.next().unwrap());
-    let (status, reply) = match (method, target.strip_prefix("/direct/receipts/")) {
-        ("POST", None) if target == "/direct/send" => {
-            let sent: serde_json::Value = serde_json::from_slice(&body).expect("json");
-            assert_eq!(sent["require_durable_app_ack"], true);
-            let field = |name: &str| sent[name].as_str().expect("string").to_owned();
-            let logical_id = field("logical_id");
-            let stall = {
-                let mut state = state.lock().unwrap();
-                state
-                    .delivered
-                    .insert(logical_id.clone(), field("agent_id"));
-                state.stall.take()
-            };
-            if let Some(stalled) = stall {
-                stalled.send(logical_id).expect("test is waiting");
-                // Hold the connection open until the client is gone.
-                let _ = reader.read(&mut [0; 1]);
-                return;
-            }
-            let reply = r#"{"ok":true,"path":"gossip_inbox","retries_used":0,"request_id":"cc","require_ack":null}"#;
-            ("200 OK", reply.to_owned())
-        }
-        ("GET", Some(rest)) => {
-            let (id, agent) = rest.split_once("?agent_id=").expect("agent_id query");
-            if state.lock().unwrap().delivered.get(id).map(String::as_str) == Some(agent) {
-                let reply = format!(
-                    r#"{{"ok":true,"logical_id":"{id}","agent_id":"{agent}","request_id":"aa","status":"delivered"}}"#
-                );
-                ("200 OK", reply)
-            } else {
-                ("404 Not Found", r#"{"ok":false}"#.to_owned())
-            }
-        }
-        _ => ("404 Not Found", r#"{"ok":false}"#.to_owned()),
-    };
-    let _ = write!(
-        reader.get_mut(),
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-        reply.len()
-    );
-}
-
-/// A running `fae --jsonl` process.
-struct Robot {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    frames: Receiver<Output>,
-}
-
-impl Robot {
-    /// Start the binary and wait for its first frame, which must be `Ready`.
-    fn start(args: &[String]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fae"))
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn fae");
-        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        let (tx, frames) = mpsc::channel();
-        thread::spawn(move || {
-            for line in stdout.lines().map_while(Result::ok) {
-                let frame = serde_json::from_str(&line)
-                    .unwrap_or_else(|e| panic!("not a protocol frame ({e}): {line}"));
-                if tx.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        let robot = Self {
-            stdin: child.stdin.take(),
-            child,
-            frames,
-        };
-        assert_eq!(
-            robot.next(),
-            Output::Status {
-                state: State::Ready
-            }
-        );
-        robot
-    }
-
-    fn next(&self) -> Output {
-        self.frames.recv_timeout(TIMEOUT).expect("frame from fae")
-    }
-
-    fn next_reply(&self) -> String {
-        match self.next() {
-            Output::Reply { text } => text.into_inner(),
-            other => panic!("expected a reply, got {other:?}"),
-        }
-    }
-
-    fn write(&mut self, input: &Input) {
-        let line = serde_json::to_string(input).expect("json");
-        writeln!(self.stdin.as_mut().expect("open stdin"), "{line}").expect("write");
-    }
-
-    /// Send a command and return the single frame between `Thinking` and `Ready`.
-    fn say(&mut self, text: &str) -> Output {
-        self.write(&Input::Say {
-            via: Via::Typed,
-            text: BoundedText::new(text).expect("fits"),
-        });
-        let status = |state| Output::Status { state };
-        assert_eq!(self.next(), status(State::Thinking), "after {text}");
-        let frame = self.next();
-        assert_eq!(self.next(), status(State::Ready), "after {text}");
-        frame
-    }
-
-    fn command(&mut self, text: &str) -> String {
-        match self.say(text) {
-            Output::Reply { text } => text.into_inner(),
-            other => panic!("expected a reply to {text}, got {other:?}"),
-        }
-    }
-
-    /// Propose a DM and approve exactly what was shown.
-    fn send_and_approve(&mut self, peer: &str, body: &str) {
-        let Output::Ask {
-            ask_id,
-            shown,
-            shown_sha256,
-        } = self.say(&format!("/send {peer} {body}"))
-        else {
-            panic!("expected an ask");
-        };
-        assert!(shown.as_str().contains(body));
-        self.write(&Input::Decide {
-            ask_id,
-            via: Via::Typed,
-            choice: Choice::Approve,
-            shown_sha256: fae_io_v1::shown_sha256(shown.as_str()),
-        });
-        assert_eq!(shown_sha256, fae_io_v1::shown_sha256(shown.as_str()));
-    }
-
-    /// Stop cleanly, asserting that nothing else was said.
-    fn stop(mut self) {
-        self.write(&Input::Stop {});
-        assert_eq!(
-            self.next(),
-            Output::Status {
-                state: State::Stopped
-            }
-        );
-        assert!(self.child.wait().expect("wait").success());
-    }
-
-    fn kill(mut self) {
-        self.child.kill().expect("kill");
-        self.child.wait().expect("wait");
-    }
-}
-
-impl Drop for Robot {
-    /// Do not leave a child behind when an assertion fails.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn args(dir: &TempDir, api: &str) -> Vec<String> {
-    [
-        "--jsonl",
-        "--transport",
-        "x0x",
-        "--api",
-        api,
-        "--audit",
-        &dir.path("robot.audit.jsonl"),
-        "--vault",
-        &dir.path("vault.redb"),
-        "--vault-key-file",
-        &dir.path("vault.key"),
-    ]
-    .map(str::to_owned)
-    .to_vec()
-}
-
-fn with_init(args: &[String]) -> Vec<String> {
-    let mut args = args.to_vec();
-    args.push("--init-vault".to_owned());
-    args
-}
-
-/// Run `fae` expecting a startup failure, and return its stderr.
-fn startup_error(args: &[String]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_fae"))
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run fae");
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty(), "no protocol output before failing");
-    String::from_utf8(out.stderr).expect("utf8")
-}
-
-fn append(path: &str, bytes: &[u8]) {
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .expect("open");
-    file.write_all(bytes).expect("append");
-}
+use fae_x0x::ENVELOPE_DM_PREFIX;
 
 #[test]
 fn memory_sends_and_receipts_survive_a_crash_and_restarts() {
@@ -386,45 +83,212 @@ fn memory_sends_and_receipts_survive_a_crash_and_restarts() {
     }
 }
 
-/// `fae` has no command or frame that takes a peer envelope yet, and adding one just for
-/// a test would be a hole in production. So this accepts the envelope at library level,
-/// through the same `runtime::open` the binary calls with the same arguments, and runs the
-/// real binary on the same files in between.
+const SENDER: AgentId = AgentId::from_bytes([8; 32]);
+
+fn signer() -> SigningKey {
+    SigningKey::from_bytes(&[9; 32])
+}
+
+/// DM payload carrying an envelope signed by `key` and claiming to be from `claimed`.
+fn envelope_dm(key: &SigningKey, claimed: AgentId, id: &str, body: &str) -> Vec<u8> {
+    let env = PeerEnvelope::sign(
+        key,
+        id.to_owned(),
+        claimed,
+        EnvelopeKind::DirectMessage,
+        body.to_owned(),
+    );
+    let mut dm = ENVELOPE_DM_PREFIX.to_vec();
+    dm.extend(serde_json::to_vec(&env).expect("json"));
+    dm
+}
+
+fn genuine(id: &str, body: &str) -> Vec<u8> {
+    envelope_dm(&signer(), SENDER, id, body)
+}
+
+/// Arguments that pin [`SENDER`]'s key.
+fn with_pinned_sender(dir: &TempDir, args: &[String]) -> Vec<String> {
+    let path = dir.path("peers.json");
+    let key = AgentId::from_bytes(signer().verifying_key().to_bytes());
+    write_private(
+        &path,
+        &format!(
+            r#"{{"schema_version":1,"peers":[{{"agent_id":"{SENDER}","envelope_key":"{key}"}}]}}"#
+        ),
+    );
+    [args, &["--pinned-keys".to_owned(), path]].concat()
+}
+
+fn accepted(id: &str, body: &str) -> String {
+    format!("[untrusted peer {SENDER}, signed envelope {id}, direct message]: {body}")
+}
+
+fn replayed() -> String {
+    format!("[envelope from {SENDER} was already received; not shown again]")
+}
+
 #[test]
-fn envelope_replay_is_rejected_across_restarts_of_the_production_wiring() {
+fn inbox_envelope_replay_is_rejected_across_restarts_and_a_crash() {
     let dir = TempDir::new("replay");
-    let args = args(&dir, "127.0.0.1:12700");
-    let open = |args: &[String]| {
-        let config = parse_args(args, false).expect("valid arguments");
-        runtime::open(&config).expect("open runtime")
-    };
-    let sender = AgentId::from_bytes([8; 32]);
-    let signer = SigningKey::from_bytes(&[9; 32]);
-    let mut keys = PinnedKeys::new();
-    keys.insert(sender, signer.verifying_key());
-    let envelope = |id: &str| {
-        let env = PeerEnvelope::sign(
-            &signer,
-            id.to_owned(),
-            sender,
-            EnvelopeKind::DirectMessage,
-            "hello".to_owned(),
-        );
-        serde_json::to_vec(&env).expect("json")
-    };
+    let daemon = FakeDaemon::start();
+    let args = with_pinned_sender(&dir, &args(&dir, &daemon.addr));
 
-    let runtime = open(&with_init(&args));
-    gate_envelope(&envelope("env-1"), &sender, &keys, runtime.gate.audit()).expect("fresh");
-    drop(runtime);
+    // Run 1: accepted once, and refused when the same stored DM is read again.
+    daemon.receive(SENDER, &genuine("env-1", "hello once"));
+    let mut fae = Robot::start(&with_init(&args));
+    assert_eq!(fae.replies("/inbox"), [accepted("env-1", "hello once")]);
+    assert_eq!(fae.replies("/inbox"), [replayed()]);
+    fae.stop();
 
-    Robot::start(&args).stop();
+    // Run 2: a new process still refuses it, whoever delivers it again, and accepts a
+    // new one. Then it is killed without any chance to clean up.
+    daemon.receive(SENDER, &genuine("env-1", "hello once"));
+    daemon.receive(SENDER, &genuine("env-2", "hello twice"));
+    let mut fae = Robot::start(&args);
+    assert_eq!(
+        fae.replies("/inbox"),
+        [replayed(), replayed(), accepted("env-2", "hello twice")]
+    );
+    fae.kill();
 
-    let runtime = open(&args);
-    assert!(matches!(
-        gate_envelope(&envelope("env-1"), &sender, &keys, runtime.gate.audit()),
-        Err(GateError::ReplayedEnvelope)
-    ));
-    gate_envelope(&envelope("env-2"), &sender, &keys, runtime.gate.audit()).expect("fresh");
+    // Run 3: the crash lost nothing.
+    let mut fae = Robot::start(&args);
+    assert_eq!(fae.replies("/inbox"), [replayed(), replayed(), replayed()]);
+    fae.stop();
+
+    let audit = std::fs::read_to_string(dir.path("robot.audit.jsonl")).expect("audit");
+    assert_eq!(audit.matches("envelope_accepted").count(), 2);
+    assert_eq!(audit.matches("replayed_envelope").count(), 6);
+    assert!(!audit.contains("hello"));
+}
+
+#[test]
+fn inbox_never_shows_a_rejected_envelope() {
+    let dir = TempDir::new("forged");
+    let daemon = FakeDaemon::start();
+    let plain_args = args(&dir, &daemon.addr);
+    let args = with_pinned_sender(&dir, &plain_args);
+    let stranger = AgentId::from_bytes([7; 32]);
+    let other_key = SigningKey::from_bytes(&[10; 32]);
+    let tampered = String::from_utf8(genuine("env-1", "SECRETBODY"))
+        .expect("utf8")
+        .replace("SECRETBODY", "SECRETBODy");
+    let truncated = [ENVELOPE_DM_PREFIX, b"{\"body\":\"SECRETBODY\""].concat();
+
+    daemon.receive(SENDER, tampered.as_bytes());
+    daemon.receive(
+        SENDER,
+        &envelope_dm(&other_key, SENDER, "env-1", "SECRETBODY"),
+    );
+    // Genuinely signed, but delivered by somebody else.
+    daemon.receive(stranger, &genuine("env-1", "SECRETBODY"));
+    daemon.receive(
+        stranger,
+        &envelope_dm(&other_key, stranger, "env-1", "SECRETBODY"),
+    );
+    daemon.receive(SENDER, &truncated);
+    daemon.receive(SENDER, b"just a plain message");
+    // None of the forgeries used up the id.
+    daemon.receive(SENDER, &genuine("env-1", "the real one"));
+
+    let mut fae = Robot::start(&with_init(&args));
+    let replies = fae.replies("/inbox");
+    let rejected = |who, why| format!("[envelope from {who} rejected: {why}");
+    for (reply, expected) in replies.iter().zip([
+        rejected(SENDER, "invalid Ed25519 signature]"),
+        rejected(SENDER, "invalid Ed25519 signature]"),
+        rejected(stranger, "envelope sender does not match transport sender]"),
+        rejected(stranger, "no pinned verification key for sender]"),
+        rejected(SENDER, "invalid JSON"),
+        format!("[untrusted peer {SENDER}]: just a plain message"),
+        accepted("env-1", "the real one"),
+    ]) {
+        assert!(reply.starts_with(&expected), "{reply}");
+    }
+    assert_eq!(replies.len(), 7);
+    assert!(!replies.concat().contains("SECRETBOD"));
+    fae.stop();
+
+    // Without pinned keys, plain DMs still work and every envelope is refused.
+    let mut fae = Robot::start(&plain_args);
+    let replies = fae.replies("/inbox");
+    assert_eq!(replies.len(), 7);
+    let unpinned = replies
+        .iter()
+        .filter(|r| r.contains("no pinned verification key"));
+    assert_eq!(unpinned.count(), 4);
+    assert!(replies.iter().any(|r| r.ends_with("just a plain message")));
+    assert!(!replies.concat().contains("the real one"));
+    fae.stop();
+}
+
+#[test]
+fn a_long_envelope_is_shown_in_full() {
+    let dir = TempDir::new("long");
+    let daemon = FakeDaemon::start();
+    let args = with_pinned_sender(&dir, &args(&dir, &daemon.addr));
+    // Enough plain DMs to overflow one reply come first.
+    for _ in 0..30 {
+        daemon.receive(SENDER, "chatter ".repeat(30).as_bytes());
+    }
+    let body: String = (0..3000).map(|i| format!("é{i} ")).collect();
+    daemon.receive(SENDER, &genuine("env-long", &body));
+    let mut fae = Robot::start(&with_init(&args));
+
+    let replies = fae.replies("/inbox");
+    assert!(replies[0].ends_with("..."), "plain DMs are still cut short");
+    let shown: String = replies[1..]
+        .iter()
+        .map(|r| {
+            assert!(r.len() <= 4096);
+            assert!(r.starts_with(&format!(
+                "[untrusted peer {SENDER}, signed envelope env-long, "
+            )));
+            r.split_once("]: ").expect("label").1
+        })
+        .collect();
+    assert_eq!(shown, body);
+    fae.stop();
+}
+
+#[test]
+fn pinned_keys_fail_closed_at_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("pinned");
+    let full = with_init(&with_pinned_sender(&dir, &args(&dir, "127.0.0.1:12700")));
+    let peers = dir.path("peers.json");
+    let without_vault = [
+        "--jsonl",
+        "--transport",
+        "x0x",
+        "--audit",
+        &dir.path("a.audit.jsonl"),
+        "--pinned-keys",
+        &peers,
+    ]
+    .map(str::to_owned);
+
+    // Without a vault, replay protection would end with the process.
+    assert!(startup_error(&without_vault).contains("require --vault"));
+    let saved = std::fs::read_to_string(&peers).expect("read");
+    write_private(&peers, &saved.replace("agent_id", "agent"));
+    let err = startup_error(&full);
+    assert!(err.contains("pinned keys file: invalid JSON"), "{err}");
+    write_private(&peers, &saved);
+    std::fs::set_permissions(&peers, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    assert!(startup_error(&full).contains("insecure file"));
+    std::fs::remove_file(&peers).expect("remove");
+    assert!(startup_error(&full).contains("not found"));
+    // Nothing was created by any failed start.
+    assert_eq!(std::fs::read_dir(&dir.0).expect("dir").count(), 0);
+
+    // Names alone need no vault.
+    write_private(
+        &peers,
+        &format!(r#"{{"schema_version":1,"peers":[{{"agent_id":"{SENDER}","name":"Eve"}}]}}"#),
+    );
+    Robot::start(&without_vault).stop();
 }
 
 #[test]

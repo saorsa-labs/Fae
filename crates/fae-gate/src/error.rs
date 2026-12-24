@@ -71,6 +71,8 @@ pub enum GateError {
     EnvelopeSenderMismatch,
     #[error("no pinned verification key for sender")]
     UnknownSenderKey,
+    #[error("pinned key is not a usable Ed25519 public key")]
+    InvalidPinnedKey,
     #[error("malformed base64 signature")]
     InvalidSignatureEncoding,
 }

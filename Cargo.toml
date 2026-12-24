@@ -6,6 +6,7 @@ members = [
     "crates/fae-x0x",
     "crates/fae-io-v1",
     "crates/fae-vault",
+    "crates/fae-butler",
     "crates/fae-cli",
 ]
 
@@ -40,6 +41,7 @@ fae-gate = { path = "crates/fae-gate" }
 fae-x0x = { path = "crates/fae-x0x" }
 fae-io-v1 = { path = "crates/fae-io-v1" }
 fae-vault = { path = "crates/fae-vault" }
+fae-butler = { path = "crates/fae-butler" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{BufRead, ErrorKind};
 use std::time::{Duration, Instant};
 
@@ -87,17 +88,36 @@ pub enum SendOutcome {
     },
 }
 
-/// Verified inbound direct message whose payload is strictly `UntrustedText`.
+/// First bytes of a DM payload that carries a signed `PeerEnvelope`. The rest of the
+/// payload is the envelope JSON.
+pub const ENVELOPE_DM_PREFIX: &[u8] = b"fae-envelope/1\n";
+
+/// Payload of an inbound direct message.
+#[derive(Debug, Clone)]
+pub enum InboundBody {
+    Text(UntrustedText),
+    /// Marked as an envelope by [`ENVELOPE_DM_PREFIX`]. It has no text accessor, so one
+    /// that fails the gate cannot be shown as a plain message.
+    Envelope(SealedEnvelope),
+}
+
+/// Inbound direct message whose sender `x0xd` verified.
 #[derive(Debug, Clone)]
 pub struct InboundDm {
     pub sender: AgentId,
     pub verified: bool,
-    pub body: UntrustedText,
+    pub body: InboundBody,
 }
 
 /// Opaque wrapper around raw envelope bytes; can only be opened through `fae_gate::gate_envelope`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SealedEnvelope(Vec<u8>);
+
+impl fmt::Debug for SealedEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SealedEnvelope({} bytes, unverified)", self.0.len())
+    }
+}
 
 impl SealedEnvelope {
     pub fn from_bytes(raw: Vec<u8>) -> Self {
@@ -323,13 +343,19 @@ fn decode_sse_frame(event_name: Option<String>, data: &str, has_data: bool) -> S
     let Ok(decoded_bytes) = BASE64_STANDARD.decode(event.payload.as_bytes()) else {
         return SseFrameResult::Ignore;
     };
-    let Ok(body_text) = String::from_utf8(decoded_bytes) else {
-        return SseFrameResult::Ignore;
+    // Checked before UTF-8, so a damaged envelope is still handled as an envelope.
+    let body = if let Some(raw) = decoded_bytes.strip_prefix(ENVELOPE_DM_PREFIX) {
+        InboundBody::Envelope(SealedEnvelope::from_bytes(raw.to_vec()))
+    } else {
+        let Ok(text) = String::from_utf8(decoded_bytes) else {
+            return SseFrameResult::Ignore;
+        };
+        InboundBody::Text(UntrustedText::from_external(text))
     };
     SseFrameResult::Dm(InboundDm {
         sender,
         verified: true,
-        body: UntrustedText::from_external(body_text),
+        body,
     })
 }
 

@@ -1,4 +1,5 @@
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::Path;
 
 use crate::error::VaultError;
@@ -164,6 +165,20 @@ fn open_checked(path: &Path, write: bool) -> Result<File, VaultError> {
     Ok(file)
 }
 
+/// Read a whole owner-private file of at most `max_bytes`, with the same checks as the
+/// vault and its key file: no symlinks, special files, or group/other permissions.
+pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VaultError> {
+    let file = open_private(path, false)?;
+    let mut out = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| VaultError::io(&e))?;
+    if out.len() > max_bytes {
+        return Err(VaultError::LimitExceeded("file is too large"));
+    }
+    Ok(out)
+}
+
 /// Create a new `0600` file, failing if anything already exists at `path`.
 pub(crate) fn create_private(path: &Path) -> Result<File, VaultError> {
     let mut opts = OpenOptions::new();
@@ -200,6 +215,38 @@ pub(crate) fn sync_parent(path: &Path) -> Result<(), VaultError> {
 mod tests {
     use super::*;
     use crate::test_util::TempDir;
+
+    #[test]
+    fn read_private_file_enforces_size_type_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.path("private");
+        std::fs::write(&path, b"12345").expect("write");
+        let chmod = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        chmod(0o640);
+        assert!(matches!(
+            read_private_file(&path, 5),
+            Err(VaultError::InsecureFile(_))
+        ));
+        chmod(0o600);
+        assert_eq!(read_private_file(&path, 5), Ok(b"12345".to_vec()));
+        assert!(matches!(
+            read_private_file(&path, 4),
+            Err(VaultError::LimitExceeded(_))
+        ));
+        let link = dir.path("link");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(matches!(
+            read_private_file(&link, 5),
+            Err(VaultError::InsecureFile(_))
+        ));
+        assert_eq!(
+            read_private_file(&dir.path("missing"), 5),
+            Err(VaultError::NotFound)
+        );
+    }
 
     #[test]
     fn fifo_swapped_in_after_the_lstat_check_is_rejected_without_blocking() {

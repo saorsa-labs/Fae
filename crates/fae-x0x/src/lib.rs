@@ -15,8 +15,8 @@ mod mock;
 mod types;
 
 pub use client::{
-    DmStream, Health, InboundDm, LocalAgent, Receipt, SealedEnvelope, SendOutcome, Status,
-    X0xClient,
+    DmStream, Health, InboundBody, InboundDm, LocalAgent, Receipt, SealedEnvelope, SendOutcome,
+    Status, X0xClient, ENVELOPE_DM_PREFIX,
 };
 pub use http::LoopbackHttp;
 pub use mock::{MockTransport, RecordedCall};
@@ -42,6 +42,13 @@ mod tests {
     use fae_membrane::{AgentId, Compartment, DataTier, Label, Recipient, RecipientSet};
 
     use super::*;
+
+    fn shown(dm: &InboundDm) -> String {
+        match &dm.body {
+            InboundBody::Text(text) => text.to_escaped_display(),
+            InboundBody::Envelope(sealed) => panic!("expected text, got {sealed:?}"),
+        }
+    }
 
     fn agent(byte: u8) -> AgentId {
         AgentId::from_bytes([byte; 32])
@@ -370,8 +377,8 @@ mod tests {
         // Stopped cleanly at `event: live` before the 4th message!
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].sender, peer);
-        assert_eq!(msgs[0].body.to_escaped_display(), "hello from x0xd");
-        assert_eq!(msgs[1].body.to_escaped_display(), "multiline frame");
+        assert_eq!(shown(&msgs[0]), "hello from x0xd");
+        assert_eq!(shown(&msgs[1]), "multiline frame");
     }
 
     #[test]
@@ -416,6 +423,52 @@ mod tests {
         let sealed = SealedEnvelope::from_bytes(serde_json::to_vec(&env).expect("json"));
         let opened = sealed.open(&sender, &keys, &audit).expect("open");
         assert_eq!(opened.text().to_escaped_display(), "sealed hi");
+    }
+
+    #[test]
+    fn prefixed_dms_become_sealed_envelopes_even_when_damaged() {
+        let sender = agent(4);
+        let mock = MockTransport::new();
+        let frame = |payload: &[u8]| {
+            format!(
+                "event: direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\"}}\n\n",
+                BASE64_STANDARD.encode(payload)
+            )
+        };
+        let signer = SigningKey::from_bytes(&[5; 32]);
+        let env = PeerEnvelope::sign(
+            &signer,
+            "env-1".to_owned(),
+            sender,
+            EnvelopeKind::DirectMessage,
+            "signed hello".to_owned(),
+        );
+        let mut good = ENVELOPE_DM_PREFIX.to_vec();
+        good.extend(serde_json::to_vec(&env).expect("json"));
+        let damaged = [ENVELOPE_DM_PREFIX, b"\xff\xfe"].concat();
+        mock.set_sse_payload(
+            [&good[..], &damaged, b"fae-envelope/1 no newline"]
+                .map(frame)
+                .concat(),
+        );
+        let client = X0xClient::new(mock);
+        let mut dms = client
+            .dm_events()
+            .and_then(|mut s| s.collect_all())
+            .expect("drain")
+            .into_iter();
+
+        let mut keys = PinnedKeys::new();
+        keys.insert(sender, signer.verifying_key());
+        let (audit, _) = AuditLog::in_memory();
+        let mut open = || match dms.next().expect("dm").body {
+            InboundBody::Envelope(sealed) => sealed.open(&sender, &keys, &audit),
+            InboundBody::Text(_) => panic!("envelope shown as text"),
+        };
+        let accepted = open().expect("genuine envelope");
+        assert_eq!(accepted.text().to_escaped_display(), "signed hello");
+        assert!(matches!(open(), Err(GateError::InvalidJson { .. })));
+        assert_eq!(shown(&dms.next().expect("dm")), "fae-envelope/1 no newline");
     }
 
     #[test]
@@ -680,7 +733,7 @@ mod tests {
         let mut stream = X0xClient::new(http).dm_events().expect("stream");
         let msgs = stream.collect_all().expect("drain");
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].body.to_escaped_display(), "in pieces");
+        assert_eq!(shown(&msgs[0]), "in pieces");
         let _ = handle.join();
     }
 
@@ -719,7 +772,7 @@ mod tests {
             .collect_bounded(10, Duration::from_millis(300))
             .expect("partial results returned on timeout");
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].body.to_escaped_display(), "arrived before stall");
+        assert_eq!(shown(&msgs[0]), "arrived before stall");
         let _ = handle.join();
     }
 }

@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::taint::strip_invisible_format_chars;
+use crate::taint::{narrow_fullwidth, strip_invisible_format_chars};
 
 /// Sensitivity severity reached by the linear-time secret scanner.
 ///
@@ -191,8 +192,19 @@ fn compiled_rules() -> &'static [CompiledRule] {
     })
 }
 
+/// `text` as the rules see it: without invisible format characters, and with fullwidth
+/// ASCII narrowed, so neither can disguise a secret.
+fn normalize(text: &str) -> Cow<'_, str> {
+    let stripped = strip_invisible_format_chars(text);
+    if stripped.chars().all(|c| narrow_fullwidth(c) == c) {
+        return stripped;
+    }
+    Cow::Owned(stripped.chars().map(narrow_fullwidth).collect())
+}
+
 /// Scan `text` against all 14 ReDoS-safe secret detection rules after stripping
-/// invisible format characters (zero-width, soft hyphen, bidi, Unicode tags).
+/// invisible format characters (zero-width, soft hyphen, bidi, Unicode tags) and
+/// narrowing fullwidth ASCII.
 pub fn scan(text: &str) -> ScanResult {
     if text.is_empty() {
         return ScanResult {
@@ -201,7 +213,7 @@ pub fn scan(text: &str) -> ScanResult {
         };
     }
 
-    let normalized = strip_invisible_format_chars(text);
+    let normalized = normalize(text);
     let mut severity = Severity::Normal;
     let mut labels = Vec::new();
     for rule in compiled_rules() {
@@ -217,7 +229,7 @@ pub fn scan(text: &str) -> ScanResult {
 
 /// Redact or withhold secret-shaped text for local storage or previews.
 pub fn redact_for_storage(text: &str) -> Redacted {
-    let normalized = strip_invisible_format_chars(text);
+    let normalized = normalize(text);
     let result = scan(&normalized);
     if result.severity == Severity::Normal {
         return Redacted::Clean(text.to_owned());
@@ -427,6 +439,24 @@ mod tests {
         assert!(scan("my back\u{e0041}up code is 1234-5678")
             .labels
             .contains(&"credential_phrase"));
+
+        // Nor may fullwidth ASCII, in detection or in redaction.
+        let wide = |text: &str| -> String {
+            text.chars()
+                .map(|c| char::from_u32(c as u32 - 0x21 + 0xff01).expect("fullwidth"))
+                .collect()
+        };
+        assert!(scan(&wide("password=hunter2"))
+            .labels
+            .contains(&"password_assignment"));
+        assert_eq!(
+            redact_for_storage(&format!("key {}", wide("sk-abcdefghijklmnop"))),
+            Redacted::Masked("key [REDACTED_SENSITIVE]".to_owned())
+        );
+        assert_eq!(
+            redact_for_storage(&wide("hello!")),
+            Redacted::Clean(wide("hello!"))
+        );
 
         // Bare 64-hex AgentId must not false-positive as long_opaque_token.
         let peer_hex = "42".repeat(32);

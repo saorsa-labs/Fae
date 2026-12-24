@@ -190,15 +190,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "fae-butler"
+version = "0.1.0"
+dependencies = [
+ "fae-gate",
+ "fae-membrane",
+ "fae-vault",
+ "getrandom 0.3.4",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "static_assertions",
+ "thiserror",
+]
+
+[[package]]
 name = "fae-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
+ "fae-butler",
  "fae-gate",
  "fae-io-v1",
  "fae-membrane",
  "fae-vault",
  "fae-x0x",
+ "getrandom 0.3.4",
+ "serde",
  "serde_json",
 ]
 
