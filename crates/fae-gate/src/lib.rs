@@ -33,7 +33,7 @@ pub use envelope::{
 };
 pub use error::GateError;
 pub use matrix::{authorise_matrix, Effect, MatrixDenyReason, Origin, Taint, Verdict};
-pub use replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict};
+pub use replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict, Reserved};
 
 #[cfg(test)]
 mod tests {
@@ -607,7 +607,7 @@ mod tests {
     fn replay_store_errors_reject_and_audit_and_forgeries_never_reach_the_store() {
         struct FailingStore(Arc<std::sync::atomic::AtomicUsize>);
         impl ReplayStore for FailingStore {
-            fn check(&self, _: &AgentId, _: &str) -> Result<ReplayVerdict, GateError> {
+            fn check(&self, _: &AgentId, _: &str, _: Reserved) -> Result<ReplayVerdict, GateError> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(GateError::ReplayStoreFull)
             }
@@ -693,7 +693,12 @@ mod tests {
             full: Arc<std::sync::atomic::AtomicBool>,
         }
         impl ReplayStore for Store {
-            fn check(&self, _: &AgentId, id: &str) -> Result<ReplayVerdict, GateError> {
+            fn check(
+                &self,
+                _: &AgentId,
+                id: &str,
+                _: Reserved,
+            ) -> Result<ReplayVerdict, GateError> {
                 let seen = self.seen.lock().expect("lock").iter().any(|s| s == id);
                 Ok(if seen {
                     ReplayVerdict::Replayed

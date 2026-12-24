@@ -1,7 +1,7 @@
 use ed25519_dalek::SigningKey;
 use fae_gate::{
     gate_envelope, AuditLog, Delivery, EnvelopeKind, GateError, PeerEnvelope, PinnedKeys,
-    ReplayStore, ReplayVerdict,
+    ReplayStore, ReplayVerdict, Reserved,
 };
 use fae_membrane::{
     AgentId, Label, OwnerInputCap, OwnerText, Recipient, RecipientSet, UntrustedText,
@@ -523,11 +523,21 @@ fn replay_entries_persist_and_quotas_refuse_without_evicting() {
     let b = AgentId::from_bytes([2; 32]);
     let store = vault.replay_store();
     for _ in 0..2 {
-        assert_eq!(store.check(&a, "1"), Ok(ReplayVerdict::Fresh), "read-only");
+        assert_eq!(
+            store.check(&a, "1", Reserved::default()),
+            Ok(ReplayVerdict::Fresh),
+            "read-only"
+        );
     }
     assert_eq!(store.record(&a, "1"), Ok(()));
-    assert_eq!(store.check(&a, "1"), Ok(ReplayVerdict::Replayed));
-    assert_eq!(store.check(&b, "1"), Ok(ReplayVerdict::Fresh));
+    assert_eq!(
+        store.check(&a, "1", Reserved::default()),
+        Ok(ReplayVerdict::Replayed)
+    );
+    assert_eq!(
+        store.check(&b, "1", Reserved::default()),
+        Ok(ReplayVerdict::Fresh)
+    );
     assert_eq!(store.record(&b, "1"), Ok(()));
     drop((store, vault));
 
@@ -543,17 +553,61 @@ fn replay_entries_persist_and_quotas_refuse_without_evicting() {
     assert_eq!(store.record(&a, "1"), Ok(()));
     assert_eq!(store.record(&a, "2"), Ok(()));
     // `a` hit its own quota; counts from before the reopen are included.
-    assert_eq!(store.check(&a, "3"), Err(full.clone()));
+    assert_eq!(store.check(&a, "3", Reserved::default()), Err(full.clone()));
     assert_eq!(store.record(&a, "3"), Err(full.clone()));
     assert_eq!(store.record(&b, "2"), Ok(()));
     // Now the total is reached too.
     let c = AgentId::from_bytes([3; 32]);
-    assert_eq!(store.check(&c, "1"), Err(full));
+    assert_eq!(store.check(&c, "1", Reserved::default()), Err(full));
     // Nothing was evicted, and what is known can still be confirmed.
     for (sender, id) in [(&a, "1"), (&a, "2"), (&b, "1"), (&b, "2")] {
-        assert_eq!(store.check(sender, id), Ok(ReplayVerdict::Replayed));
+        assert_eq!(
+            store.check(sender, id, Reserved::default()),
+            Ok(ReplayVerdict::Replayed)
+        );
         assert_eq!(store.record(sender, id), Ok(()));
     }
+}
+
+#[test]
+fn envelopes_awaiting_confirmation_count_against_the_quotas() {
+    let (_fx, vault) = Fixture::new();
+    {
+        let mut state = vault.lock().unwrap();
+        state.replay.max_per_sender = 2;
+        state.replay.max_total = 3;
+    }
+    let audit = AuditLog::in_memory()
+        .0
+        .with_replay_store(Box::new(vault.replay_store()));
+    let mut keys = PinnedKeys::new();
+    let signer = SigningKey::from_bytes(&[9; 32]);
+    let [a, b] = [1, 2].map(|n| AgentId::from_bytes([n; 32]));
+    keys.insert(a, signer.verifying_key());
+    keys.insert(b, signer.verifying_key());
+    let open = |sender: AgentId, id: &str| {
+        let kind = EnvelopeKind::DirectMessage;
+        let env = PeerEnvelope::sign(&signer, id.to_owned(), sender, kind, "hi".to_owned());
+        let raw = serde_json::to_vec(&env).unwrap();
+        gate_envelope(&raw, &sender, &keys, &audit, Delivery::New).map(|_| ())
+    };
+    let full = Err(GateError::ReplayStoreFull);
+
+    assert_eq!(open(a, "1"), Ok(()));
+    assert_eq!(open(a, "2"), Ok(()));
+    assert_eq!(open(a, "3"), full, "own quota");
+    assert_eq!(open(b, "1"), Ok(()));
+    assert_eq!(open(b, "2"), full, "total");
+    // Everything that was accepted can be recorded, and nothing is counted twice.
+    assert_eq!(audit.confirm_envelopes_shown(), Ok(()));
+    let store = vault.replay_store();
+    for (sender, id) in [(a, "1"), (a, "2"), (b, "1")] {
+        let verdict = store.check(&sender, id, Reserved::default());
+        assert_eq!(verdict, Ok(ReplayVerdict::Replayed));
+    }
+    vault.lock().unwrap().replay.max_total = 4;
+    assert_eq!(open(b, "2"), Ok(()));
+    assert_eq!(audit.confirm_envelopes_shown(), Ok(()));
 }
 
 #[test]
@@ -588,6 +642,10 @@ fn read_dms_survive_reopen_are_capped_and_optional() {
     fx.tamper(|txn| put(txn, META, READ_DMS_KEY, b"junk").unwrap());
     let vault = fx.open().unwrap();
     assert!(vault.read_dms(&[id(1)]).is_err());
+    assert!(
+        vault.read_dms(&[]).unwrap().is_empty(),
+        "nothing to look up"
+    );
     vault.mark_dms_read(&[id(7)]).unwrap();
     assert_eq!(
         vault.read_dms(&[id(1), id(7)]).unwrap(),

@@ -18,6 +18,15 @@ pub enum ReplayVerdict {
     Replayed,
 }
 
+/// Envelopes that were accepted but are not recorded yet, and will need room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reserved {
+    /// Those from the sender being checked.
+    pub from_sender: usize,
+    /// Those from anyone, including that sender.
+    pub total: usize,
+}
+
 /// Remembers which `(sender, envelope_id)` pairs were accepted.
 ///
 /// Checking and recording are separate steps, because an envelope is recorded only after
@@ -27,8 +36,14 @@ pub trait ReplayStore: Send + Sync {
     /// verifies.
     ///
     /// Implementations must return an error if they are not certain, or if they would have
-    /// no room to record the pair. The envelope is rejected on error.
-    fn check(&self, sender: &AgentId, envelope_id: &str) -> Result<ReplayVerdict, GateError>;
+    /// no room to record the pair on top of those `reserved`. The envelope is rejected on
+    /// error.
+    fn check(
+        &self,
+        sender: &AgentId,
+        envelope_id: &str,
+        reserved: Reserved,
+    ) -> Result<ReplayVerdict, GateError>;
 
     /// Record a pair, or do nothing if it is recorded already.
     ///
@@ -52,7 +67,13 @@ pub struct InMemoryReplayStore {
 }
 
 impl ReplayStore for InMemoryReplayStore {
-    fn check(&self, sender: &AgentId, envelope_id: &str) -> Result<ReplayVerdict, GateError> {
+    /// Always has room, because it evicts.
+    fn check(
+        &self,
+        sender: &AgentId,
+        envelope_id: &str,
+        _: Reserved,
+    ) -> Result<ReplayVerdict, GateError> {
         let seen = self.seen.lock().map_err(|_| GateError::LockPoisoned)?;
         Ok(if seen.set.contains(&(*sender, envelope_id.to_owned())) {
             ReplayVerdict::Replayed
@@ -87,22 +108,44 @@ mod tests {
         let store = InMemoryReplayStore::default();
         let a = AgentId::from_bytes([1; 32]);
         let b = AgentId::from_bytes([2; 32]);
-        assert_eq!(store.check(&a, "0"), Ok(ReplayVerdict::Fresh));
-        assert_eq!(store.check(&a, "0"), Ok(ReplayVerdict::Fresh), "read-only");
+        assert_eq!(
+            store.check(&a, "0", Reserved::default()),
+            Ok(ReplayVerdict::Fresh)
+        );
+        assert_eq!(
+            store.check(&a, "0", Reserved::default()),
+            Ok(ReplayVerdict::Fresh),
+            "read-only"
+        );
         // Recording twice takes one place, not two.
         for _ in 0..2 {
             assert_eq!(store.record(&a, "0"), Ok(()));
         }
-        assert_eq!(store.check(&a, "0"), Ok(ReplayVerdict::Replayed));
-        assert_eq!(store.check(&b, "0"), Ok(ReplayVerdict::Fresh));
+        assert_eq!(
+            store.check(&a, "0", Reserved::default()),
+            Ok(ReplayVerdict::Replayed)
+        );
+        assert_eq!(
+            store.check(&b, "0", Reserved::default()),
+            Ok(ReplayVerdict::Fresh)
+        );
         assert_eq!(store.record(&b, "0"), Ok(()));
         for i in 2..MAX_SEEN_ENVELOPES {
             assert_eq!(store.record(&a, &i.to_string()), Ok(()));
         }
-        assert_eq!(store.check(&a, "0"), Ok(ReplayVerdict::Replayed));
+        assert_eq!(
+            store.check(&a, "0", Reserved::default()),
+            Ok(ReplayVerdict::Replayed)
+        );
         // Full: one more evicts only the oldest entry.
         assert_eq!(store.record(&a, "new"), Ok(()));
-        assert_eq!(store.check(&b, "0"), Ok(ReplayVerdict::Replayed));
-        assert_eq!(store.check(&a, "0"), Ok(ReplayVerdict::Fresh));
+        assert_eq!(
+            store.check(&b, "0", Reserved::default()),
+            Ok(ReplayVerdict::Replayed)
+        );
+        assert_eq!(
+            store.check(&a, "0", Reserved::default()),
+            Ok(ReplayVerdict::Fresh)
+        );
     }
 }

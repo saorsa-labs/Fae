@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::GateError;
-use crate::replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict};
+use crate::replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict, Reserved};
 
 /// Longest audit line accepted when reading a log back. Real records stay far below
 /// this; the cap only bounds memory on a damaged file.
@@ -597,7 +597,14 @@ impl AuditLog {
         if unconfirmed.contains(&key) {
             return Ok(ReplayVerdict::Replayed);
         }
-        let verdict = self.replay.check(sender, envelope_id)?;
+        let reserved = Reserved {
+            from_sender: unconfirmed
+                .iter()
+                .filter(|(from, _)| from == sender)
+                .count(),
+            total: unconfirmed.len(),
+        };
+        let verdict = self.replay.check(sender, envelope_id, reserved)?;
         if verdict == ReplayVerdict::Fresh {
             unconfirmed.insert(key);
         }

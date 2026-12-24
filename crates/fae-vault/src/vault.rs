@@ -413,6 +413,9 @@ impl Vault {
 
     /// Those of `dm_ids` that were marked as read and not forgotten since.
     pub fn read_dms(&self, dm_ids: &[[u8; 32]]) -> Result<HashSet<[u8; 32]>, VaultError> {
+        if dm_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
         let _state = self.lock()?;
         let read: HashSet<[u8; 32]> = self.load_read_tokens()?.into_iter().collect();
         Ok(dm_ids

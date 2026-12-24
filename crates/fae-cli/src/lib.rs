@@ -34,7 +34,9 @@ use fae_membrane::{
     escape_for_display, should_block_remote_egress, AgentId, Compartment, DataTier, Label,
     MembraneError, OwnerInputCap, OwnerText, Recipient, RecipientSet, UntrustedText,
 };
-use fae_vault::{LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault};
+use fae_vault::{
+    LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault, MAX_READ_DMS,
+};
 use fae_x0x::{
     InboundBody, InboundDm, LoopbackAddr, SendOutcome, X0xClient, X0xError, X0xTransport,
 };
@@ -282,10 +284,11 @@ pub struct Session<T: X0xTransport> {
     /// Authorised sends by `logical_id`, from the audit log and from this session.
     sends: BTreeMap<String, IntentState>,
     tail: TailRepair,
-    /// Ids of the DMs shown by `/inbox` in this session. The vault, if there is one, also
-    /// knows those of earlier sessions.
-    read: HashSet<[u8; 32]>,
-    /// DMs in outputs that the caller has not confirmed as written out yet.
+    /// Ids of the DMs shown by `/inbox` in this session, see [`remember_dms`]. The vault, if
+    /// there is one, also knows those of earlier sessions.
+    read: Vec<[u8; 32]>,
+    /// DMs in outputs that the caller has not confirmed as written out yet, or that could
+    /// not be recorded as read.
     shown: Option<Vec<[u8; 32]>>,
     stopped: bool,
 }
@@ -304,7 +307,7 @@ impl<T: X0xTransport> Session<T> {
             butler: None,
             sends: BTreeMap::new(),
             tail: TailRepair::None,
-            read: HashSet::new(),
+            read: Vec::new(),
             shown: None,
             stopped: false,
         }
@@ -513,7 +516,7 @@ impl<T: X0xTransport> Session<T> {
     /// tell. A DM without an id never counts as read.
     fn read_among(&self, dms: &[InboundDm]) -> (HashSet<[u8; 32]>, Option<String>) {
         let ids: Vec<[u8; 32]> = dms.iter().filter_map(|dm| dm.msg_id).collect();
-        let mut read = self.read.clone();
+        let mut read: HashSet<[u8; 32]> = self.read.iter().copied().collect();
         let mut problem = None;
         if let Some(vault) = &self.vault {
             match vault.read_dms(&ids) {
@@ -533,26 +536,30 @@ impl<T: X0xTransport> Session<T> {
     /// after writing them out and flushing. Returns warnings to show.
     ///
     /// Until then nothing counts as received or read, so a crash can make `/inbox` repeat
-    /// a message but never lose one.
+    /// a message but never lose one. What could not be recorded is tried again by the next
+    /// call.
     pub fn confirm_shown(&mut self) -> Vec<Output> {
         let Some(dms) = self.shown.take() else {
             return Vec::new();
         };
-        let mut warnings = Vec::new();
-        if let Err(e) = self.gate.audit().confirm_envelopes_shown() {
-            warnings.push(reply_truncated(&format!(
-                "Warning: could not record that envelopes were received, so they may be shown again after a restart: {}",
-                escaped(&e)
-            )));
+        remember_dms(&mut self.read, &dms);
+        let Err(e) = self.record_shown(&dms) else {
+            return Vec::new();
+        };
+        self.shown = Some(dms);
+        vec![reply_truncated(&format!(
+            "Warning: could not record what you have read, so messages may count as unread and envelopes may be shown again after a restart: {e}"
+        ))]
+    }
+
+    /// DMs first. If only that is recorded, an envelope is shown and accepted again after a
+    /// restart. The other way round, rereading its DM would look like a replay.
+    fn record_shown(&self, dms: &[[u8; 32]]) -> Result<(), String> {
+        if let Some(vault) = &self.vault {
+            vault.mark_dms_read(dms).map_err(|e| escaped(&e))?;
         }
-        if let Some(Err(e)) = self.vault.as_ref().map(|vault| vault.mark_dms_read(&dms)) {
-            warnings.push(reply_truncated(&format!(
-                "Warning: could not record which messages were read, so they may count as unread after a restart: {}",
-                escaped(&e)
-            )));
-        }
-        self.read.extend(dms);
-        warnings
+        let audit = self.gate.audit();
+        audit.confirm_envelopes_shown().map_err(|e| escaped(&e))
     }
 
     fn handle_inbox_command(&mut self) -> Vec<Output> {
@@ -598,7 +605,7 @@ impl<T: X0xTransport> Session<T> {
             shown.extend(dm.msg_id);
         }
         out.extend(reply_lines(&lines));
-        self.shown.get_or_insert_default().extend(shown);
+        remember_dms(self.shown.get_or_insert_default(), &shown);
         out
     }
 
@@ -1185,6 +1192,17 @@ impl<T: X0xTransport> Session<T> {
     }
 }
 
+/// Add `new` to `known`, oldest first and without repeats. Like the vault, keeps only the
+/// newest [`MAX_READ_DMS`].
+fn remember_dms(known: &mut Vec<[u8; 32]>, new: &[[u8; 32]]) {
+    for id in new {
+        if !known.contains(id) {
+            known.push(*id);
+        }
+    }
+    known.drain(..known.len().saturating_sub(MAX_READ_DMS));
+}
+
 fn supported_commands() -> Output {
     reply_truncated(&format!(
         "Fae (text-only): supported commands are {COMMANDS}."
@@ -1386,7 +1404,7 @@ mod tests {
     use std::io::Cursor;
 
     use fae_gate::{
-        AuditLog, Gate, InMemoryAuditHandle, ManualClock, ReplayStore as _, ReplayVerdict,
+        AuditLog, Gate, InMemoryAuditHandle, ManualClock, ReplayStore as _, ReplayVerdict, Reserved,
     };
     use fae_membrane::{AgentId, UntrustedText};
     use fae_vault::VaultKey;
@@ -1688,6 +1706,100 @@ mod tests {
     }
 
     #[test]
+    fn read_state_is_recorded_before_envelopes_and_failures_are_retried() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        /// Fails while `broken`, and checks what is known by the time it is called.
+        struct Store {
+            vault: Vault,
+            dms: Vec<[u8; 32]>,
+            broken: Arc<AtomicBool>,
+        }
+        impl fae_gate::ReplayStore for Store {
+            fn check(
+                &self,
+                sender: &AgentId,
+                id: &str,
+                reserved: Reserved,
+            ) -> Result<ReplayVerdict, GateError> {
+                self.vault.replay_store().check(sender, id, reserved)
+            }
+            fn record(&self, sender: &AgentId, id: &str) -> Result<(), GateError> {
+                let read = self.vault.read_dms(&self.dms).expect("read state");
+                assert_eq!(read.len(), 2, "DMs first");
+                if self.broken.load(Ordering::SeqCst) {
+                    return Err(GateError::ReplayStoreFailed("busy".to_owned()));
+                }
+                self.vault.replay_store().record(sender, id)
+            }
+        }
+        let dir = TempDir::new("confirm-order");
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let broken = Arc::new(AtomicBool::new(true));
+        let start = || {
+            let transport = MockTransport::new();
+            let peers = inbox_with_an_envelope(&transport);
+            let client = X0xClient::new(transport);
+            let mut dms = client.dm_events_backfill(INBOX_LIMIT).expect("inbox");
+            let dms = dms
+                .collect_bounded(INBOX_LIMIT, INBOX_DEADLINE)
+                .expect("inbox");
+            let (audit, handle) = AuditLog::in_memory();
+            let audit = audit.with_replay_store(Box::new(Store {
+                vault: vault.clone(),
+                dms: dms.iter().filter_map(|dm| dm.msg_id).collect(),
+                broken: Arc::clone(&broken),
+            }));
+            let gate = Gate::open(audit, Box::new(ManualClock::new(1, 0))).expect("gate");
+            let cap = OwnerInputCap::from_local_stdin(&std::io::stdin().lock());
+            let session = Session::new(gate, client, cap)
+                .with_vault(Some(vault.clone()))
+                .with_peers(peers);
+            (session, handle)
+        };
+
+        // Stopped after recording only that the DMs were read.
+        let (mut session, _) = start();
+        say(&mut session, "/inbox");
+        let warning = reply_text(&session.confirm_shown());
+        assert!(warning.contains("could not record"), "{warning}");
+        drop(session);
+
+        // The envelope is shown again, and is not taken for a replay.
+        let (mut session, audit) = start();
+        let inbox = reply_text(&say(&mut session, "/inbox"));
+        assert!(inbox.contains("sealed hi"), "{inbox}");
+        let lines = audit.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("envelope_accepted"), "{lines:?}");
+
+        // A failure is retried without another `/inbox`.
+        assert_eq!(session.confirm_shown().len(), 1);
+        broken.store(false, Ordering::SeqCst);
+        assert_eq!(session.confirm_shown(), []);
+        assert!(session.shown.is_none());
+        let inbox = reply_text(&say(&mut start().0, "/inbox"));
+        assert!(!inbox.contains("sealed hi"), "{inbox}");
+    }
+
+    #[test]
+    fn only_the_newest_read_messages_are_remembered() {
+        let id = |n: usize| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            id
+        };
+        let mut known = Vec::new();
+        remember_dms(&mut known, &[id(0), id(1), id(0)]);
+        assert_eq!(known, [id(0), id(1)]);
+        let more: Vec<_> = (1..=MAX_READ_DMS).map(id).collect();
+        remember_dms(&mut known, &more);
+        assert_eq!(known, more);
+    }
+
+    #[test]
     fn nothing_counts_as_received_unless_all_of_it_was_written_out() {
         /// Takes `room` bytes, then fails like a closed pipe.
         struct Closing {
@@ -1727,7 +1839,7 @@ mod tests {
             assert_eq!(ids.len(), 2);
             let verdict = vault
                 .replay_store()
-                .check(&AgentId::from_bytes([8; 32]), "env-1")
+                .check(&AgentId::from_bytes([8; 32]), "env-1", Reserved::default())
                 .expect("check");
             let read = vault.read_dms(&ids).expect("read state").len();
             (result.is_ok(), verdict, read)
