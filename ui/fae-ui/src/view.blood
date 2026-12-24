@@ -33,6 +33,21 @@ pub fn field_enter(e: ui.InputEvent, move send: Msg) -> ui.Reply<Msg> {
     }
 }
 
+/// What an edit of the Bar's field is, if the field got `e` just before. The field reports only its new
+/// text, but every key and every piece of typed text passes its input handler first.
+pub fn edit_after(e: ui.InputEvent) -> Edit {
+    match e.kind {
+        .Key { key, .. } => match ui.edit_key(key, e.mods) {
+            .Paste => .Pasted
+            .Undo | .Redo => .History
+            _ => .Typed { inserted: if key is ui.KeyIn.Space { 1 } else { 0 } }
+        }
+        // Return is a key, so nobody types a line break: some tool put this text in.
+        .Text { text } => if text.contains("\n") || text.contains("\r") { .Pasted } else { .Typed { inserted: ui.field_single_line(text).len() } }
+        _ => .Typed { inserted: 0 }
+    }
+}
+
 /// Swallows auto-repeat of the keys that press a focused button; a fresh press goes through.
 pub fn button_repeat(e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
@@ -82,9 +97,12 @@ priv fn rows(text: str) -> u64 {
     n
 }
 
+/// Whether `card`'s text may go on below the edge of the tall Stage.
+priv fn may_overflow(card: Card) -> bool { rows(card.shown) > STAGE_TALL_ROWS }
+
 /// The Stage's title, which says so when the text may go on below the edge.
 pub fn stage_title(card: Card) -> str {
-    if rows(card.shown) > STAGE_TALL_ROWS { "Fae needs your approval. Page Down shows the rest." } else { "Fae needs your approval" }
+    if may_overflow(card) { "Fae needs your approval. Page Down shows the rest." } else { "Fae needs your approval" }
 }
 
 /// The panel's height for what it shows.
@@ -104,14 +122,19 @@ pub fn bar_status(m: Model) -> str {
     "Return sends. Esc closes."
 }
 
-pub fn draw_bar(m: Model, mut v: ui.View<Msg>) {
+/// `edit` belongs to the caller and has to outlive the drawing: Blood draws once to offer the field an event
+/// and again to collect the edit it caused.
+pub fn draw_bar(m: Model, mut edit: Edit, mut v: ui.View<Msg>) {
     let spec = field_spec(mut v)
     let body = text_style(mut v, 13.0, INK)
     let status = text_style(mut v, 12.0, DIM)
     let panel = panel_style(mut v)
     v.col("bar", ui.Box { style: panel, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
-        v.field("say", "Ask Fae", m.draft, spec, { move text => Msg.BarEdited { text: move text } })
-        v.on_input { move e => field_enter(e, .BarEnter) }
+        v.field("say", "Ask Fae", m.draft, spec, { move text => Msg.BarEdited { text: move text, how: edit } })
+        v.on_input { move e =>
+            edit = edit_after(e)
+            field_enter(e, .BarEnter)
+        }
         if has_text(m) {
             v.scroll("replies", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
                 // Counted from the oldest, so an alert keeps its key when a newer one goes above it.
@@ -127,42 +150,57 @@ pub fn draw_bar(m: Model, mut v: ui.View<Msg>) {
 /// to the shim, which answers with it for the dialog element.
 pub const STAGE_LABEL: str = "Fae approval request"
 
-/// What a screen reader says when Approve unlocks. It repeats the text being approved, because a
-/// high-priority announcement cuts off the first reading, which began only `DWELL_MS` earlier.
-pub fn unlock_text(m: Model) -> Option<str> {
-    if !m.is_armed() { return .None }
+/// What a screen reader says when Approve unlocks, and whether it waits its turn. After a short text it does
+/// not: it cuts off the first reading, which began only `DWELL_MS` earlier, and so repeats the text. A long
+/// text unlocks once it has been scrolled, so there it waits instead.
+pub fn unlock_text(m: Model) -> Option<(str, bool)> {
+    if !m.can_approve() { return .None }
     match m.card() {
-        .Some(card) => .Some("Approve is ready. ${card.shown}")
+        .Some(card) => .Some(if may_overflow(card) { ("Approve is ready.", true) } else { ("Approve is ready. ${card.shown}", false) })
         .None => .None
     }
 }
 
+/// The scroll area with the text being approved. Each text gets one of its own, so that none starts out
+/// scrolled to where the one before it was left.
+pub fn stage_scroll_id(m: Model) -> ui.Id { ui.key("stage").child(scroll_key(m)) }
+
+priv fn scroll_key(m: Model) -> str { "scroll${m.shown_rev}" }
+
+/// Whether the end of the Stage's text is on screen, given where the scroll area and the text in it are.
+pub fn end_visible(area: ui.Rect, text: ui.Rect) -> bool {
+    // Half a point of rounding must not keep Approve locked.
+    area.h > 0.0 && text.h > 0.0 && text.y + text.h <= area.y + area.h + 0.5
+}
+
 pub fn stage_hint(m: Model) -> str {
-    if m.is_armed() { return "Return approves. Type no and Return to decline. Esc for not now." }
-    if m.focused { "Approve unlocks in a moment. Type no and Return to decline." } else { "Click here to answer." }
+    if !m.focused { return "Click here to answer." }
+    if !m.is_armed() { return "Approve unlocks in a moment. Type no and Return to decline." }
+    if !m.seen_end() { return "Page Down to the end unlocks Approve. Type no and Return to decline." }
+    "Return approves. Type no and Return to decline. Esc for not now."
 }
 
 pub fn draw_stage(m: Model, card: Card, mut v: ui.View<Msg>) {
-    let armed = m.is_armed()
+    let ready = m.can_approve()
     let spec = field_spec(mut v)
     let title = text_style(mut v, 15.0, INK)
     let body = text_style(mut v, 13.0, INK)
     let hint = text_style(mut v, 12.0, DIM)
     let panel = panel_style(mut v)
     let live = button_style(mut v, true)
-    let approve = button_style(mut v, armed)
+    let approve = button_style(mut v, ready)
     v.col("stage", ui.Box { style: panel, w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
         v.describe_dialog()
         v.describe(0, card.shown)
         v.text("title", stage_title(card), title)
-        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll(scroll_key(m), ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.text("shown", card.shown, body)
         }
         v.field("answer", "Type no to decline", m.typed, spec, { move text => Msg.StageEdited { text: move text } })
         v.on_input { move e => field_enter(e, .StageEnter) }
         v.row("choices", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
             v.button_styled("approve", "Approve", approve, .Approve)
-            if !armed { v.describe(ui.DISABLED, "") }
+            if !ready { v.describe(ui.DISABLED, "") }
             v.on_input { move e => button_repeat(e) }
             v.button_styled("later", "Not now", live, .Dismiss)
             v.on_input { move e => button_repeat(e) }
@@ -174,7 +212,7 @@ pub fn draw_stage(m: Model, card: Card, mut v: ui.View<Msg>) {
 }
 
 /// Hotkeys, the Glyph's events and Esc are bound outside both faces, so they work in either and while hidden.
-pub fn draw_panel(m: Model, mut v: ui.View<Msg>) {
+pub fn draw_panel(m: Model, mut edit: Edit, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Hotkey { id: HOTKEY_ID }, ui.Mods {}, .Hotkey)
     v.key(ui.KeyIn.Hotkey { id: GLYPH_CLICK_ID }, ui.Mods {}, .GlyphClick)
     v.key(ui.KeyIn.Hotkey { id: OPEN_BAR_ID }, ui.Mods {}, .OpenBar)
@@ -185,6 +223,6 @@ pub fn draw_panel(m: Model, mut v: ui.View<Msg>) {
     if m.face is .Stage && m.card() is .Some(card) {
         draw_stage(m, card, mut v)
     } else {
-        draw_bar(m, mut v)
+        draw_bar(m, mut edit, mut v)
     }
 }

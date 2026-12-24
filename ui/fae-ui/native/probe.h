@@ -32,7 +32,14 @@ uint32_t fae_ui_probe_glyph_menu(const uint8_t *title, size_t n);
 // The Glyph's accessibility label, and whether its picture differs from the one last asked about.
 uint64_t fae_ui_probe_glyph_label(uint8_t *buf, size_t cap);
 uint32_t fae_ui_probe_glyph_changed(void);
-// Queues Cmd and `key`, as the window server would.
+// From here on this process has a clipboard of its own, holding `text`: the user's is neither read nor
+// changed. 1 if it worked.
+uint32_t fae_ui_probe_clipboard(const uint8_t *text, size_t n);
+// Takes Ctrl+Opt+Cmd+F first, so that fae-ui finds it in use. 1 if it was free.
+uint32_t fae_ui_probe_take_hotkey(void);
+// What a logout does. Does not return.
+void     fae_ui_probe_terminate(void);
+// Queues Cmd and `key` (h, q or v), as the window server would.
 void     fae_ui_probe_command_key(uint64_t host, uint8_t key);
 
 // In-process NSAccessibility walk of the panel: one JSON object per line. Needs no AX permission.

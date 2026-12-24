@@ -10,6 +10,10 @@ pub enum Script {
     Idle
     Faults
     Sending
+    Notes
+    Long
+    Startup
+    Logout
 }
 
 pub fn script_named(name: str) -> Option<Script> {
@@ -21,6 +25,10 @@ pub fn script_named(name: str) -> Option<Script> {
         "idle" => .Some(.Idle)
         "faults" => .Some(.Faults)
         "sending" => .Some(.Sending)
+        "notes" => .Some(.Notes)
+        "long" => .Some(.Long)
+        "startup" => .Some(.Startup)
+        "logout" => .Some(.Logout)
         _ => .None
     }
 }
@@ -89,13 +97,30 @@ pub const RETURN: i32 = 13
 pub const ESCAPE: i32 = 27
 pub const PAGE_DOWN: i32 = 63_277
 
-/// Types ASCII `text` and presses Return, through the window's own event queue.
-pub fn type_line(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) needs { ui.WindowHost } {
+/// Types ASCII `text` through the window's own event queue.
+pub fn type_text(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) needs { ui.WindowHost } {
     let bytes = std.bytes.of_str(text)
     let _ = r.with_window(.Panel) { mut sh =>
         for b in bytes { let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, b.to_i32()) }
     }
+}
+
+/// Types ASCII `text` and presses Return.
+pub fn type_line(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) needs { ui.WindowHost } {
+    type_text(mut r, text)
     post_key(mut r, RETURN, false)
+}
+
+/// Presses Cmd+V with `text` on a clipboard that only this process sees. Returns whether it has one.
+pub fn paste(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) -> bool needs { ui.WindowHost, Probe } {
+    if Probe.clipboard(std.bytes.of_str(text).view_of()) != 1 { return false }
+    Probe.command_key(r.window_handle(.Panel), 'v')
+    true
+}
+
+/// Writes far more to `fae` than a pipe holds, as harmless `hello` lines. Returns whether that was accepted.
+pub fn write_backlog() -> bool needs { fae_ui.Native } {
+    fae_ui.send_line("${fae_ui.encode_hello()}\n".repeat(8_000).trim())
 }
 
 pub const PEER: str = "0000000000000000000000000000000000000000000000000000000000000001"

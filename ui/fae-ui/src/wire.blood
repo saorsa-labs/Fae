@@ -58,6 +58,14 @@ pub fn encode_say(text: str) -> str {
     out
 }
 
+/// Text the user pasted, or may have. `fae` runs no command in it, and lets it send or save nothing.
+pub fn encode_pasted(text: str) -> str {
+    let out = r#"{"type":"pasted","text":"#
+    push_json_str(mut out, text)
+    out.push("}")
+    out
+}
+
 pub fn encode_decide(ask_id: str, choice: Choice, shown_sha256: str) -> str {
     let out = r#"{"type":"decide","ask_id":"#
     push_json_str(mut out, ask_id)
@@ -88,20 +96,35 @@ priv fn decode_ask(move ask_id: str, move shown: str, move claimed: str) -> Fram
     .Ask { ask_id: move ask_id, shown: move shown, shown_sha256: move digest }
 }
 
-priv fn decode_fields(line: str) -> Frame fails { std.json.Bad } {
-    let bytes = std.bytes.of_str(line)
-    let c = std.json.Cursor.new(bytes.view_of())
-    match c.field("type")?.as_str()? {
-        "status" => decode_state(c.field("state")?.as_str()?)
-        "reply" => .Reply { text: c.field("text")?.as_str()? }
-        "retract" => .Retract { ask_id: c.field("ask_id")?.as_str()? }
-        "ask" => decode_ask(c.field("ask_id")?.as_str()?, c.field("shown")?.as_str()?, c.field("shown_sha256")?.as_str()?)
-        _ => .Bad { why: "unknown frame type" }
-    }
+priv fn decode_reply(move text: str) -> Frame {
+    if text.len() > MAX_TEXT_BYTES { return .Bad { why: "reply too long" } }
+    .Reply { text: move text }
+}
+
+priv fn decode_retract(move ask_id: str) -> Frame {
+    if !valid_ask_id(ask_id) { return .Bad { why: "bad ask id" } }
+    .Retract { ask_id: move ask_id }
+}
+
+/// A line from `fae` as `fae-io-v1` writes it. Decoding refuses an unknown or repeated field, and anything
+/// after the object.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+priv enum Line {
+    Status { state: str }
+    Reply { text: str }
+    Ask { ask_id: str, shown: str, shown_sha256: str }
+    Retract { ask_id: str }
 }
 
 pub fn decode_frame(line: str) -> Frame {
-    decode_fields(line) catch { std.json.Bad { .. } => .Bad { why: "malformed frame" } }
+    let decoded = std.json.decode<Line>(line) catch { std.json.Bad { .. } => return .Bad { why: "malformed frame" } }
+    match move decoded {
+        .Status { state } => decode_state(state)
+        .Reply { text } => decode_reply(move text)
+        .Ask { ask_id, shown, shown_sha256 } => decode_ask(move ask_id, move shown, move shown_sha256)
+        .Retract { ask_id } => decode_retract(move ask_id)
+    }
 }
 
 /// Lowercase hex SHA-256 of `shown` under `fae-io-v1`'s domain separator.

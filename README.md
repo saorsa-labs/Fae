@@ -13,7 +13,7 @@ The workspace is a text-only security foundation with zero ASR/TTS, zero Python 
 | `crates/fae-vault` | Encrypted local vault (redb + XChaCha20-Poly1305) for memories, open loops, and an offline edit outbox. Taint-preserving loads, compartment-scoped in-RAM search that never returns `T0Secret`, and a durable `ReplayStore`. |
 | `crates/fae-x0x` | Loopback-only (`127.0.0.0/8` or `::1`, IP literal only) pure-Rust HTTP/1.1 `x0xd` client with closed route allowlist (`/health`, `/status`, `/agent`, `/direct/events`, `/direct/receipts/{logical_id}`, `/direct/send`), zeroized `ApiToken`, opaque `SealedEnvelope` for DMs that carry a signed envelope, and `AuthorisedAction`-bound `send_dm`. |
 | `crates/fae-butler` | Natural-language routing with a small local model: deterministic pre-masker, strict `{"intent","more"}` parser, conservative verb safety net, verbatim span extraction, grounded brief, and `Dossier` type for later escalation. Depends on neither `fae-x0x` nor `fae-vault`, so it can only propose. |
-| `crates/fae-io-v1` | UI-free NDJSON wire protocol (`Input` / `Output`) with `BoundedText<N>`, `deny_unknown_fields`, domain-separated `shown_sha256`, and reserved speech extension points (`Via::Speech`, `State::Listening`, `State::Speaking`). |
+| `crates/fae-io-v1` | UI-free NDJSON wire protocol (`Input` / `Output`, with pasted text as an input kind of its own) with `BoundedText<N>`, `deny_unknown_fields`, domain-separated `shown_sha256`, and reserved speech extension points (`Via::Speech`, `State::Listening`, `State::Speaking`). |
 | `crates/fae-cli` | Text-only interactive REPL and `--jsonl` headless binary (`fae`) wiring `fae-io-v1 -> fae-butler -> fae-gate -> fae-membrane -> fae-vault / fae-x0x`. |
 
 ## Quickstart
@@ -50,12 +50,12 @@ Supported commands:
 - `/brief` — list what may need you: sends with an unknown outcome, waiting confirmations, open loops, and DMs that `/inbox` has not shown yet. Works without the butler
 - `/send <64-hex-agent-id> <text>` — propose a DM, review the escaped confirmation prompt and `shown_sha256`, then approve or decline. In the REPL, approving means typing `approve` and the code shown in that prompt
 - `/receipt <logical_id> [<64-hex-agent-id>]` — look up a delivery receipt. The recipient comes from the audit log unless given. A matching delivered receipt settles an unknown send as committed; a missing or expired one never marks it failed
-- `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
+- `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt; `--jsonl` asks only with `--confirm-notes`. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
 
 ## Desktop UI (macOS)
 
-[`ui/fae-ui`](ui/fae-ui/README.md) is an optional text-only front end: a menu bar item and a small panel that run `fae --jsonl`. It is a separate package in Blood with an Objective-C shim, outside the Cargo workspace, so what this README says about the workspace does not cover it, and CI does not build it.
+[`ui/fae-ui`](ui/fae-ui/README.md) is an optional text-only front end: a menu bar item and a small panel that run `fae --jsonl --confirm-notes`. It is a separate package in Blood with an Objective-C shim, outside the Cargo workspace, so what this README says about the workspace does not cover it, and CI does not build it.
 
 ## Natural language (butler)
 
@@ -112,7 +112,12 @@ When stdin is not a terminal, plain language cannot send or save anything. Slash
 
 Leaving with `/quit` or Ctrl-D turns bracketed paste off again. After Ctrl-C it stays on until your shell resets it, which most shells do at their next prompt.
 
-`--jsonl` is meant for programs and has no such rules: each `say` is one text, notes are saved without a confirmation, and approving a send takes the `ask_id` and `shown_sha256` of its confirmation.
+`--jsonl` is meant for programs, which have to say what was pasted:
+
+- `{"type":"say","via":"typed","text":"…"}` is one text that the owner typed.
+- `{"type":"pasted","text":"…"}` is one that the owner may not have written. As at a terminal, it runs no slash command and cannot send, save or approve anything, but it can look things up. A typed command with pasted arguments is a `say`.
+- Approving takes a `decide` with the `ask_id` and `shown_sha256` of the confirmation. A `decide` that claims to be pasted is not valid input.
+- **Notes are saved without a confirmation unless you pass `--confirm-notes`.** With it, `/remember` and its plain-language form ask first, as a send does, and the note is dropped if anything else is said before it is approved. It is a flag and not the default because existing scripts may have nobody to ask. Pass it from any program with a person at it; `fae-ui` always does.
 
 After changing masks, prompts or the model, re-run the held-out evaluation by hand:
 

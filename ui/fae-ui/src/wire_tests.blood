@@ -24,7 +24,30 @@ test "junk is Bad, never a trap" {
     assert fae_ui.decode_frame("") is .Bad
     assert fae_ui.decode_frame("[]") is .Bad
     assert fae_ui.decode_frame(r#"{"type":"ask","ask_id":"q"}"#) is .Bad
-    assert fae_ui.decode_frame(r#"{"type":"launch"}"#) == fae_ui.Frame.Bad { why: "unknown frame type" }
+    assert fae_ui.decode_frame(r#"{"type":"launch"}"#) == fae_ui.Frame.Bad { why: "malformed frame" }
+}
+
+test "a frame with a field fae-io-v1 does not have, or one twice, is Bad" {
+    let odd = fae_ui.Frame.Bad { why: "malformed frame" }
+    assert fae_ui.decode_frame(r#"{"type":"status","state":"ready","x":1}"#) == odd
+    assert fae_ui.decode_frame(r#"{"type":"reply","text":"a","via":"typed"}"#) == odd
+    assert fae_ui.decode_frame(r#"{"type":"reply","text":"a","text":"b"}"#) == odd
+    assert fae_ui.decode_frame(r#"{"type":"retract","ask_id":"q","why":null}"#) == odd
+    assert fae_ui.decode_frame(r#"{"type":"retract","type":"retract","ask_id":"q"}"#) == odd
+    let ask = "{\"note\":{\"a\":[1]},\"type\":\"ask\",\"ask_id\":\"q\",\"shown\":\"$SHOWN\",\"shown_sha256\":\"$DIGEST\"}"
+    assert fae_ui.decode_frame(ask) == odd
+    assert fae_ui.decode_frame(r#"{"type":"status","state":"ready"} {}"#) is .Bad
+    assert fae_ui.decode_frame(r#"{"state":"ready","type":"status"}"#) == fae_ui.Frame.Status { state: .Ready }
+}
+
+test "a reply and a retract keep to fae-io-v1's limits" {
+    let text = "x".repeat(fae_ui.MAX_TEXT_BYTES)
+    assert fae_ui.decode_frame("{\"type\":\"reply\",\"text\":\"$text\"}") == fae_ui.Frame.Reply { text: text.clone() }
+    assert fae_ui.decode_frame("{\"type\":\"reply\",\"text\":\"x$text\"}") == fae_ui.Frame.Bad { why: "reply too long" }
+    let id = "i".repeat(fae_ui.MAX_ASK_ID_BYTES)
+    assert fae_ui.decode_frame("{\"type\":\"retract\",\"ask_id\":\"$id\"}") == fae_ui.Frame.Retract { ask_id: id.clone() }
+    assert fae_ui.decode_frame("{\"type\":\"retract\",\"ask_id\":\"i$id\"}") == fae_ui.Frame.Bad { why: "bad ask id" }
+    assert fae_ui.decode_frame(r#"{"type":"retract","ask_id":""}"#) == fae_ui.Frame.Bad { why: "bad ask id" }
 }
 
 test "lines split across reads join up, and several in one read all arrive" {
@@ -43,6 +66,7 @@ test "an oversize line is dropped once and the next line still arrives" {
 
 test "what is sent is escaped JSON in the shape fae-io-v1 reads" {
     assert fae_ui.encode_say("say \"hi\"\n") == r#"{"type":"say","via":"typed","text":"say \"hi\"\n"}"#
+    assert fae_ui.encode_pasted("/x \"y\"") == r#"{"type":"pasted","text":"/x \"y\""}"#
     assert fae_ui.encode_decide("q", .Decline, "ab") == r#"{"type":"decide","ask_id":"q","via":"typed","choice":"decline","shown_sha256":"ab"}"#
 }
 

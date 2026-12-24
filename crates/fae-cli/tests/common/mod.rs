@@ -255,10 +255,18 @@ impl Robot {
 
     /// Send a line and return every frame between `Thinking` and `Ready`.
     pub fn say_via(&mut self, via: Via, text: &str) -> Vec<Output> {
-        self.write(&Input::Say {
-            via,
-            text: BoundedText::new(text).expect("fits"),
-        });
+        let bounded = BoundedText::new(text).expect("fits");
+        self.turn(&Input::Say { via, text: bounded }, text)
+    }
+
+    /// Like [`Self::say_via`], for pasted text.
+    pub fn paste(&mut self, text: &str) -> Vec<Output> {
+        let bounded = BoundedText::new(text).expect("fits");
+        self.turn(&Input::Pasted { text: bounded }, text)
+    }
+
+    fn turn(&mut self, input: &Input, text: &str) -> Vec<Output> {
+        self.write(input);
         let status = |state| Output::Status { state };
         assert_eq!(self.next(), status(State::Thinking), "after {text}");
         let mut frames = Vec::new();

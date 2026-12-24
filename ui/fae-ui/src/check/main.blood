@@ -3,8 +3,8 @@
 namespace fae_ui.check
 
 const USAGE: str = """
-usage: fae-ui-check roundtrip|dwell|a11y|focus|idle|faults|sending --fae PATH
-                    [--audit PATH] [--voiceover-mode] [--gap-ms N] [--samples N] [--idle-ms N]
+usage: fae-ui-check roundtrip|dwell|a11y|focus|idle|faults|sending|notes|long|startup|logout --fae PATH
+                    [--audit PATH] [--new-vault PATH] [--voiceover-mode] [--gap-ms N] [--samples N] [--idle-ms N]
 """
 
 priv fn number(s: str) -> Option<u64> {
@@ -32,6 +32,10 @@ priv fn turn(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mu
             .Idle => step_idle(mut r, mut a, mut run)
             .Faults => step_faults(mut r, mut a, mut run)
             .Sending => step_sending(mut r, mut a, mut run)
+            .Notes => step_notes(mut r, mut a, mut run)
+            .Long => step_long(mut r, mut a, mut run)
+            .Startup => step_startup(mut r, mut a, mut run)
+            .Logout => step_logout(mut r, mut a, mut run)
         }
         run.step += 1
         // The step may have set a new deadline, which only the next `shell` pass declares.
@@ -70,6 +74,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 cfg.fae_args.push("--audit")
                 cfg.fae_args.push(move value)
             }
+            "--new-vault" => {
+                let key = "$value.key"
+                cfg.fae_args.append_move(["--init-vault", "--vault", move value, "--vault-key-file", move key])
+            }
             "--gap-ms" | "--samples" | "--idle-ms" => {
                 let .Some(n) = number(value) else {
                     std.sys.Stdio.eprintln(USAGE)
@@ -92,6 +100,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             std.sys.Stdio.eprintln("fae-ui-check: $why here.")
             return fae_ui.EXIT_UNAVAILABLE
         }
+        if script is .Startup { run.expect("the shortcut was free", Probe.take_hotkey() == 1) }
         let code = fae_ui.run_panel(cfg) { mut r, mut a => turn(mut r, mut a, mut run) }
         run.expect("fae is gone", Probe.pid_alive(run.child) == 0)
         if code != 0 || !(run.done || run.quitting) { run.failures += 1 }

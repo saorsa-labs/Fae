@@ -10,7 +10,8 @@ const STOP_WHILE_SENDING_MS: u64 = 22_000
 /// How much of the end of `fae`'s stderr is kept to explain why it stopped.
 const STDERR_KEPT: u64 = 1_500
 
-/// The command line for `fae`: the program, `--jsonl`, and what the user put after `--`.
+/// The command line for `fae`: the program, `--jsonl`, and what the user put after `--`. Notes go through
+/// the Stage like messages, because `/remember` in the Bar can be a paste that this UI took for typing.
 pub fn fae_command(cfg: Config) -> Vec<str> needs { Native } {
     let program = cfg.fae.clone()
     if program.is_empty() {
@@ -18,7 +19,7 @@ pub fn fae_command(cfg: Config) -> Vec<str> needs { Native } {
         let n = Native.fae_beside(mut raw)
         program = if n > 0 { std.text.from_utf8_lossy(raw[0..n]) } else { "fae" }
     }
-    let argv: Vec<str> = [move program, "--jsonl"]
+    let argv: Vec<str> = [move program, "--jsonl", "--confirm-notes"]
     for a in cfg.fae_args { argv.push(a.clone()) }
     argv
 }

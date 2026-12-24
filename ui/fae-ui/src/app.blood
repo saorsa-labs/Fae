@@ -156,7 +156,7 @@ priv fn flush(mut a: App) needs { Native } {
         l.num("bytes", line.len())
         l.flag("ok", ok)
         write_log(move l)
-        // The shim has killed it, and end of file will say so.
+        // Its stdin is gone, and end of file on its stdout will say why.
         if !ok { return }
     }
 }
@@ -177,10 +177,31 @@ priv fn announce_face(mut r: ui.app.Runner<Win, Msg>, m: Model, face: Face) need
     }
 }
 
-/// Says that Approve has unlocked: once for each time the Stage arms, and never for a redraw.
+/// Says that Approve has unlocked: once each time Approve becomes available, and never for a redraw.
 priv fn announce_unlock(mut r: ui.app.Runner<Win, Msg>, mut a: App) needs { ui.WindowHost } {
-    let .Some(text) = unlock_text(a.m) else { return }
-    if say(mut r, text, false) { a.unlocks_said += 1 }
+    let .Some((text, polite)) = unlock_text(a.m) else { return }
+    if say(mut r, text, polite) { a.unlocks_said += 1 }
+}
+
+/// The Stage's text as last drawn, and where it is being scrolled to.
+@derive(Copy, Eq)
+priv struct Reading {
+    end_visible: bool = false
+    top: f32 = 0.0
+    scroll: f32 = 0.0
+}
+
+/// Only reads: `with_window` leases the window from the `Runner` in the same way, but hands out its shell
+/// and not its scene.
+priv fn read_stage(mut r: ui.app.Runner<Win, Msg>, m: Model) -> Reading {
+    let .Some(ix) = r.find_slot(.Panel) else { return Reading {} }
+    let leased = r.take_slot(ix)
+    let .Some(slot) = move leased else { return Reading {} }
+    let id = stage_scroll_id(m)
+    defer r.restore_slot(ix, move slot)
+    let .Some(area) = slot.session.scene.rect_of(id) else { return Reading {} }
+    let .Some(text) = slot.session.scene.rect_of(id.child("shown")) else { return Reading {} }
+    Reading { end_visible: end_visible(area, text), top: text.y, scroll: slot.session.scene.scroll_of(id) }
 }
 
 /// After the first turn, once the hidden panel exists: leave the Dock, take the hotkey, add the Glyph.
@@ -200,7 +221,7 @@ priv fn install(mut r: ui.app.Runner<Win, Msg>, voiceover: bool) -> Vec<str> nee
     if Native.ax_fix_parents() != 1 { failed.push("accessibility parents") }
     if Native.glyph_install(host, GLYPH_CLICK_ID, OPEN_BAR_ID, QUIT_ID) != 1 { failed.push("menu bar item") }
     if !accessory { failed.push("accessory policy") }
-    if !hotkey { failed.push("hotkey") }
+    if !hotkey { failed.push(HOTKEY.clone()) }
     Native.vo_install(host, if voiceover { 1 } else { 0 })
     failed
 }
@@ -216,18 +237,20 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
     r.wake_now()
 
     let glyph = ""
+    let reading = Reading {}
     let spoken: Face = .Hidden
     let spoken_rev: u64 = 0
     let unlocks: u64 = 0
     let heard: u64 = 0
     let draws: u64 = 0
+    let edit: Edit = .Typed { inserted: 0 }
     let exit: u8 = 0
     loop {
         let rev = a.m.shown_rev
         if !r.next(
             mut a,
             shell,
-            { _id, a, mut v => { draws += 1; draw_panel(a.m, mut v) } },
+            { _id, a, mut v => { draws += 1; draw_panel(a.m, mut edit, mut v) } },
             { mut a, move msg, mut cmds => on(mut a, move msg, mut cmds) },
         ) { break }
         a.turns += 1
@@ -244,6 +267,7 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
             Native.sync_presents(0)
             // Only now: a UI that cannot start never touches the vault or the audit log.
             start(mut r, mut a)
+            not_installed(mut a.m, failed)
             // Through the model, not by setting `face`: that would leave the Bar's field without focus.
             if !cfg.start_hidden { send(mut r, mut a, .OpenBar) }
         }
@@ -253,11 +277,25 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
             heard = 0
         }
         // This turn presented what the model held when it began. If the card is still that one,
-        // it is on screen and its dwell may start. Otherwise come back after the next present.
-        if a.m.wants_dwell() {
+        // it is on screen: its dwell may start, and its end counts as seen if it is there. Otherwise come
+        // back after the next present.
+        let unseen = a.m.face is .Stage && !a.m.seen_end()
+        if a.m.wants_dwell() || unseen {
             let pending = false
             let _ = r.with_window(.Panel) { mut sh => { pending = sh.has_pending_submit() } }
-            if rev == a.m.shown_rev && !pending { send(mut r, mut a, .StageShown { gen: a.m.gen }) } else { r.wake_now() }
+            if rev != a.m.shown_rev || pending {
+                r.wake_now()
+            } else {
+                if unseen {
+                    let now = read_stage(mut r, a.m)
+                    if now.end_visible { send(mut r, mut a, .StageEnd { rev }) }
+                    // A turn draws first and then sleeps, so what was scrolled just now would be drawn next,
+                    // but looked at only after the next event.
+                    if now != reading { r.wake_now() }
+                    reading = now
+                }
+                if a.m.wants_dwell() { send(mut r, mut a, .StageShown { gen: a.m.gen }) }
+            }
         }
         flush(mut a)
         scroll(mut r, mut a)
