@@ -127,10 +127,12 @@ It fails at once if `FAE_LLAMA_URL` is not set, or the server has another model 
 Text is scanned for API keys, private keys, seed phrases, passwords and the like before it is stored, sent, or shown to the model. The scan also sees through the usual disguises:
 
 - control, zero-width, bidirectional, private-use and other characters that show nothing or a blank, whether they split a word or stand for a space
-- unusual spaces and fullwidth letters
-- the Cyrillic and Greek letters that look most like Latin ones, dotless `ı`, and single-letter Roman numerals such as `ⅰ`
+- soft hyphens and combining marks, such as a separate accent, inside a word
+- unusual spaces, hyphens and colons
+- fullwidth, mathematical, circled and squared letters and digits, and small capitals
+- the Cyrillic and Greek letters that look most like Latin ones, Armenian `օ`, Latin `ɑ` and `ɡ`, dotless `ı`, and single-letter Roman numerals such as `ⅰ`
 
-Other lookalikes, such as mathematical or circled letters and letters with added accents, are not recognised. In text with real Russian or Greek in it, `ОТР` written wholly in lookalikes counts as a one-time code only directly before a number of 6 to 8 digits, because it is also the name of a broadcaster.
+Other lookalikes, such as superscripts and letters with a built-in accent, are not recognised. `ОТР` written wholly in lookalikes is also the name of a broadcaster. So in text with real Russian or Greek in it, that counts as a one-time code only if a number of 5 to 8 digits follows, whole or in equal groups such as `123 456`, directly or after one or two words. After words other than "code" and the like, 5 digits, round numbers, and numbers that seem to count something are left alone.
 
 What Fae does with such text:
 

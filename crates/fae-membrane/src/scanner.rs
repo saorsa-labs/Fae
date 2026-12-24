@@ -70,6 +70,8 @@ struct CompiledRule {
     gapped: Regex,
 }
 
+const OPAQUE_TOKEN: &str = "long_opaque_token";
+
 // 14 linear-time (ReDoS-safe) secret detection rules.
 // Patterns use only features supported by Rust's linear-time `regex` engine
 // (no lookaround, no backreferences) and are compiled fail-closed once.
@@ -140,7 +142,7 @@ const RAW_RULES: &[RawRule] = &[
         pattern: r"(?i)\b(?:login token|session token|cookie value|backup code|recovery code)\b",
     },
     RawRule {
-        label: "long_opaque_token",
+        label: OPAQUE_TOKEN,
         severity: Severity::LikelyCredential,
         pattern: r"\b[A-Za-z0-9+/=_-]{40,}\b",
     },
@@ -162,7 +164,7 @@ fn rule_matches(rule: &CompiledRule, view: &str) -> bool {
     } else {
         &rule.regex
     };
-    if rule.label == "long_opaque_token" {
+    if rule.label == OPAQUE_TOKEN {
         regex
             .find_iter(view)
             .any(|m| !is_benign_hex_identifier(&m.as_str().replace(GAP, "")))
@@ -265,31 +267,148 @@ fn class_len(pattern: &str) -> Option<usize> {
 }
 
 /// True for characters that a reader does not see, or sees as a blank, but that are not
-/// whitespace: whatever the display escapes, and the blank Braille pattern.
+/// whitespace: whatever the display escapes, the blank Braille pattern, the placeholder for
+/// an embedded object, the Khitan filler, and the musical null notehead.
 fn is_hidden(c: char) -> bool {
-    c == '\u{2800}' || (is_dangerous_display_char(c) && !c.is_whitespace())
+    matches!(c, '\u{2800}' | '\u{fffc}' | '\u{16fe4}' | '\u{1d159}')
+        || (is_dangerous_display_char(c) && !c.is_whitespace())
 }
 
-/// `text` as the rules see it: fullwidth ASCII narrowed, lookalike letters folded, each run
-/// of whitespace made a single space, and each run of hidden characters a single [`GAP`].
-/// Next to whitespace, or at an end of the text, hidden characters change nothing and are
-/// left out.
+/// True for the marks (`Mn` and `Me`) that are drawn over the letter before them, in the
+/// blocks for Latin, Cyrillic, Greek and symbols, and in the commonest other scripts. Vowel
+/// signs that take up room of their own are not needed: they do not pass for nothing.
+const fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{300}'..='\u{36f}'
+            | '\u{483}'..='\u{489}'
+            | '\u{591}'..='\u{5bd}'
+            | '\u{5bf}'
+            | '\u{5c1}'..='\u{5c2}'
+            | '\u{5c4}'..='\u{5c5}'
+            | '\u{5c7}'
+            | '\u{610}'..='\u{61a}'
+            | '\u{64b}'..='\u{65f}'
+            | '\u{670}'
+            | '\u{6d6}'..='\u{6dc}'
+            | '\u{6df}'..='\u{6e4}'
+            | '\u{6e7}'..='\u{6e8}'
+            | '\u{6ea}'..='\u{6ed}'
+            | '\u{900}'..='\u{902}'
+            | '\u{93c}'
+            | '\u{941}'..='\u{948}'
+            | '\u{94d}'
+            | '\u{951}'..='\u{957}'
+            | '\u{e31}'
+            | '\u{e34}'..='\u{e3a}'
+            | '\u{e47}'..='\u{e4e}'
+            | '\u{1ab0}'..='\u{1ace}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20f0}'
+            | '\u{302a}'..='\u{302d}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{a66f}'..='\u{a672}'
+            | '\u{a674}'..='\u{a67d}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// The letter `offset` places into an alphabet written as A to Z, then a to z.
+fn latin_letter(offset: u32) -> Option<char> {
+    match offset {
+        0..=25 => char::from_u32('A' as u32 + offset),
+        26..=51 => char::from_u32('a' as u32 + offset - 26),
+        _ => None,
+    }
+}
+
+/// The plain character for one that is only another style of it: mathematical, or
+/// in a circle, square or parentheses. Also makes one hyphen and one colon out of those
+/// that look the same. Regional indicators are left alone, because they make up flags.
+fn unstyled(c: char) -> Option<char> {
+    let code = c as u32;
+    Some(match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2236}' | '\u{a789}' | '\u{fe55}' => ':',
+        // Mathematical letters: 13 styles of Latin, 5 of Greek, 5 of digits. Greek has 25
+        // code points from capital alpha to omega, nabla, 25 small letters, and 7 others.
+        '\u{1d400}'..='\u{1d6a3}' => latin_letter((code - 0x1d400) % 52)?,
+        '\u{1d6a4}' => 'i',
+        '\u{1d6a5}' => 'j',
+        '\u{1d6a8}'..='\u{1d7c9}' => match (code - 0x1d6a8) % 58 {
+            capital @ 0..=24 => char::from_u32(0x391 + capital)?,
+            small @ 26..=50 => char::from_u32(0x3b1 + small - 26)?,
+            _ => return None,
+        },
+        '\u{1d7ce}'..='\u{1d7ff}' => char::from_digit((code - 0x1d7ce) % 10, 10)?,
+        // The mathematical letters that Unicode already had elsewhere.
+        'ℬ' => 'B',
+        'ℂ' | 'ℭ' => 'C',
+        'ⅅ' => 'D',
+        'ⅆ' => 'd',
+        'ℰ' => 'E',
+        'ℯ' | 'ⅇ' => 'e',
+        'ℱ' => 'F',
+        'ℊ' => 'g',
+        'ℋ' | 'ℌ' | 'ℍ' => 'H',
+        'ℎ' => 'h',
+        'ℐ' | 'ℑ' => 'I',
+        'ℹ' | 'ⅈ' => 'i',
+        'ⅉ' => 'j',
+        'ℒ' => 'L',
+        'ℓ' => 'l',
+        'ℳ' => 'M',
+        'ℕ' => 'N',
+        'ℴ' => 'o',
+        'ℙ' => 'P',
+        'ℚ' => 'Q',
+        'ℛ' | 'ℜ' | 'ℝ' => 'R',
+        'ℤ' | 'ℨ' => 'Z',
+        // Enclosed ones. Numbers from 10 are left alone.
+        '\u{2460}'..='\u{2468}' => char::from_digit(code - 0x2460 + 1, 10)?,
+        '\u{24ea}' => '0',
+        '\u{249c}'..='\u{24b5}' => latin_letter(code - 0x249c + 26)?,
+        '\u{24b6}'..='\u{24e9}' => latin_letter(code - 0x24b6)?,
+        '\u{1f110}'..='\u{1f129}' => latin_letter(code - 0x1f110)?,
+        '\u{1f130}'..='\u{1f149}' => latin_letter(code - 0x1f130)?,
+        '\u{1f150}'..='\u{1f169}' => latin_letter(code - 0x1f150)?,
+        '\u{1f170}'..='\u{1f189}' => latin_letter(code - 0x1f170)?,
+        _ => return None,
+    })
+}
+
+/// `c` without any style, see [`unstyled`]. Fullwidth ASCII counts as a style too.
+fn plain(c: char) -> char {
+    unstyled(c).unwrap_or_else(|| narrow_fullwidth(c))
+}
+
+/// `text` as the rules see it: each character made [`plain`], lookalike letters folded, each
+/// run of whitespace made a single space, and each run of hidden characters a single
+/// [`GAP`]. Next to whitespace, or at an end of the text, hidden characters change nothing
+/// and are left out. So are soft hyphens and combining marks anywhere, because nobody takes
+/// those for a space.
 fn view(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut hidden = false;
     for c in text.chars() {
-        if is_hidden(c) {
-            hidden = true;
-        } else if c.is_whitespace() {
-            hidden = false;
-            if !out.ends_with(' ') {
-                out.push(' ');
+        match c {
+            // Hidden too, but nobody reads it as a space.
+            '\u{ad}' => {}
+            // Before the marks: U+034F is both.
+            _ if is_hidden(c) => hidden = true,
+            _ if is_combining_mark(c) => {}
+            _ if c.is_whitespace() => {
+                hidden = false;
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
             }
-        } else {
-            if std::mem::take(&mut hidden) && !out.is_empty() && !out.ends_with(' ') {
-                out.push(GAP);
+            _ => {
+                if std::mem::take(&mut hidden) && !out.is_empty() && !out.ends_with(' ') {
+                    out.push(GAP);
+                }
+                out.push(plain(c));
             }
-            out.push(narrow_fullwidth(c));
         }
     }
     fold_lookalikes(out)
@@ -351,6 +470,36 @@ const fn latin_lookalike(c: char) -> Option<char> {
         'Υ' => 'Y',
         'Χ' => 'X',
         'ω' => 'w',
+        // Armenian
+        'օ' => 'o',
+        'Օ' => 'O',
+        // Latin alpha and script g, and small capitals
+        'ɑ' => 'a',
+        'ɡ' => 'g',
+        'ᴀ' => 'a',
+        'ʙ' => 'b',
+        'ᴄ' => 'c',
+        'ᴅ' => 'd',
+        'ᴇ' => 'e',
+        'ꜰ' => 'f',
+        'ɢ' => 'g',
+        'ʜ' => 'h',
+        'ɪ' => 'i',
+        'ᴊ' => 'j',
+        'ᴋ' => 'k',
+        'ʟ' => 'l',
+        'ᴍ' => 'm',
+        'ɴ' => 'n',
+        'ᴏ' => 'o',
+        'ᴘ' => 'p',
+        'ʀ' => 'r',
+        'ꜱ' => 's',
+        'ᴛ' => 't',
+        'ᴜ' => 'u',
+        'ᴠ' => 'v',
+        'ᴡ' => 'w',
+        'ʏ' => 'y',
+        'ᴢ' => 'z',
         // Dotless i, and Roman numerals
         'ı' | 'ⅰ' => 'i',
         'ⅴ' => 'v',
@@ -378,7 +527,7 @@ fn is_cyrillic_or_greek(c: char) -> bool {
 ///
 /// Of the words in the rules, only `ОТР`, a Russian broadcaster, is also a real word when
 /// written wholly in lookalikes. So it is left alone if the text has any Cyrillic or Greek
-/// letter that no Latin one looks like, unless the next word looks like a code.
+/// letter that no Latin one looks like, unless what follows looks like a code.
 fn fold_lookalikes(text: String) -> String {
     if !text.chars().any(|c| latin_lookalike(c).is_some()) {
         return text;
@@ -388,49 +537,125 @@ fn fold_lookalikes(text: String) -> String {
         .any(|c| is_cyrillic_or_greek(c) && latin_lookalike(c).is_none());
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
-    for word in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
-        rest = &rest[word.len()..];
+    for part in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let word = part.trim_end_matches(|c: char| !c.is_alphanumeric());
         // In Cyrillic, then in Greek letters.
         let is_real_word = really_foreign
-            && matches!(
-                word.trim_end_matches(|c: char| !c.is_alphanumeric()),
-                "\u{41e}\u{422}\u{420}" | "\u{39f}\u{3a4}\u{3a1}"
-            )
-            && !starts_with_code(rest);
+            && matches!(word, "\u{41e}\u{422}\u{420}" | "\u{39f}\u{3a4}\u{3a1}")
+            && !code_follows(&rest[word.len()..]);
+        rest = &rest[part.len()..];
         if is_real_word {
-            out.push_str(word);
+            out.push_str(part);
         } else {
-            out.extend(word.chars().map(|c| latin_lookalike(c).unwrap_or(c)));
+            out.extend(part.chars().map(|c| latin_lookalike(c).unwrap_or(c)));
         }
     }
     out
 }
 
-/// True if the first word in `text` is a number of 6 to 8 digits. Shorter ones may be a year
-/// or a time.
-fn starts_with_code(text: &str) -> bool {
-    let digits = text
-        .trim_start_matches(|c: char| !c.is_alphanumeric())
-        .chars()
-        .filter(|&c| c != GAP)
-        .take(9)
-        .take_while(char::is_ascii_digit)
-        .count();
-    (6..=8).contains(&digits)
+/// Words that introduce a code, in lower case. Greek with and without its accent, which
+/// [`view`] drops if it is a separate character.
+const CODE_WORDS: [&str; 9] = [
+    "is",
+    "code",
+    "код",
+    "это",
+    "пароль",
+    "κωδικός",
+    "κωδικος",
+    "είναι",
+    "ειναι",
+];
+
+/// True if `text` begins with a one-time code: 5 to 8 digits, whole or in groups of equal
+/// length, directly or after one or two words. Fewer digits may be a year or a time.
+///
+/// Unless one of [`CODE_WORDS`] is there, a number after other words is held to more: 6
+/// digits, in the same clause, and not a count, as in `120 500 viewers`.
+fn code_follows(text: &str) -> bool {
+    let mut rest = text;
+    let (mut words, mut introduced, mut new_clause) = (0, false, false);
+    loop {
+        let Some(start) = rest.find(char::is_alphanumeric) else {
+            return false;
+        };
+        new_clause |= rest[..start].contains([',', ';', '.', '!', '?']);
+        rest = &rest[start..];
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        if words == 2 {
+            return false;
+        }
+        words += 1;
+        let end = rest
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(rest.len());
+        introduced |= CODE_WORDS.contains(&rest[..end].to_lowercase().as_str());
+        rest = &rest[end..];
+    }
+
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, ' ' | '-' | GAP)))
+        .unwrap_or(rest.len());
+    let (run, after) = rest.split_at(end);
+    let run = run.replace(GAP, "");
+    // Up to the first separator that has no digit after it.
+    let groups: Vec<&str> = run
+        .split([' ', '-'])
+        .take_while(|group| !group.is_empty())
+        .collect();
+    let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
+        return false;
+    };
+    let is_code_length = |digits: usize| (5..=8).contains(&digits);
+    let whole = is_code_length(first.len());
+    let (digits, last) = if whole {
+        (first.len(), first)
+    } else {
+        let digits = first.len() * groups.len();
+        let years = first.len() == 4
+            && groups
+                .iter()
+                .all(|group| group.starts_with("19") || group.starts_with("20"));
+        let equal = groups.iter().all(|group| group.len() == first.len());
+        if years || !equal || !is_code_length(digits) {
+            return false;
+        }
+        (digits, last)
+    };
+    let round = last.ends_with("000");
+    if words == 0 || introduced {
+        return !round || (words == 0 && whole && digits >= 6);
+    }
+    let counts_something =
+        !whole && run.trim_end().contains(' ') && after.starts_with(char::is_alphabetic);
+    digits >= 6 && !new_clause && !round && !counts_something
 }
 
 /// Scan `text` against all 14 ReDoS-safe secret detection rules.
 ///
 /// Hidden characters (zero-width, soft hyphen, bidi, Unicode tags, controls, private-use,
-/// blank Braille), fullwidth ASCII, unusual whitespace, and the most common Cyrillic, Greek
-/// and other letters that look like Latin ones do not disguise a secret.
+/// blank Braille), combining marks, unusual whitespace and hyphens, fullwidth, mathematical
+/// and enclosed letters, and the most common Cyrillic, Greek and other letters that look
+/// like Latin ones do not disguise a secret.
 pub fn scan(text: &str) -> ScanResult {
     let mut severity = Severity::Normal;
     let mut labels = Vec::new();
     if !text.is_empty() {
-        let view = view(text);
+        // Prose joins words with dashes, which must not make one long token of them. Real
+        // hyphens (U+2010, U+2011) are not among these, because tokens do contain hyphens.
+        let is_dash = |c| matches!(c, '\u{2012}'..='\u{2015}');
+        let undashed = text
+            .contains(is_dash)
+            .then(|| view(&text.replace(is_dash, " ")));
+        let viewed = view(text);
         for rule in compiled_rules() {
-            if rule_matches(rule, &view) {
+            let input = match &undashed {
+                Some(undashed) if rule.label == OPAQUE_TOKEN => undashed,
+                _ => &viewed,
+            };
+            if rule_matches(rule, input) {
                 labels.push(rule.label);
                 severity = severity.max(rule.severity);
             }
@@ -447,7 +672,7 @@ fn mask(text: &str) -> String {
             .regex
             .replace_all(&output, |caps: &regex::Captures<'_>| {
                 let matched = caps.get(0).map_or("", |m| m.as_str());
-                if rule.label == "long_opaque_token" && is_benign_hex_identifier(matched) {
+                if rule.label == OPAQUE_TOKEN && is_benign_hex_identifier(matched) {
                     matched.to_owned()
                 } else {
                     "[REDACTED_SENSITIVE]".to_owned()
@@ -479,6 +704,8 @@ pub fn redact_for_storage(text: &str) -> Redacted {
     let masked = mask(&narrowed);
     // Masking has to hide the same text whether or not disguises are undone first. A rule
     // may take in one whitespace character before the secret, so whitespace is ignored.
+    // Long prose joined by dashes also differs here, which `scan` allows for. Next to a
+    // secret it is withheld, so that no kind of dash can disguise one.
     let solid = |s: &str| -> String { s.split_whitespace().collect() };
     if solid(&view(&masked)) != solid(&mask(&view(&narrowed))) {
         return Redacted::Withheld;
@@ -714,6 +941,9 @@ mod tests {
             0x1..=0x8,
             0x7F..=0x84,
             0x2800..=0x2800,
+            0xFFFC..=0xFFFC,
+            0x16FE4..=0x16FE4,
+            0x1D159..=0x1D159,
             0xE000..=0xE010,
             0xF8FF..=0xF8FF,
             0xFDD0..=0xFDEF,
@@ -729,13 +959,17 @@ mod tests {
             if (0xE0010..0xE0FF0).contains(&code) {
                 continue; // One long range; its ends are enough for the slow part.
             }
-            for text in [
-                format!("my pass{c}word is hunter2"),
-                format!("my password{c}is hunter2"),
-                format!("my{c}pass{c}word{c}is{c}hunter2"),
-                format!("back{c}up{c}code 1234"),
-            ] {
-                assert_eq!(redact_for_storage(&text), Redacted::Withheld, "{text:?}");
+            let mut texts = vec![format!("my pass{c}word is hunter2")];
+            // A soft hyphen only splits words.
+            if code != 0xAD {
+                texts.extend([
+                    format!("my password{c}is hunter2"),
+                    format!("my{c}pass{c}word{c}is{c}hunter2"),
+                    format!("back{c}up{c}code 1234"),
+                ]);
+            }
+            for text in &texts {
+                assert_eq!(redact_for_storage(text), Redacted::Withheld, "{text:?}");
             }
         }
     }
@@ -912,9 +1146,127 @@ mod tests {
         }
     }
 
+    /// Every style of the alphabet that is folded by range, in full.
+    #[test]
+    fn styled_letters_and_digits_are_read_as_plain_ones() {
+        let shifted = |first: u32, count: u32| -> String {
+            (first..first + count)
+                .map(|code| char::from_u32(code).expect("not a surrogate"))
+                .filter(|&c| plain(c) != c)
+                .map(plain)
+                .collect()
+        };
+        let upper: String = ('A'..='Z').collect();
+        let both = upper.clone() + &upper.to_lowercase();
+        assert_eq!(shifted(0x1d400, 676), both.repeat(13));
+        assert_eq!(shifted(0x24b6, 52), both);
+        assert_eq!(shifted(0x249c, 26), upper.to_lowercase());
+        for first in [0x1f110, 0x1f130, 0x1f150, 0x1f170] {
+            assert_eq!(shifted(first, 26), upper);
+        }
+        assert_eq!(shifted(0x1d7ce, 50), "0123456789".repeat(5));
+        assert_eq!(shifted(0x2460, 9), "123456789");
+        for (styled, expected) in [
+            ("𝐀𝚨𝛀𝛂𝛚𝟋", "AΑΩαω𝟋"),
+            ("𝛁𝛛𝜜𝜶𝞈𝞨", "𝛁𝛛ΑαωΩ"),
+            ("ℊℴℯℎ⓪ℓ", "goeh0l"),
+            ("🇬🇧", "🇬🇧"),
+        ] {
+            assert_eq!(styled.chars().map(plain).collect::<String>(), expected);
+        }
+    }
+
+    #[test]
+    fn restyled_and_marked_secrets_are_withheld() {
+        let (password, otp) = ("password_assignment", "one_time_code");
+        for (text, label) in [
+            ("𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝 is hunter2", password),
+            ("𝓅𝒶𝓈𝓈𝓌ℴ𝓇𝒹 is hunter2", password),
+            ("𝛒𝛊n: 1234", password),
+            ("ⓟⓐⓢⓢⓦⓞⓡⓓ is hunter2", password),
+            ("⒫⒤⒩: 1234", password),
+            ("🅿🅸🅽: 1234", password),
+            ("ᴘᴀssᴡᴏʀᴅ is hunter2", password),
+            ("ᴘᴀꜱꜱᴡᴏʀᴅ is hunter2", password),
+            ("passwօrd is hunter2", password),
+            ("pɑssword is hunter2", password),
+            ("loɡin token abc", "credential_phrase"),
+            ("password꞉ hunter2", password),
+            ("password∶ hunter2", password),
+            // Marks over, through and around letters.
+            ("pa\u{301}ssword is hunter2", password),
+            ("p\u{336}a\u{336}s\u{336}sword is hunter2", password),
+            ("p\u{20dd}i\u{20dd}n\u{20dd}: 1234", password),
+            ("pass\u{489}word\u{200b}is hunter2", password),
+            ("pa\u{ad}ss\u{301}\u{200b}word is hunter2", password),
+            // Hyphens.
+            ("one\u{2011}time code 1234", otp),
+            ("one\u{2014}time code 1234", otp),
+            ("sk\u{2010}abcdefghijklmnop", "openai_key"),
+            ("sk\u{2212}abcdefghijklmnop", "openai_key"),
+            (
+                "\u{2014}\u{2013}\u{2010}\u{2011}-BEGIN PRIVATE KEY-----",
+                "private_key_block",
+            ),
+            (
+                "AbCdEfGhIjKlMnOpQrSt\u{2011}AbCdEfGhIjKlMnOpQrSt",
+                OPAQUE_TOKEN,
+            ),
+            // Blanks.
+            ("pass\u{fffc}word is hunter2", password),
+            ("my\u{16fe4}password\u{1d159}is hunter2", password),
+            // `ОТР` near a code.
+            ("ж ОТР 123 456", otp),
+            ("ж ОТР 123-456", otp),
+            ("ж ОТР 123\u{2011}456", otp),
+            ("ж ОТР 12 34 56", otp),
+            ("ж ОТР 1 2 3 4 5 6", otp),
+            ("ОТР: 12345 ж", otp),
+            ("ОТР is 123456 ж", otp),
+            ("ОТР is 123 456 ж", otp),
+            ("ОТР код 123456", otp),
+            ("ОТР, ваш код: 123 456 (никому не говорите)", otp),
+            ("ОТР для входа 123 456", otp),
+            ("ОТР для входа 123-456 действует", otp),
+            ("ОТР ①②③④⑤⑥ ж", otp),
+            ("Ο ΟΤΡ κωδικός 123 456", otp),
+            ("Ο ΟΤΡ είναι 12345 λ", otp),
+            ("Ο ΟΤΡ ε\u{3b9}\u{301}ναι 12345 λ", otp),
+        ] {
+            let result = scan(text);
+            assert!(result.labels.contains(&label), "{text:?}: {result:?}");
+            assert_eq!(redact_for_storage(text), Redacted::Withheld, "{text:?}");
+        }
+    }
+
     #[test]
     fn foreign_text_and_harmless_controls_stay_clean() {
         for text in [
+            "cafe\u{301} au lait, re\u{301}sume\u{301} and nai\u{308}ve",
+            "Đây là tiếng Việt, và tie\u{302}\u{301}ng Vie\u{323}\u{302}t",
+            "и\u{306} та\u{308}к да\u{301}лее",
+            "हिन्दी में लिखा हुआ पाठ",
+            "ภาษาไทยที่มีสระและวรรณยุกต์",
+            "שָׁלוֹם עֲלֵיכֶם",
+            "بِسْمِ ٱللَّٰهِ",
+            "かな と カ\u{3099}、漢字、한국어",
+            "Հայերեն օրինակ",
+            "∀x ∈ ℝ: 𝑓(𝑥) = 𝑥² − 1, ratio 3∶4",
+            "🅰🅱 blood type, ① first, ② second, 1\u{fe0f}\u{20e3}",
+            "🇬🇧🇫🇷🇩🇪🇮🇹🇪🇸🇵🇹🇳🇱🇧🇪🇩🇰🇸🇪🇳🇴🇫🇮🇮🇸🇮🇪🇵🇱🇨🇿🇦🇹🇭🇺🇬🇷🇷🇴🇧🇬",
+            "responsibility—accountability—transparency, 2010–2015",
+            "Kop\u{ad}pin: 5, com\u{ad}pass\u{ad}word: north",
+            "see the picture \u{fffc} below",
+            "[pɪnː] and /piːn/",
+            // The broadcaster, near numbers that are not codes.
+            "ОТР 2023–2024, новый сезон",
+            "ОТР показал 120 500 зрителей",
+            "ОТР собрал 100000 рублей",
+            "ОТР это 250 000 зрителей",
+            "ОТР, Москва, 127427",
+            "ОТР, 12.10.2024 в 19:00",
+            "ОТР с 10 до 12, потом 123456",
+            "Ο ΟΤΡ στις 21:00, τηλ. 2101234567",
             "Смотрю ОТР вечером, а потом спать",
             "Мой пароль на столе у компьютера",
             "Сорок рублей за USB-кабель и SIM-карту",
@@ -952,6 +1304,17 @@ mod tests {
                 Redacted::Masked(format!("{before}[REDACTED_SENSITIVE]{after}"))
             );
         }
+        // Dashes in ordinary prose make no difference, but a chain as long as a token does.
+        let key = format!("{}{}", "sk-", "abcdefghijklmnop");
+        assert_eq!(
+            redact_for_storage(&format!("key {key} — thanks—bye")),
+            Redacted::Masked("key [REDACTED_SENSITIVE] — thanks—bye".to_owned())
+        );
+        let chain = "responsibility—accountability—transparency";
+        assert_eq!(
+            redact_for_storage(&format!("key {key}, {chain}")),
+            Redacted::Withheld
+        );
         // One plain and one disguised secret: masking only the first would leak the other.
         let both = format!("{0}abcdefghijklmnop {0}qrstuvwxyzаbcdef", "sk-");
         assert_eq!(redact_for_storage(&both), Redacted::Withheld);
@@ -974,6 +1337,10 @@ mod tests {
             "a\u{200b}".repeat(50_000),
             "a\u{200b}- ".repeat(25_000),
             "ОТР ".repeat(25_000) + "ж",
+            "ОТР 1 ".repeat(15_000) + "ж",
+            "ж ОТР ".to_owned() + &"1 ".repeat(50_000),
+            "p\u{301}".repeat(50_000),
+            "password\u{2014}".repeat(11_000),
         ];
         for payload in payloads {
             let start = Instant::now();
