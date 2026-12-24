@@ -107,9 +107,16 @@ pub enum InboundBody {
 pub struct InboundDm {
     pub sender: AgentId,
     pub verified: bool,
-    /// `x0xd`'s id of the signed DM, unique in its history. Reading a stored DM again
-    /// gives the same id; a second delivery of its content has another. `None` if `x0xd`
-    /// is too old to give one, or it is malformed.
+    /// BLAKE3 of the signed DM as its sender encoded it, computed by the receiving `x0xd`.
+    ///
+    /// The sender cannot choose it, nor give a new DM the id of another. It names the signed
+    /// DM and not its delivery: reading the DM again, or receiving the identical bytes again,
+    /// gives the same id. The same content signed again, as when its sender retries, has
+    /// another. So this tells what was read, while replays of a `PeerEnvelope` are detected
+    /// by the envelope's own id.
+    ///
+    /// `None` if `x0xd` is too old to give one, did not record the DM, or sent a malformed
+    /// one.
     pub msg_id: Option<[u8; 32]>,
     pub body: InboundBody,
 }

@@ -323,19 +323,22 @@ fn latin_letter(offset: u32) -> Option<char> {
 }
 
 /// The plain character for one that is only another style of it: mathematical, or
-/// in a circle, square or parentheses. Also makes one hyphen and one colon out of those
-/// that look the same. Regional indicators are left alone, because they make up flags.
+/// in a circle, square or parentheses. Also makes one hyphen, one colon and one equals sign
+/// out of those that look the same. Regional indicators are left alone, because they make up flags.
 fn unstyled(c: char) -> Option<char> {
     let code = c as u32;
     Some(match c {
-        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-        '\u{2236}' | '\u{a789}' | '\u{fe55}' => ':',
+        '\u{58a}' | '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{fe63}' => '-',
+        '\u{2236}' | '\u{a789}' | '\u{fe13}' | '\u{fe55}' => ':',
+        '\u{fe66}' => '=',
         // Mathematical letters: 13 styles of Latin, 5 of Greek, 5 of digits. Greek has 25
         // code points from capital alpha to omega, nabla, 25 small letters, and 7 others.
+        // The capitals have a second theta where the Greek block has nothing.
         '\u{1d400}'..='\u{1d6a3}' => latin_letter((code - 0x1d400) % 52)?,
         '\u{1d6a4}' => 'i',
         '\u{1d6a5}' => 'j',
         '\u{1d6a8}'..='\u{1d7c9}' => match (code - 0x1d6a8) % 58 {
+            17 => 'Θ',
             capital @ 0..=24 => char::from_u32(0x391 + capital)?,
             small @ 26..=50 => char::from_u32(0x3b1 + small - 26)?,
             _ => return None,
@@ -412,6 +415,82 @@ fn view(text: &str) -> String {
         }
     }
     fold_lookalikes(out)
+}
+
+/// Characters that begin an ANSI escape sequence: ESC, and the C1 controls that stand for ESC
+/// and a letter.
+const fn begins_escape(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1b}' | '\u{90}' | '\u{98}' | '\u{9b}' | '\u{9d}'..='\u{9f}'
+    )
+}
+
+/// The length of the escape sequence that `text` begins with, and the string that it
+/// carries, such as a window title or the target of a link.
+///
+/// An incomplete one is only as long as what introduces it, so that it hides nothing. Looks
+/// no further than the next control character, which keeps many incomplete ones linear.
+fn escape_sequence(text: &str) -> (usize, &str) {
+    let mut chars = text.chars();
+    // The C1 controls take two bytes, like ESC and a letter.
+    let (kind, intro) = match chars.next() {
+        Some('\u{90}') => ('P', 2),
+        Some('\u{98}') => ('X', 2),
+        Some('\u{9b}') => ('[', 2),
+        Some('\u{9d}') => (']', 2),
+        Some('\u{9e}') => ('^', 2),
+        Some('\u{9f}') => ('_', 2),
+        _ => match chars.next() {
+            Some(kind @ ('P' | 'X' | '[' | ']' | '^' | '_')) => (kind, 2),
+            _ => (' ', 1),
+        },
+    };
+    let body = &text[intro..];
+    let (rest, first_final) = match kind {
+        '[' => (body.trim_start_matches(|c| matches!(c, '0'..='?')), '@'),
+        ' ' => (body, '0'),
+        _ => {
+            let (string, rest) = body.split_at(body.find(char::is_control).unwrap_or(body.len()));
+            return ["\u{7}", "\u{9c}", "\u{1b}\\"]
+                .iter()
+                .find(|end| rest.starts_with(**end))
+                .map_or((intro, ""), |end| {
+                    (intro + string.len() + end.len(), string)
+                });
+        }
+    };
+    // Intermediate characters, then a final one.
+    let rest = rest.trim_start_matches(|c| matches!(c, ' '..='/'));
+    if rest.starts_with(|c| (first_final..='~').contains(&c)) {
+        (text.len() - rest.len() + 1, "")
+    } else {
+        (intro, "")
+    }
+}
+
+/// `text` with each escape sequence made one [`GAP`], and the strings that were in them.
+/// `None` if there are no sequences.
+fn without_escape_sequences(text: &str) -> Option<(String, String)> {
+    let mut rest = text;
+    let (mut out, mut strings) = (String::new(), String::new());
+    while let Some(at) = rest.find(begins_escape) {
+        let (before, sequence) = rest.split_at(at);
+        let (len, string) = escape_sequence(sequence);
+        out.push_str(before);
+        out.push(GAP);
+        if !string.is_empty() {
+            // No rule matches across a comma between spaces.
+            strings.push_str(" , ");
+            strings.push_str(string);
+        }
+        rest = &sequence[len..];
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(rest);
+    Some((out, strings))
 }
 
 /// The Latin letter that another one looks the same as. Deliberately small: it only has to
@@ -537,13 +616,17 @@ fn fold_lookalikes(text: String) -> String {
         .any(|c| is_cyrillic_or_greek(c) && latin_lookalike(c).is_none());
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
+    let mut previous = "";
     for part in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
         let word = part.trim_end_matches(|c: char| !c.is_alphanumeric());
         // In Cyrillic, then in Greek letters.
         let is_real_word = really_foreign
             && matches!(word, "\u{41e}\u{422}\u{420}" | "\u{39f}\u{3a4}\u{3a1}")
-            && !code_follows(&rest[word.len()..]);
+            && !code_follows(previous, &rest[word.len()..]);
         rest = &rest[part.len()..];
+        if !word.is_empty() {
+            previous = word;
+        }
         if is_real_word {
             out.push_str(part);
         } else {
@@ -553,84 +636,341 @@ fn fold_lookalikes(text: String) -> String {
     out
 }
 
-/// Words that introduce a code, in lower case. Greek with and without its accent, which
-/// [`view`] drops if it is a separate character.
-const CODE_WORDS: [&str; 9] = [
-    "is",
-    "code",
-    "код",
-    "это",
-    "пароль",
-    "κωδικός",
-    "κωδικος",
-    "είναι",
-    "ειναι",
+// Words are in lower case. Greek ones are there with and without the accent, which [`view`]
+// drops if it is a separate character.
+
+/// Words for a code.
+const CODE_NOUNS: [&str; 5] = ["code", "код", "пароль", "κωδικός", "κωδικος"];
+
+/// Words that introduce a code, but also anything else.
+const COPULAS: [&str; 4] = ["is", "это", "είναι", "ειναι"];
+
+/// Words that say something about the code before them. After a number, any other word is
+/// taken for what it counts.
+const AFTER_CODE: [&str; 27] = [
+    "действует",
+    "действителен",
+    "действительна",
+    "действительно",
+    "истекает",
+    "истечёт",
+    "истечет",
+    "годен",
+    "активен",
+    "работает",
+    "никому",
+    "не",
+    "діє",
+    "дійсний",
+    "працює",
+    "нікому",
+    "ισχύει",
+    "ισχυει",
+    "λήγει",
+    "ληγει",
+    "μην",
+    "valid",
+    "expires",
+    "active",
+    "works",
+    "never",
+    "do",
 ];
 
-/// True if `text` begins with a one-time code: 5 to 8 digits, whole or in groups of equal
-/// length, directly or after one or two words. Fewer digits may be a year or a time.
+const PHONE_WORDS: [&str; 7] = [
+    "тел",
+    "телефон",
+    "τηλ",
+    "τηλέφωνο",
+    "τηλεφωνο",
+    "tel",
+    "phone",
+];
+
+/// True if `word` is one of `words`, whether or not it is capitalised, or has lookalikes for
+/// some of its letters.
+fn is_among(word: &str, words: &[&str]) -> bool {
+    let fold = |c| latin_lookalike(c).unwrap_or(c);
+    // The capital of a letter can have a lookalike that the small one does not have.
+    let lower: String = word.to_lowercase().chars().map(fold).collect();
+    let folded = word.chars().map(fold).collect::<String>().to_lowercase();
+    words.iter().any(|known| {
+        let known = || known.chars().map(fold);
+        known().eq(lower.chars()) || known().eq(folded.chars())
+    })
+}
+
+/// The groups of digits that `run` begins with, what joins them, and the rest of it.
 ///
-/// Unless one of [`CODE_WORDS`] is there, a number after other words is held to more: 6
-/// digits, in the same clause, and not a count, as in `120 500 viewers`.
-fn code_follows(text: &str) -> bool {
-    let mut rest = text;
-    let (mut words, mut introduced, mut new_clause) = (0, false, false);
+/// They are joined by single spaces and hyphens, which can mix and then count as hyphens, or
+/// by one of `./_` throughout. A hyphen can have a space on both sides.
+fn digit_groups(run: &str) -> (Vec<&str>, Option<char>, &str) {
+    let mut groups = Vec::new();
+    let mut joint = None;
+    let mut rest = run;
     loop {
-        let Some(start) = rest.find(char::is_alphanumeric) else {
-            return false;
-        };
-        new_clause |= rest[..start].contains([',', ';', '.', '!', '?']);
-        rest = &rest[start..];
-        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+        let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        groups.push(&rest[..rest.len() - digits.len()]);
+        rest = digits;
+        let next = [
+            (" - ", '-'),
+            ("-", '-'),
+            (" ", ' '),
+            (".", '.'),
+            ("/", '/'),
+            ("_", '_'),
+        ]
+        .into_iter()
+        .find_map(|(joint, kind)| Some((rest.strip_prefix(joint)?, kind)))
+        .filter(|(tail, _)| tail.starts_with(|c: char| c.is_ascii_digit()));
+        let Some((tail, kind)) = next else {
             break;
+        };
+        joint = match joint {
+            None => Some(kind),
+            Some(before) if before == kind => joint,
+            Some(' ' | '-') if matches!(kind, ' ' | '-') => Some('-'),
+            _ => break,
+        };
+        rest = tail;
+    }
+    (groups, joint, rest)
+}
+
+fn is_year(group: &str) -> bool {
+    group.len() == 4 && (group.starts_with("19") || group.starts_with("20"))
+}
+
+/// True if 10 or more digits are as many as in a phone number, and begin like one: in
+/// Russia, Ukraine or Greece, with or without the country code.
+fn is_phone_shaped(digits: &str) -> bool {
+    match digits.len() {
+        10 => !digits.starts_with(['1', '3', '5', '7']),
+        11 => digits.starts_with(['7', '8']),
+        12 => digits.starts_with('3'),
+        _ => false,
+    }
+}
+
+/// True if `groups` can be a code, and not a date, a time, a price, a list, an IP address or a
+/// phone number.
+fn can_be_a_code(groups: &[&str], joint: Option<char>) -> bool {
+    let digits = groups.concat();
+    let shortest = groups.iter().map(|group| group.len()).min().unwrap_or(0);
+    let equal = groups.iter().all(|group| group.len() == shortest);
+    let dotted = matches!(joint, Some('.' | '/'));
+    let is_ip = joint == Some('.')
+        && groups.len() == 4
+        && groups.iter().all(|group| group.parse::<u8>().is_ok());
+    let grouped_like_one = if groups.len() == 1 {
+        true
+    } else if equal {
+        !groups.iter().all(|group| is_year(group))
+            && (shortest > 2 || (!dotted && digits.len() <= 8))
+    } else {
+        groups.len() == 2 && shortest > 1 && !dotted && !groups.iter().any(|group| is_year(group))
+    };
+    digits.len() >= 5 && grouped_like_one && !is_ip && !is_phone_shaped(&digits)
+}
+
+fn starts_with_digit(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// What the words around the number after `ОТР` say about it. `words` and `new_clause` are
+/// only about what is between the two.
+#[derive(Default)]
+struct Lead {
+    words: usize,
+    /// One of [`CODE_NOUNS`] is there.
+    named: bool,
+    /// Or one of [`COPULAS`].
+    introduced: bool,
+    /// The number is said to be a phone number.
+    phone: bool,
+    new_clause: bool,
+}
+
+impl Lead {
+    /// Returns it with the text from the number on. `previous` is the word before `ОТР`,
+    /// and `text` what follows it. `None` without a number after at most three words.
+    fn read<'a>(previous: &str, text: &'a str) -> Option<(Self, &'a str)> {
+        let mut lead = Self {
+            phone: is_among(previous, &PHONE_WORDS),
+            ..Self::default()
+        };
+        let mut rest = text;
+        loop {
+            let (between, tail) = rest.split_at(rest.find(char::is_alphanumeric)?);
+            lead.new_clause |= between.contains([',', ';', '.', '!', '?']);
+            if starts_with_digit(tail) {
+                lead.phone |= between.trim_end_matches([' ', '(', GAP]).ends_with('+');
+                return Some((lead, tail));
+            }
+            if lead.words == 3 {
+                return None;
+            }
+            lead.words += 1;
+            let end = tail
+                .find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(tail.len());
+            let (word, tail) = tail.split_at(end);
+            lead.phone |= is_among(word, &PHONE_WORDS);
+            lead.note(word);
+            rest = tail;
         }
-        if words == 2 {
-            return false;
-        }
-        words += 1;
-        let end = rest
-            .find(|c: char| !c.is_alphanumeric())
-            .unwrap_or(rest.len());
-        introduced |= CODE_WORDS.contains(&rest[..end].to_lowercase().as_str());
-        rest = &rest[end..];
     }
 
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, ' ' | '-' | GAP)))
-        .unwrap_or(rest.len());
-    let (run, after) = rest.split_at(end);
-    let run = run.replace(GAP, "");
+    /// Take in a word before or after the number.
+    fn note(&mut self, word: &str) {
+        self.named |= is_among(word, &CODE_NOUNS);
+        self.introduced |= self.named || is_among(word, &COPULAS);
+    }
+}
+
+/// The groups of `run` if it is a plain number for a code: 5 to 8 digits, whole or in equal
+/// groups joined by single spaces and hyphens. Also says whether all of those are spaces.
+fn plain_groups(run: &str) -> Option<(Vec<&str>, bool)> {
+    let end = run
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, ' ' | '-')))
+        .unwrap_or(run.len());
     // Up to the first separator that has no digit after it.
-    let groups: Vec<&str> = run
+    let mut groups: Vec<&str> = run[..end]
         .split([' ', '-'])
         .take_while(|group| !group.is_empty())
         .collect();
-    let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
+    let first = groups.first()?.len();
+    if first >= 5 {
+        groups.truncate(1);
+    } else if !groups.iter().all(|group| group.len() == first)
+        || groups.iter().all(|group| is_year(group))
+    {
+        return None;
+    }
+    let digits = first * groups.len();
+    let spaced = !run[..digits + groups.len() - 1].contains('-');
+    (5..=8).contains(&digits).then_some((groups, spaced))
+}
+
+/// True if `groups` are those of a number such as `1 234 567`.
+fn is_large_number(groups: &[&str]) -> bool {
+    groups.len() > 1 && groups[0].len() <= 3 && groups[1..].iter().all(|group| group.len() == 3)
+}
+
+/// True if a number that is not a plain one says how many or how much, or is a range such as
+/// `500-1500`. `counts` if what follows it can be counted.
+fn is_count_or_range(lead: &Lead, groups: &[&str], joint: Option<char>, counts: bool) -> bool {
+    let whole = groups.len() == 1;
+    let hyphenated = !whole && joint == Some('-');
+    let large = is_large_number(groups) && matches!(joint, Some(' ' | '.' | '-'));
+    let longer = groups
+        .last()
+        .is_some_and(|last| last.len() > groups[0].len());
+    let is_count = if lead.words == 0 {
+        large && (longer || groups.len() > 2)
+    } else {
+        whole || large || hyphenated
+    };
+    let is_range = hyphenated && longer && lead.words > 0 && !lead.introduced;
+    (counts && is_count) || is_range
+}
+
+/// True if `text`, which follows the word `ОТР`, begins with a one-time code: at least 5
+/// digits, whole or in groups, directly or after up to three words. Fewer digits may be a
+/// year or a time. `previous` is the word before `ОТР`.
+///
+/// Unless one of [`CODE_NOUNS`] or [`COPULAS`] is there, a number after other words is held
+/// to more: 6 digits, in the same clause, and not a count, as in `120 500 viewers`.
+///
+/// [`plain_groups`] after at most two words are the usual case. Everything else is more often
+/// no code, so it is also checked for what else such numbers are in prose.
+fn code_follows(previous: &str, text: &str) -> bool {
+    let Some((mut lead, rest)) = Lead::read(previous, text) else {
         return false;
     };
-    let is_code_length = |digits: usize| (5..=8).contains(&digits);
-    let whole = is_code_length(first.len());
-    let (digits, last) = if whole {
-        (first.len(), first)
-    } else {
-        let digits = first.len() * groups.len();
-        let years = first.len() == 4
-            && groups
-                .iter()
-                .all(|group| group.starts_with("19") || group.starts_with("20"));
-        let equal = groups.iter().all(|group| group.len() == first.len());
-        if years || !equal || !is_code_length(digits) {
-            return false;
-        }
-        (digits, last)
-    };
-    let round = last.ends_with("000");
-    if words == 0 || introduced {
-        return !round || (words == 0 && whole && digits >= 6);
+    let is_part = |c: char| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '/' | '_' | GAP);
+    let (run, after) = rest.split_at(rest.find(|c| !is_part(c)).unwrap_or(rest.len()));
+    let run = run.replace(GAP, "");
+    let (mut groups, joint, mut tail) = digit_groups(&run);
+
+    // The word after the number, if only spaces and hyphens are in between.
+    let adjacent = tail.trim_matches([' ', '-']).is_empty();
+    let next = after
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .filter(|word| adjacent && word.starts_with(char::is_alphabetic));
+    if let Some(word) = next {
+        lead.note(word);
     }
-    let counts_something =
-        !whole && run.trim_end().contains(' ') && after.starts_with(char::is_alphabetic);
-    digits >= 6 && !new_clause && !round && !counts_something
+    let counts = !lead.named
+        && next.is_some_and(|word| !is_among(word, &AFTER_CODE) && !is_among(word, &COPULAS));
+
+    let whole = groups.first().is_some_and(|first| first.len() >= 5);
+    if whole {
+        tail = &run[groups[0].len()..];
+        groups.truncate(1);
+    }
+    match plain_groups(&run).filter(|_| lead.words <= 2) {
+        Some((plain, spaced)) => {
+            let unintroduced = lead.words > 0 && !lead.introduced;
+            if unintroduced && counts && spaced && is_large_number(&plain) {
+                return false;
+            }
+            groups = plain;
+        }
+        None => {
+            // More groups, a time or decimals follow.
+            let goes_on = tail
+                .strip_prefix(['-', '.', '/', '_'])
+                .or_else(|| after.strip_prefix([',', ':']).filter(|_| tail.is_empty()))
+                .is_some_and(starts_with_digit);
+            let counts = counts
+                || (!lead.named && adjacent && after.starts_with(['₽', '₴', '€', '$', '£', '%']));
+            if lead.phone
+                || goes_on
+                || !can_be_a_code(&groups, joint)
+                || is_count_or_range(&lead, &groups, joint, counts)
+            {
+                return false;
+            }
+        }
+    }
+
+    let digits: usize = groups.iter().map(|group| group.len()).sum();
+    let round = groups.last().is_some_and(|last| last.ends_with("000"));
+    if lead.words == 0 || lead.introduced {
+        return !round || (lead.words == 0 && whole && digits >= 6);
+    }
+    digits >= 6 && !lead.new_clause && !round
+}
+
+/// What the rules are matched against.
+struct Views {
+    text: String,
+    /// With dashes made spaces. Prose joins words with dashes, which must not make one long
+    /// token of them. Real hyphens (U+2010, U+2011) are not among these, because tokens do
+    /// contain hyphens.
+    undashed: Option<String>,
+}
+
+impl Views {
+    fn of(text: &str) -> Self {
+        let is_dash = |c| matches!(c, '\u{2012}'..='\u{2015}');
+        Self {
+            text: view(text),
+            undashed: text
+                .contains(is_dash)
+                .then(|| view(&text.replace(is_dash, " "))),
+        }
+    }
+
+    fn matches(&self, rule: &CompiledRule) -> bool {
+        let input = match &self.undashed {
+            Some(undashed) if rule.label == OPAQUE_TOKEN => undashed,
+            _ => &self.text,
+        };
+        rule_matches(rule, input)
+    }
 }
 
 /// Scan `text` against all 14 ReDoS-safe secret detection rules.
@@ -639,23 +979,20 @@ fn code_follows(text: &str) -> bool {
 /// blank Braille), combining marks, unusual whitespace and hyphens, fullwidth, mathematical
 /// and enclosed letters, and the most common Cyrillic, Greek and other letters that look
 /// like Latin ones do not disguise a secret.
+///
+/// Nor do ANSI escape sequences. The text is scanned as a terminal shows it, without them,
+/// but also with only the control characters left out, and so are the strings in them:
+/// what a terminal swallows is still there for whoever reads the text elsewhere.
 pub fn scan(text: &str) -> ScanResult {
     let mut severity = Severity::Normal;
     let mut labels = Vec::new();
     if !text.is_empty() {
-        // Prose joins words with dashes, which must not make one long token of them. Real
-        // hyphens (U+2010, U+2011) are not among these, because tokens do contain hyphens.
-        let is_dash = |c| matches!(c, '\u{2012}'..='\u{2015}');
-        let undashed = text
-            .contains(is_dash)
-            .then(|| view(&text.replace(is_dash, " ")));
-        let viewed = view(text);
+        let mut views = vec![Views::of(text)];
+        if let Some((shown, strings)) = without_escape_sequences(text) {
+            views.extend([Views::of(&shown), Views::of(&strings)]);
+        }
         for rule in compiled_rules() {
-            let input = match &undashed {
-                Some(undashed) if rule.label == OPAQUE_TOKEN => undashed,
-                _ => &viewed,
-            };
-            if rule_matches(rule, input) {
+            if views.iter().any(|view| view.matches(rule)) {
                 labels.push(rule.label);
                 severity = severity.max(rule.severity);
             }
@@ -1170,6 +1507,9 @@ mod tests {
             ("𝐀𝚨𝛀𝛂𝛚𝟋", "AΑΩαω𝟋"),
             ("𝛁𝛛𝜜𝜶𝞈𝞨", "𝛁𝛛ΑαωΩ"),
             ("ℊℴℯℎ⓪ℓ", "goeh0l"),
+            // The second capital theta, in each style.
+            ("𝚹𝛳𝜭𝝧𝞡", "ΘΘΘΘΘ"),
+            ("\u{58a}\u{fe63}\u{fe13}\u{fe66}", "--:="),
             ("🇬🇧", "🇬🇧"),
         ] {
             assert_eq!(styled.chars().map(plain).collect::<String>(), expected);
@@ -1204,6 +1544,13 @@ mod tests {
             ("one\u{2014}time code 1234", otp),
             ("sk\u{2010}abcdefghijklmnop", "openai_key"),
             ("sk\u{2212}abcdefghijklmnop", "openai_key"),
+            ("one\u{58a}time code 1234", otp),
+            ("one\u{fe63}time code 1234", otp),
+            ("sk\u{fe63}abcdefghijklmnop", "openai_key"),
+            // Colons and equals signs.
+            ("password\u{fe13} hunter2", password),
+            ("password\u{fe66}hunter2", password),
+            ("api_key\u{fe66}abc123", "api_key_assignment"),
             (
                 "\u{2014}\u{2013}\u{2010}\u{2011}-BEGIN PRIVATE KEY-----",
                 "private_key_block",
@@ -1236,6 +1583,174 @@ mod tests {
             let result = scan(text);
             assert!(result.labels.contains(&label), "{text:?}: {result:?}");
             assert_eq!(redact_for_storage(text), Redacted::Withheld, "{text:?}");
+        }
+    }
+
+    /// `ОТР` in text that is really Russian or Greek, near what is a code all the same.
+    #[test]
+    fn a_code_after_the_broadcasters_name_is_found_however_it_is_written() {
+        for text in [
+            // Other separators.
+            "ж ОТР 123.456",
+            "ж ОТР 123/456",
+            "ж ОТР 123_456",
+            "ж ОТР 123 - 456",
+            "ОТР 123.456 ж",
+            "ОТР 123 - 456 ж",
+            "ОТР 123\u{200b}.456 ж",
+            "ОТР для входа 123.456",
+            "ОТР для входа 123 - 456",
+            // Unequal groups, and more than 8 digits.
+            "ж ОТР 1234 56",
+            "ОТР 123 4567 ж",
+            "ОТР: 123-4567 ж",
+            "ОТР для входа 1234 56 никому",
+            "ж ОТР 123456789",
+            "ж ОТР 1234567890",
+            "ОТР 1234 5678 9012 ж",
+            "ОТР код 123456789 ж",
+            // A plain one is found whatever follows.
+            "ОТР 123 456.7 ж",
+            "ж ОТР 123 456 - 7",
+            // Three words, and lookalikes in the word that introduces it.
+            "ОТР ваш новый код 123456",
+            "ОТР ваш новый код 12345 ж",
+            "ОТР для твоего входа 123456",
+            "ОТР соdе 12345 ж",
+            "ОТР СОDЕ 12345 ж",
+            "ОТР KОД 12345 ж",
+            "Ο ΟΤΡ ΚΩΔΙΚΟΣ 12345",
+            // The next word is not what the number counts.
+            "ОТР для входа 123 456 действует",
+            "ОТР для входа 123 456 Действует 5 минут",
+            "ОТР для входа 123 456 никому не говорите",
+            "ОТР: ваш 123 456 код",
+            "ОТР: ваш 12345 код",
+            "ОТР для твоего входа 123456 это код",
+            "ОТР для входа 123456789 это код",
+            "ОТР для входа 123.456 это код",
+            "ОТР для входа 123 456 valid",
+            "Ο ΟΤΡ για είσοδο 123 456 ισχύει",
+        ] {
+            let result = scan(text);
+            assert_eq!(result.labels, ["one_time_code"], "{text:?}");
+            assert_eq!(redact_for_storage(text), Redacted::Withheld, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn other_numbers_after_the_broadcasters_name_stay_clean() {
+        for text in [
+            // Dates, times and years.
+            "ОТР 25.12.24, ж",
+            "ОТР 25.12.2024 ж",
+            "ОТР 25/12/2024 ж",
+            "ОТР 2024-12-25 ж",
+            "ОТР 2023/24 ж",
+            "ОТР 2023/2024 ж",
+            "ОТР 2023 - 2024 ж",
+            "ОТР 19.00-20.30 ж",
+            "ОТР 19:00 - 20:30 ж",
+            "ОТР показал 2024 45 ж",
+            // Phone numbers, by their shape or by the word for one.
+            "ОТР 123-45-67 ж",
+            "ОТР 8 495 123-45-67 ж",
+            "ОТР +7 495 123-45-67 ж",
+            "ОТР +7 (495) 123-45-67 ж",
+            "ОТР 044 123 45 67 ж",
+            "ОТР 0441234567 ж",
+            "ОТР +123 456 789 ж",
+            "ОТР телефон 123 4567 ж",
+            "тел. ОТР 123 4567 ж",
+            "ОТР звоните 123-4567 ж",
+            // IP addresses, versions and lists.
+            "ОТР 192.168.1.1 ж",
+            "ОТР 192.168.100.101 ж",
+            "ОТР 192.168.100.101:8080 ж",
+            "ОТР 1.2.3.4.5 ж",
+            "ОТР серии 10 11 12 13 14 ж",
+            // Counts, prices and ranges.
+            "ОТР это 12 345 зрителей",
+            "ОТР это 123 456 789 рублей",
+            "ОТР это 123456789 рублей",
+            "ОТР это канал с 12345 зрителями",
+            "ОТР это 90-100 тысяч зрителей",
+            "ОТР собрал 1 234 567 рублей",
+            "ОТР собрал 120.500 рублей",
+            "ОТР собрал 120.500,50 рублей",
+            "ОТР собрал за год 123456 рублей",
+            "ОТР собрал за год 120 500 рублей",
+            "ОТР заплатил 1234.56 рублей",
+            "ОТР билеты 500-1500 рублей",
+            "ОТР билеты 500 - 1500",
+            "ОТР билеты 1250 - 1500 ₽",
+            "ОТР вещает на 123.456 МГц",
+            "Ο ΟΤΡ είχε 120.500 θεατές",
+        ] {
+            assert_eq!(scan(text).labels, Vec::<&str>::new(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn escape_sequences_neither_split_nor_hide_a_secret() {
+        let password = "password_assignment";
+        // Inside a word, between words, and in place of a space.
+        for sequence in [
+            "\u{1b}[0m",
+            "\u{1b}[1;38:5:196m",
+            "\u{1b}[?25l",
+            "\u{1b}[2 q",
+            "\u{9b}31m",
+            "\u{1b}]0;title\u{7}",
+            "\u{1b}]8;;https://example.com\u{1b}\\",
+            "\u{9d}0;title\u{9c}",
+            "\u{1b}Pq#0\u{1b}\\",
+            "\u{1b}Xsos\u{1b}\\",
+            "\u{1b}^pm\u{1b}\\",
+            "\u{9f}apc\u{9c}",
+            "\u{1b}(B",
+            "\u{1b}7",
+            "\u{1b}[0m\u{1b}[1m\u{200b}",
+        ] {
+            for text in [
+                format!("my pass{sequence}word is hunter2"),
+                format!("my password{sequence} is hunter2"),
+                format!("my password{sequence}is hunter2"),
+                format!("{sequence}password{sequence}: hunter2{sequence}"),
+            ] {
+                assert!(scan(&text).labels.contains(&password), "{text:?}");
+                assert_eq!(redact_for_storage(&text), Redacted::Withheld, "{text:?}");
+            }
+            let harmless = format!("{sequence}two{sequence} words, {sequence}bye");
+            assert_eq!(redact_for_storage(&harmless), Redacted::Clean(harmless));
+        }
+        for text in [
+            // In a string, which a terminal does not show.
+            "\u{1b}]password is hunter2\u{7}",
+            "\u{1b}]0;password is hunter2\u{1b}\\ hi",
+            "\u{90}password is hunter2\u{9c}",
+            // Not a complete sequence, so nothing is swallowed.
+            "\u{1b}]password is hunter2",
+            "\u{1b}]0;x\npassword is hunter2\u{7}",
+            "\u{1b}[31",
+            "\u{1b}[31\u{200b}password is hunter2",
+            "password is hunter2\u{1b}",
+            "password is hunter2\u{1b}[",
+            // It only looks like one: the letters after ESC are part of the text.
+            "pass\u{1b}word is hunter2",
+            "\u{1b}password is hunter2",
+        ] {
+            let found = scan(text).labels.contains(&password);
+            assert_eq!(found, text.contains("hunter2"), "{text:?}");
+        }
+        let key = format!("s\u{1b}k-{}", "abcdefghijklmnop");
+        assert!(scan(&key).labels.contains(&"openai_key"));
+        // Strings are not read together with the text around them, nor with each other.
+        for text in [
+            "one\u{1b}]time code\u{7}",
+            "\u{1b}]one\u{7}\u{1b}]time code\u{7}",
+        ] {
+            assert_eq!(scan(text).labels, Vec::<&str>::new(), "{text:?}");
         }
     }
 
@@ -1341,6 +1856,23 @@ mod tests {
             "ж ОТР ".to_owned() + &"1 ".repeat(50_000),
             "p\u{301}".repeat(50_000),
             "password\u{2014}".repeat(11_000),
+            // Escape sequences, complete or not.
+            "\u{1b}]".repeat(50_000),
+            "\u{1b}[".repeat(50_000),
+            "\u{1b} ".repeat(50_000),
+            "\u{1b}[0m".repeat(25_000),
+            "\u{1b}]0;x\u{7}".repeat(16_000),
+            format!("\u{1b}[{}", "0;".repeat(50_000)),
+            format!("\u{1b}]{}", "password ".repeat(11_000)),
+            format!("{}\u{1b}]", "\u{1b}]password".repeat(10_000)),
+            // Numbers after `ОТР`.
+            "ж ".to_owned() + &"ОТР 1.".repeat(12_500),
+            "ж ".to_owned() + &"ОТР код это 12 34 - 5".repeat(3_500),
+            "ж ОТР ".to_owned() + &"1.2 ".repeat(25_000),
+            "ж ОТР ".to_owned() + &"123 - ".repeat(16_000),
+            "ж ОТР ".to_owned() + &"1".repeat(100_000),
+            "ж ОТР ".to_owned() + &"ж".repeat(50_000) + " 123456",
+            "ж ".to_owned() + &"ОТР".repeat(16_000),
         ];
         for payload in payloads {
             let start = Instant::now();

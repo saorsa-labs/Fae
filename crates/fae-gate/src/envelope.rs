@@ -159,7 +159,8 @@ impl AcceptedEnvelope {
 
 /// Whether the message carrying an envelope is one the owner has already been shown.
 ///
-/// This only decides what is audited. Every check is the same for both.
+/// This only decides what is audited. Every check is the same for all of them, and
+/// whether an envelope is accepted never depends on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     /// Not known to have been shown. A rejection is audited.
@@ -167,6 +168,9 @@ pub enum Delivery {
     /// The same stored message, read again. Its rejection is audited already or, for an
     /// envelope that was accepted, is no evidence of a replay.
     Reread,
+    /// It may have been shown before: what was shown could not be looked up. A rejection is
+    /// audited, except as a replay, which this may well not be.
+    Unknown,
 }
 
 /// Validate an inbound `envelope_id` strictly before accepting or signing.
@@ -208,7 +212,7 @@ pub fn gate_envelope(
 ) -> Result<AcceptedEnvelope, GateError> {
     let sender_hex = transport_sender.to_hex();
     let reject = |envelope_id: &str, reason: &str| {
-        if delivery == Delivery::New {
+        if delivery != Delivery::Reread {
             let _ = audit.record(&AuditRecord::EnvelopeRejected {
                 envelope_id: envelope_id.to_owned(),
                 sender_hex: sender_hex.clone(),
@@ -282,7 +286,9 @@ pub fn gate_envelope(
     match audit.reserve_envelope(transport_sender, &env.envelope_id) {
         Ok(ReplayVerdict::Fresh) => {}
         Ok(ReplayVerdict::Replayed) => {
-            reject(&env.envelope_id, "replayed_envelope");
+            if delivery != Delivery::Unknown {
+                reject(&env.envelope_id, "replayed_envelope");
+            }
             return Err(GateError::ReplayedEnvelope);
         }
         Err(e) => {

@@ -433,7 +433,7 @@ impl Vault {
         }
         let mut state = self.lock()?;
         let mut tokens = match self.load_read_tokens() {
-            Err(VaultError::WrongKeyOrCorrupt | VaultError::Corrupt(_)) => Vec::new(),
+            Err(e) if e.is_corrupt() => Vec::new(),
             other => other?,
         };
         let mut known: HashSet<[u8; 32]> = tokens.iter().copied().collect();

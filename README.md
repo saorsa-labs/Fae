@@ -50,7 +50,7 @@ Supported commands:
 - `/brief` — list what may need you: sends with an unknown outcome, waiting confirmations, open loops, and DMs that `/inbox` has not shown yet. Works without the butler
 - `/send <64-hex-agent-id> <text>` — propose a DM, review the escaped confirmation prompt and `shown_sha256`, then approve or decline. In the REPL, approving means typing `approve` and the code shown in that prompt
 - `/receipt <logical_id> [<64-hex-agent-id>]` — look up a delivery receipt. The recipient comes from the audit log unless given. A matching delivered receipt settles an unknown send as committed; a missing or expired one never marks it failed
-- `/remember <text>` — store a note in the vault's `notes` compartment. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
+- `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
 
 ## Natural language (butler)
@@ -71,7 +71,7 @@ Commands starting with `/` are never interpreted by the model. `/brief` is the o
 
 | You type | Result |
 | --- | --- |
-| `Remember that Ann prefers oolong` | same as `/remember` |
+| `Remember that Ann prefers oolong` | same as `/remember`, with the same confirmation |
 | `What did I tell you about oolong?` | same as `/recall` |
 | `Text Ann that I'm running late` | a confirmation, then the same path as `/send` |
 | `Was fae-1-0123456789abcdef delivered?` | same as `/receipt`, without asking the model |
@@ -80,7 +80,7 @@ Commands starting with `/` are never interpreted by the model. `/brief` is the o
 How it stays safe:
 
 - **The model only picks one of 21 intents.** It never supplies a recipient, message, note, or query. Those are cut verbatim from what you typed.
-- **The model alone cannot cause a write.** Your own words must also start with a matching verb, such as "text" or "remember". The one exception runs without the model: a note that looks like a credential is saved locally on your verb alone, and is never shown to the model.
+- **The model alone cannot cause a write.** Your own words must also start with a matching verb, such as "text" or "remember". The one exception runs without the model: a note that looks like a credential is saved locally on your verb alone, after the same confirmation as any note, and is never shown to the model.
 - **Quoted, pasted, forwarded, fenced, tagged and JSON text is masked** before the model classifies the rest. The turn is then tainted: a send is marked `[TAINTED]` in its confirmation, and a note is stored as `[untrusted]`.
 - **Sends need a dictated message** ("that…", "saying…", a colon, quotes, or "let Ann know…") and a recipient that is a name from `--pinned-keys` or a 64-hex agent id. Otherwise Fae asks. A message that is only partly quoted, or runs into pasted or other masked text, is refused; put all of it in quotes to send it.
 - **Input that [looks like it contains a credential](#credentials) is not shown to the model.**
@@ -92,20 +92,23 @@ How it stays safe:
 
 At a terminal, the REPL turns on [bracketed paste](https://en.wikipedia.org/wiki/Bracketed-paste), with which most terminals mark what was pasted. Pasted text can then supply words, but not act:
 
-- **A pasted slash command is not run, and pasted plain language cannot send or save anything**, on one line or several. Type the command yourself; pasting its arguments is fine, as in `/send ` followed by a pasted agent id. Right after another paste that is refused too, because pasted text with marks of its own can leave a line that looks the same; press Enter on an empty line first.
-- **Every confirmation, also for `/send`, needs a random code** that appears only in its prompt, typed and not pasted: `approve 3fa91c`. A plain `yes`, a wrong code, a pasted answer or any other line declines.
-- **Several lines that arrive together are read as one pasted text**, so masking sees all of it. Without paste marks, the line right after them counts as pasted too.
+- **A pasted slash command is not run, and pasted plain language cannot send or save anything**, on one line or several. Type the command yourself; pasting its arguments is fine, as in `/send ` followed by a pasted agent id. Right after another paste, Fae shows such a command and asks `run it? [y]`, because pasted text with marks of its own can leave a line that looks the same. Only a typed `y` or `yes` runs it.
+- **Sending and saving always need a random code**, also for `/send` and `/remember`. It appears only in the prompt of that confirmation, and has to be typed, not pasted: `approve 3fa91c` to send, and `3fa91c` or `approve 3fa91c` to save. A plain `yes`, a wrong code, a pasted answer or any other text declines; an empty line does nothing. A note that looks like a credential is not repeated in its confirmation.
+- **Several lines that arrive together are read as one pasted text**, so masking sees all of it. The line right after them counts as pasted too, unless the terminal marked the end of the paste and you pressed Enter there. Pressing Enter on an empty line also settles it.
 - **A marked paste lasts until its end mark.** If it stalls, Fae says that it is waiting; press Enter to finish it. If you erased the end mark, an empty line gets you a prompt back, but what you enter still counts as pasted until you type the code in that prompt: `end 3fa91c`.
 
-All this relies on the terminal to keep control characters out of what it pastes, as most do. If yours passes them on, a Ctrl-U or backspace in the clipboard can erase the mark at the start of the paste before Fae sees the line, and the rest then looks typed.
+A paste can still look typed:
 
-Some terminals do not mark pastes, and with `TERM=dumb` or redirected output Fae does not ask them to. Lines that arrive together are still recognised there, but a single line pasted on its own looks typed. If it reads `Text Bob that…`, the confirmation is the only check, so read it before you type the code. If it reads `Remember…`, the note is saved without a confirmation.
+- Some terminals pass on control characters from the clipboard. A Ctrl-U, Ctrl-W or backspace among them can erase the mark at the start of the paste before Fae sees the line.
+- Some terminals do not mark pastes, and with `TERM=dumb` or redirected output Fae does not ask them to. Lines that arrive together are still recognised there, but a single line looks typed. So does the last line of a paste of two, because only one line arrives before you press Enter.
 
-When stdin is not a terminal, plain language cannot send or save anything. Slash commands and answers are taken line by line, except that a slash command directly after plain text is part of that text.
+Such a line cannot send or save anything without the code. It can look something up, as `/recall` and `/inbox` do (what `/inbox` shows then counts as read), end the session, or bring up a confirmation. So read what a confirmation shows before you type its code.
+
+When stdin is not a terminal, plain language cannot send or save anything. Slash commands and answers are taken line by line, except that a slash command directly after plain text is part of that text. `/remember` saves without a confirmation there. `/send` still needs the code, so only a program that reads the prompt can approve it.
 
 Leaving with `/quit` or Ctrl-D turns bracketed paste off again. After Ctrl-C it stays on until your shell resets it, which most shells do at their next prompt.
 
-`--jsonl` is meant for programs and has no such rules: each `say` is one text, and approving takes the `ask_id` and `shown_sha256` of the confirmation.
+`--jsonl` is meant for programs and has no such rules: each `say` is one text, notes are saved without a confirmation, and approving a send takes the `ask_id` and `shown_sha256` of its confirmation.
 
 After changing masks, prompts or the model, re-run the held-out evaluation by hand:
 
@@ -128,11 +131,16 @@ Text is scanned for API keys, private keys, seed phrases, passwords and the like
 
 - control, zero-width, bidirectional, private-use and other characters that show nothing or a blank, whether they split a word or stand for a space
 - soft hyphens and combining marks, such as a separate accent, inside a word
-- unusual spaces, hyphens and colons
+- unusual spaces, hyphens, colons and equals signs
+- terminal (ANSI) escape sequences, such as those for colors, titles and links. The text is scanned both with and without them, and so is text inside them, which a terminal does not show
 - fullwidth, mathematical, circled and squared letters and digits, and small capitals
 - the Cyrillic and Greek letters that look most like Latin ones, Armenian `օ`, Latin `ɑ` and `ɡ`, dotless `ı`, and single-letter Roman numerals such as `ⅰ`
 
-Other lookalikes, such as superscripts and letters with a built-in accent, are not recognised. `ОТР` written wholly in lookalikes is also the name of a broadcaster. So in text with real Russian or Greek in it, that counts as a one-time code only if a number of 5 to 8 digits follows, whole or in equal groups such as `123 456`, directly or after one or two words. After words other than "code" and the like, 5 digits, round numbers, and numbers that seem to count something are left alone.
+Other lookalikes, such as superscripts and letters with a built-in accent, are not recognised. `ОТР` written wholly in lookalikes is also the name of a broadcaster. So in text with real Russian or Greek in it, that counts as a one-time code only if a number of at least 5 digits follows, directly or after up to three words:
+
+- The number can be whole or in groups, equal or not: `123456`, `123 456`, `123-456`, `123.456`, `123/456`, `123_456`, `1234 56`.
+- After words other than "code" and the like it needs 6 digits, and must be in the same clause.
+- Most dates, years, times, phone numbers, IP addresses, prices, ranges, round numbers, and numbers that count something, such as `120 500` before "viewers", are left alone. A code that is written like one of these, such as `12.34.56`, is missed. The other way round, `25-12-24`, `100-150` or `100500` is taken for a code.
 
 What Fae does with such text:
 
@@ -159,7 +167,7 @@ A DM whose payload is `fae-envelope/1`, a newline, and `PeerEnvelope` JSON is a 
 - An accepted envelope is shown once, in full except for redacted secrets, and marked untrusted. `/inbox` re-reads the last 100 DMs, so later it appears as already received.
 - It counts as received only after it was written out. If Fae is stopped before that is recorded, the next `/inbox` shows it again, and the audit log then has two `envelope_accepted` records for it, but no `replayed_envelope`.
 - Opening an envelope is recorded in the audit log before anything is shown. If that fails, it is not shown and can be opened later.
-- An envelope that arrives again in a new DM is recorded as `replayed_envelope`. Reading the same DM again is not.
+- An envelope that arrives again in a new DM is recorded as `replayed_envelope`. Reading the same DM again is not. If Fae cannot load what you have read, it says so, and records a replay only once it can tell. If that list is damaged, Fae starts a new one, and replays that are already in the inbox are not recorded. Either way they are refused.
 - A rejected envelope is reported without its content, and never shown as a plain DM. Without `--pinned-keys` every envelope is rejected.
 - `x0xd` event lines are capped at 64 KiB, which limits an envelope sent by DM to roughly 48 KiB.
 
@@ -167,7 +175,7 @@ A DM whose payload is `fae-envelope/1`, a newline, and `PeerEnvelope` JSON is a 
 
 `/inbox` always lists the last 100 DMs. What it has written out counts as read, and `/brief` leaves it out from then on. Reading a brief marks nothing as read.
 
-With a vault this survives restarts, for the latest 1,024 DMs; without one, for as many until Fae exits. It relies on the `msg_id` that `x0xd` gives each DM. From an `x0xd` that sends none, every DM stays unread, and rereading an envelope is recorded as a replay each time.
+With a vault this survives restarts, for the latest 1,024 DMs; without one, for as many until Fae exits. It relies on the `msg_id` of each DM, a hash of the signed DM that your `x0xd` computes, so a sender cannot choose it; a message that its sender signs and sends again has a new one and counts as unread. From an `x0xd` that sends none, every DM stays unread, and rereading an envelope is recorded as a replay each time.
 
 ## Vault
 
