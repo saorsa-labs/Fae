@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use fae_gate::{
-    gate_envelope, AcceptedEnvelope, Action, AuditLog, AuthorisedAction, GateError, PinnedKeys,
+    gate_envelope, AcceptedEnvelope, Action, AuditLog, AuthorisedAction, Delivery, GateError,
+    PinnedKeys,
 };
 use fae_membrane::{AgentId, UntrustedText};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,10 @@ pub enum InboundBody {
 pub struct InboundDm {
     pub sender: AgentId,
     pub verified: bool,
+    /// `x0xd`'s id of the signed DM, unique in its history. Reading a stored DM again
+    /// gives the same id; a second delivery of its content has another. `None` if `x0xd`
+    /// is too old to give one, or it is malformed.
+    pub msg_id: Option<[u8; 32]>,
     pub body: InboundBody,
 }
 
@@ -138,8 +143,9 @@ impl SealedEnvelope {
         transport_sender: &AgentId,
         keys: &PinnedKeys,
         audit: &AuditLog,
+        delivery: Delivery,
     ) -> Result<AcceptedEnvelope, GateError> {
-        gate_envelope(&self.0, transport_sender, keys, audit)
+        gate_envelope(&self.0, transport_sender, keys, audit, delivery)
     }
 }
 
@@ -152,6 +158,9 @@ struct WireSseDmEvent {
     payload: String,
     #[serde(default)]
     direction: Option<String>,
+    /// Any JSON, so that an unexpected id does not hide the DM.
+    #[serde(default)]
+    msg_id: serde_json::Value,
 }
 
 enum SseLineRead {
@@ -355,6 +364,12 @@ fn decode_sse_frame(event_name: Option<String>, data: &str, has_data: bool) -> S
     SseFrameResult::Dm(InboundDm {
         sender,
         verified: true,
+        // 64 hex characters, like an agent id.
+        msg_id: event
+            .msg_id
+            .as_str()
+            .and_then(|hex| AgentId::parse(hex).ok())
+            .map(|id| *id.as_bytes()),
         body,
     })
 }

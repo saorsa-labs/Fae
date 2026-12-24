@@ -6,6 +6,9 @@
 
 mod common;
 
+use std::io::Write as _;
+use std::time::{Duration, Instant};
+
 use common::*;
 use ed25519_dalek::SigningKey;
 use fae_gate::{AuditLog, EnvelopeKind, Outcome, PeerEnvelope};
@@ -154,13 +157,133 @@ fn inbox_envelope_replay_is_rejected_across_restarts_and_a_crash() {
 
     // Run 3: the crash lost nothing.
     let mut fae = Robot::start(&args);
+    for _ in 0..3 {
+        assert_eq!(fae.replies("/inbox"), [replayed(), replayed(), replayed()]);
+    }
+
+    // The second delivery of env-1 is the only real replay. Reading it, or anything else,
+    // again leaves no trace.
+    let audit = || std::fs::read_to_string(dir.path("robot.audit.jsonl")).expect("audit");
+    assert_eq!(audit().matches("envelope_accepted").count(), 2);
+    assert_eq!(audit().matches("replayed_envelope").count(), 1);
+    assert!(!audit().contains("hello"));
+
+    // An `x0xd` that gives no ids: still refused, and every rejection is audited.
+    daemon.leave_out_ids();
     assert_eq!(fae.replies("/inbox"), [replayed(), replayed(), replayed()]);
+    assert_eq!(audit().matches("replayed_envelope").count(), 4);
+    fae.stop();
+}
+
+#[test]
+fn an_envelope_whose_display_was_interrupted_is_shown_again() {
+    use std::process::{Command, Stdio};
+    const COUNT: usize = 8;
+    let dir = TempDir::new("interrupted");
+    let daemon = FakeDaemon::start();
+    let args = with_pinned_sender(&dir, &args(&dir, &daemon.addr));
+    // More than a pipe holds, so fae cannot finish writing while nobody reads.
+    let body = |i: usize| format!("body {i} ").repeat(2_500);
+    for i in 0..COUNT {
+        daemon.receive(SENDER, &genuine(&format!("env-{i}"), &body(i)));
+    }
+    let audited = |what: &str| {
+        std::fs::read_to_string(dir.path("robot.audit.jsonl"))
+            .unwrap_or_default()
+            .matches(what)
+            .count()
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fae"))
+        .args(with_init(&args))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn fae");
+    writeln!(
+        child.stdin.as_mut().expect("stdin"),
+        r#"{{"type":"say","via":"typed","text":"/inbox"}}"#
+    )
+    .expect("write");
+    let deadline = Instant::now() + TIMEOUT;
+    while audited("envelope_accepted") < COUNT {
+        assert!(Instant::now() < deadline, "envelopes were not accepted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Audited, and stuck before the end of the output.
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+
+    // Nothing was lost, and nothing counts as read.
+    let mut fae = Robot::start(&args);
+    let brief = fae.command("/brief");
+    assert!(brief.contains("8 unread signed envelope(s)"), "{brief}");
+    let shown: String = fae
+        .replies("/inbox")
+        .iter()
+        .map(|r| r.split_once("]: ").expect("label").1.to_owned())
+        .collect();
+    assert_eq!(shown, (0..COUNT).map(body).collect::<String>());
+    // Killed right after `Ready`: by then it is recorded.
+    fae.kill();
+    let mut fae = Robot::start(&args);
+    assert_eq!(fae.replies("/inbox"), vec![replayed(); COUNT]);
+    assert_eq!(fae.command("/brief"), "Nothing needs your attention.");
+    fae.stop();
+    // Two records for one id are the trace of the interruption, not of a replay.
+    assert_eq!(audited("envelope_accepted"), 2 * COUNT);
+    assert_eq!(audited("envelope_rejected"), 0);
+}
+
+#[test]
+fn brief_lists_only_what_inbox_has_not_shown() {
+    const NOTHING: &str = "Nothing needs your attention.";
+    let dir = TempDir::new("unread");
+    let daemon = FakeDaemon::start();
+    let args = with_pinned_sender(&dir, &args(&dir, &daemon.addr));
+    let line = |text: &str| format!("- Recent DM from [untrusted peer {SENDER}]: {text}");
+    daemon.receive(SENDER, b"first");
+    daemon.receive(SENDER, &genuine("env-1", "sealed"));
+    daemon.receive(SENDER, &[ENVELOPE_DM_PREFIX, b"damaged"].concat());
+
+    let mut fae = Robot::start(&with_init(&args));
+    let sealed = "- 2 unread signed envelope(s); read with /inbox";
+    let brief = format!("Brief:\n{sealed}\n{}", line("first"));
+    // A brief does not mark anything as read.
+    for _ in 0..2 {
+        assert_eq!(fae.command("/brief"), brief);
+    }
+    let inbox = fae.replies("/inbox");
+    assert_eq!(inbox.len(), 3);
+    assert_eq!(fae.command("/brief"), NOTHING);
     fae.stop();
 
+    // Also after a restart, where only the new one is listed.
+    let mut fae = Robot::start(&args);
+    assert_eq!(fae.command("/brief"), NOTHING);
+    daemon.receive(SENDER, b"second");
+    assert_eq!(fae.command("/brief"), format!("Brief:\n{}", line("second")));
+    // `/inbox` still lists everything, rejections included, without auditing them again.
+    let again = fae.replies("/inbox");
+    assert_eq!((again.len(), &again[2]), (4, &inbox[2]));
+    assert_eq!(fae.command("/brief"), NOTHING);
     let audit = std::fs::read_to_string(dir.path("robot.audit.jsonl")).expect("audit");
-    assert_eq!(audit.matches("envelope_accepted").count(), 2);
-    assert_eq!(audit.matches("replayed_envelope").count(), 6);
-    assert!(!audit.contains("hello"));
+    assert_eq!(audit.matches("invalid_json").count(), 1);
+    assert_eq!(audit.lines().count(), 2, "{audit}");
+
+    // Without ids there is no telling, so everything counts as unread.
+    daemon.leave_out_ids();
+    let brief = fae.command("/brief");
+    assert!(brief.contains(sealed), "{brief}");
+    assert!(brief.contains(&line("first")), "{brief}");
+    fae.stop();
+
+    let vault = std::fs::read(dir.path("vault.redb")).expect("vault");
+    let id = dm_id(0);
+    let raw = AgentId::parse(&id).expect("hex");
+    for needle in [id.as_bytes(), raw.as_bytes()] {
+        assert!(!vault.windows(needle.len()).any(|w| w == needle));
+    }
 }
 
 #[test]
@@ -229,16 +352,25 @@ fn a_long_envelope_is_shown_in_full() {
     let daemon = FakeDaemon::start();
     let args = with_pinned_sender(&dir, &args(&dir, &daemon.addr));
     // Enough plain DMs to overflow one reply come first.
-    for _ in 0..30 {
-        daemon.receive(SENDER, "chatter ".repeat(30).as_bytes());
+    let chatter = |i: usize| format!("{i} {}", "chatter ".repeat(30));
+    for i in 0..30 {
+        daemon.receive(SENDER, chatter(i).as_bytes());
     }
     let body: String = (0..3000).map(|i| format!("é{i} ")).collect();
     daemon.receive(SENDER, &genuine("env-long", &body));
     let mut fae = Robot::start(&with_init(&args));
 
     let replies = fae.replies("/inbox");
-    assert!(replies[0].ends_with("..."), "plain DMs are still cut short");
-    let shown: String = replies[1..]
+    let (envelope, plain): (Vec<_>, Vec<_>) = replies
+        .iter()
+        .partition(|r| r.contains("signed envelope env-long"));
+    assert!(plain.len() > 1);
+    let lines: Vec<&str> = plain.iter().flat_map(|r| r.lines()).collect();
+    let all: Vec<String> = (0..30)
+        .map(|i| format!("[untrusted peer {SENDER}]: {}", chatter(i)))
+        .collect();
+    assert_eq!(lines, all, "every plain DM, in order and unbroken");
+    let shown: String = envelope
         .iter()
         .map(|r| {
             assert!(r.len() <= 4096);

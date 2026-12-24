@@ -36,7 +36,7 @@ mod tests {
     use base64::Engine as _;
     use ed25519_dalek::SigningKey;
     use fae_gate::{
-        Action, AuditLog, AuditSink, EnvelopeKind, Gate, GateError, ManualClock, Origin,
+        Action, AuditLog, AuditSink, Delivery, EnvelopeKind, Gate, GateError, ManualClock, Origin,
         PeerEnvelope, PinnedKeys, Taint,
     };
     use fae_membrane::{AgentId, Compartment, DataTier, Label, Recipient, RecipientSet};
@@ -421,8 +421,37 @@ mod tests {
             "sealed hi".to_owned(),
         );
         let sealed = SealedEnvelope::from_bytes(serde_json::to_vec(&env).expect("json"));
-        let opened = sealed.open(&sender, &keys, &audit).expect("open");
+        let opened = sealed
+            .open(&sender, &keys, &audit, Delivery::New)
+            .expect("open");
         assert_eq!(opened.text().to_escaped_display(), "sealed hi");
+    }
+
+    #[test]
+    fn a_dm_id_is_optional_and_a_malformed_one_does_not_hide_the_dm() {
+        let (sender, id) = (agent(4), [0xab; 32]);
+        let hex = AgentId::from_bytes(id).to_hex();
+        let cases = [
+            (format!(r#","msg_id":"{hex}""#), Some(id)),
+            (String::new(), None),
+            (r#","msg_id":null"#.to_owned(), None),
+            (r#","msg_id":7"#.to_owned(), None),
+            (r#","msg_id":"abc""#.to_owned(), None),
+            (format!(r#","msg_id":"{hex}00""#), None),
+        ];
+        let mock = MockTransport::new();
+        let frames = cases.iter().map(|(field, _)| {
+            format!(
+                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"aGk=\"{field}}}\n\n"
+            )
+        });
+        mock.set_sse_payload(frames.collect::<String>());
+        let dms = X0xClient::new(mock)
+            .dm_events()
+            .and_then(|mut s| s.collect_all())
+            .expect("drain");
+        let ids: Vec<_> = dms.iter().map(|dm| dm.msg_id).collect();
+        assert_eq!(ids, cases.map(|(_, expected)| expected));
     }
 
     #[test]
@@ -462,7 +491,7 @@ mod tests {
         keys.insert(sender, signer.verifying_key());
         let (audit, _) = AuditLog::in_memory();
         let mut open = || match dms.next().expect("dm").body {
-            InboundBody::Envelope(sealed) => sealed.open(&sender, &keys, &audit),
+            InboundBody::Envelope(sealed) => sealed.open(&sender, &keys, &audit, Delivery::New),
             InboundBody::Text(_) => panic!("envelope shown as text"),
         };
         let accepted = open().expect("genuine envelope");

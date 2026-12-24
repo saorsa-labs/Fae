@@ -4,6 +4,7 @@
 //!
 //! 1. The pre-masker hides quoted, pasted, forwarded, fenced, tagged and JSON text.
 //! 2. A small local model classifies what is left as `{"intent","more"}`, nothing else.
+//!    Receipt questions and "What needs my attention?" are recognised without it.
 //! 3. The answer is reconciled with the verb at the start of the owner's own words.
 //! 4. Recipients, messages and facts are cut verbatim from the utterance.
 //!
@@ -125,6 +126,17 @@
 //! }
 //! ```
 //!
+//! Outside `fae-gate` a capsule can be passed on, but not put together or altered:
+//!
+//! ```
+//! # use fae_gate::ActionCapsule;
+//! fn keep(c: ActionCapsule) -> ActionCapsule { c }
+//! ```
+//! ```compile_fail,E0451
+//! # use fae_gate::ActionCapsule;
+//! fn alter(c: ActionCapsule) -> ActionCapsule { ActionCapsule { nonce: [0; 16], ..c } }
+//! ```
+//!
 //! These guarantees cover this crate's types. `StoredText::as_str` is public, so other
 //! code that builds an `Action` by hand can still copy stored text into it.
 //!
@@ -180,6 +192,16 @@ impl Butler {
 
     /// Decide what one utterance asks for. Has no side effects beyond one model call.
     pub fn turn(&self, owner: &OwnerText, peers: &PeerBook) -> TurnVerdict {
+        self.decide(owner, peers, true)
+    }
+
+    /// Like [`Self::turn`], for text the owner may not have typed. The wording alone never
+    /// makes it a brief request; only the model can.
+    pub fn turn_pasted(&self, owner: &OwnerText, peers: &PeerBook) -> TurnVerdict {
+        self.decide(owner, peers, false)
+    }
+
+    fn decide(&self, owner: &OwnerText, peers: &PeerBook, typed: bool) -> TurnVerdict {
         let u = Utterance::premask(owner);
         if u.view().as_str().is_empty() {
             return TurnVerdict::NoRequest;
@@ -192,12 +214,17 @@ impl Butler {
                 return TurnVerdict::Plan(ButlerPlan::Receipt { logical_id });
             }
         }
+        // The model tends to see no request in these words. A brief only reads.
+        if typed && cues::asks_for_brief(u.visible()) {
+            return TurnVerdict::Plan(ButlerPlan::Brief);
+        }
         // Credentials stay out of the model's context. Saving one is local and
-        // reversible, so the owner's own verb is enough for that. The folded text is what
-        // the view is made from, and folding can complete a credential.
+        // reversible, so the owner's own verb is enough for that. The scanner undoes
+        // the same folding itself; the folded text is checked as well because the view is
+        // made from it.
         if should_block_remote_egress(owner.as_str()) || should_block_remote_egress(u.folded()) {
             return match cue {
-                Some(Cue::Remember) => remember(&u),
+                Some(Cue::Remember) => remember(&u, true),
                 _ => TurnVerdict::Clarify(ClarifyReason::Secret),
             };
         }
@@ -252,6 +279,10 @@ fn route(u: &Utterance<'_>, peers: &PeerBook, cue: Option<Cue>, reply: IntentRep
                 Err(reason) => TurnVerdict::Clarify(reason),
             }
         }
+        // The words start a send, but the model read a different request. The safety net is
+        // only for a model that saw no request, so refuse, and say that nothing was sent
+        // instead of answering for the model's reading.
+        (_, Some(Cue::Send)) => TurnVerdict::Clarify(ClarifyReason::SendConflict),
         (Intent::None | Intent::Unclear, Some(Cue::Remember)) => {
             TurnVerdict::Clarify(ClarifyReason::Remember)
         }
@@ -269,7 +300,7 @@ fn route(u: &Utterance<'_>, peers: &PeerBook, cue: Option<Cue>, reply: IntentRep
         },
 
         (Intent::Send, _) => TurnVerdict::Clarify(ClarifyReason::MissingMessage),
-        (Intent::Remember, Some(Cue::Remember)) => remember(u),
+        (Intent::Remember, Some(Cue::Remember)) => remember(u, false),
         (Intent::Remember, _) => TurnVerdict::Clarify(ClarifyReason::Remember),
 
         (Intent::Research | Intent::Analyze | Intent::Consensus, _) => {
@@ -301,13 +332,16 @@ fn route(u: &Utterance<'_>, peers: &PeerBook, cue: Option<Cue>, reply: IntentRep
     }
 }
 
-fn remember(u: &Utterance<'_>) -> TurnVerdict {
-    match spans::fact(u) {
-        Some(fact) => TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(
-            Remember::new(fact, u.taint()),
-        ))),
-        None => TurnVerdict::Clarify(ClarifyReason::Remember),
+/// Propose the fact in `u` as a note. `secret` if `u` looks like a credential.
+fn remember(u: &Utterance<'_>, secret: bool) -> TurnVerdict {
+    let Some(fact) = spans::fact(u) else {
+        return TurnVerdict::Clarify(ClarifyReason::Remember);
+    };
+    let mut note = Remember::new(fact, u.taint());
+    if secret {
+        note = note.into_secret();
     }
+    TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note)))
 }
 
 #[cfg(test)]

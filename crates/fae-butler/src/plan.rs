@@ -82,11 +82,30 @@ impl SendDm {
 pub struct Remember {
     fact: OwnerSpan,
     taint: Taint,
+    secret: bool,
 }
 
 impl Remember {
     pub fn new(fact: OwnerSpan, taint: Taint) -> Self {
-        Self { fact, taint }
+        Self {
+            fact,
+            taint,
+            secret: false,
+        }
+    }
+
+    /// Mark the note as a credential.
+    pub(crate) fn into_secret(self) -> Self {
+        Self {
+            secret: true,
+            ..self
+        }
+    }
+
+    /// True if the whole utterance looked like a credential. The fact alone may not: in
+    /// `Save-password=x` the word that gives it away is cut off with the verb.
+    pub fn is_secret(&self) -> bool {
+        self.secret
     }
 
     pub fn fact(&self) -> &OwnerSpan {
@@ -114,6 +133,8 @@ pub enum ClarifyReason {
     /// A send whose message runs into quoted, pasted or other masked text, so it is not
     /// clear which words the owner dictated.
     MixedMessage,
+    /// The owner's words start a send, but the model took the request for something else.
+    SendConflict,
     /// A send in an utterance containing text that tries to steer the model.
     Hostile,
     /// Something to remember, but without the model agreeing or without any content.

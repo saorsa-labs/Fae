@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use fae_gate::{GateError, ReplayStore, ReplayVerdict};
+use fae_gate::{GateError, ReplayStore, ReplayVerdict, Reserved};
 use fae_membrane::AgentId;
 
 use crate::codec::{put_bytes, Reader, BAD_ENCODING};
 use crate::error::VaultError;
 use crate::seal::{Part, Sealer};
-use crate::vault::{Vault, REPLAY_SEEN};
+use crate::vault::{put, State, Vault, REPLAY_SEEN};
 
 /// Most replay entries one vault holds.
 pub const MAX_REPLAY_ENTRIES: usize = 262_144;
@@ -39,9 +39,10 @@ impl ReplayCounts {
         self.total += 1;
     }
 
-    fn is_full_for(&self, sender: &AgentId) -> bool {
-        self.total >= self.max_total
-            || self.per_sender.get(sender).copied().unwrap_or(0) >= self.max_per_sender
+    fn is_full_for(&self, sender: &AgentId, reserved: Reserved) -> bool {
+        let from_sender = self.per_sender.get(sender).copied().unwrap_or(0);
+        self.total.saturating_add(reserved.total) >= self.max_total
+            || from_sender.saturating_add(reserved.from_sender) >= self.max_per_sender
     }
 }
 
@@ -69,11 +70,14 @@ pub(crate) fn open_entry(
     Ok(sender)
 }
 
+/// Key and plaintext of a row.
+type ReplayRow = ([u8; 32], Vec<u8>);
+
 pub(crate) const REPLAY_SEEN_NAME: &str = "replay_seen";
 
 /// Durable [`ReplayStore`] backed by a [`Vault`].
 ///
-/// An entry is on disk before `Fresh` is returned. Entries are never evicted, because
+/// An entry is on disk before `record` returns `Ok`. Entries are never evicted, because
 /// a version 1 envelope has no timestamp: anything forgotten could be replayed. Once a
 /// quota is reached, new envelopes are refused.
 pub struct VaultReplayStore {
@@ -85,44 +89,75 @@ impl VaultReplayStore {
         Self { vault }
     }
 
-    fn check(&self, sender: &AgentId, envelope_id: &str) -> Result<ReplayVerdict, VaultError> {
+    /// The row that would record the pair, or `None` if it is recorded already. Fails if
+    /// there is no room for it besides those `reserved`. `state`
+    /// proves that the vault is locked, so nothing can change before the caller acts on
+    /// the answer.
+    fn missing_row(
+        &self,
+        state: &State,
+        sender: &AgentId,
+        envelope_id: &str,
+        reserved: Reserved,
+    ) -> Result<Option<ReplayRow>, VaultError> {
         let sealer = self.vault.sealer();
         let entry = encode_entry(sender, envelope_id)?;
         let token = sealer.replay_token(&entry);
-        let mut state = self.vault.lock()?;
-
-        // The lock is held throughout, so nothing can insert between check and write.
         let txn = self.vault.begin_read()?;
         let table = txn.open_table(REPLAY_SEEN).map_err(VaultError::storage)?;
         if let Some(sealed) = table.get(token.as_slice()).map_err(VaultError::storage)? {
             open_entry(sealer, &token, sealed.value())?;
-            return Ok(ReplayVerdict::Replayed);
+            return Ok(None);
         }
-        if state.replay.is_full_for(sender) {
+        if state.replay.is_full_for(sender, reserved) {
             return Err(VaultError::LimitExceeded("replay entries"));
         }
-        let sealed = sealer.seal(Part::Replay, REPLAY_SEEN_NAME, &token, &entry)?;
-        self.vault.write(&mut state, |txn| {
-            let mut table = txn.open_table(REPLAY_SEEN).map_err(VaultError::storage)?;
-            table
-                .insert(token.as_slice(), sealed.as_slice())
-                .map_err(VaultError::storage)?;
-            Ok(())
-        })?;
+        Ok(Some((token, entry)))
+    }
+
+    fn insert(&self, sender: &AgentId, envelope_id: &str) -> Result<(), VaultError> {
+        let mut state = self.vault.lock()?;
+        // The pair may itself be reserved, so the others are not counted against it.
+        let reserved = Reserved::default();
+        let Some((token, entry)) = self.missing_row(&state, sender, envelope_id, reserved)? else {
+            return Ok(());
+        };
+        let sealed = self
+            .vault
+            .sealer()
+            .seal(Part::Replay, REPLAY_SEEN_NAME, &token, &entry)?;
+        self.vault
+            .write(&mut state, |txn| put(txn, REPLAY_SEEN, &token, &sealed))?;
         state.replay.add(*sender);
-        Ok(ReplayVerdict::Fresh)
+        Ok(())
+    }
+}
+
+fn gate_error(err: VaultError) -> GateError {
+    match err {
+        VaultError::LimitExceeded(_) => GateError::ReplayStoreFull,
+        other => GateError::ReplayStoreFailed(other.to_string()),
     }
 }
 
 impl ReplayStore for VaultReplayStore {
-    fn check_and_insert(
+    fn check(
         &self,
         sender: &AgentId,
         envelope_id: &str,
+        reserved: Reserved,
     ) -> Result<ReplayVerdict, GateError> {
-        self.check(sender, envelope_id).map_err(|e| match e {
-            VaultError::LimitExceeded(_) => GateError::ReplayStoreFull,
-            other => GateError::ReplayStoreFailed(other.to_string()),
+        let state = self.vault.lock().map_err(gate_error)?;
+        let missing = self
+            .missing_row(&state, sender, envelope_id, reserved)
+            .map_err(gate_error)?;
+        Ok(match missing {
+            Some(_) => ReplayVerdict::Fresh,
+            None => ReplayVerdict::Replayed,
         })
+    }
+
+    fn record(&self, sender: &AgentId, envelope_id: &str) -> Result<(), GateError> {
+        self.insert(sender, envelope_id).map_err(gate_error)
     }
 }

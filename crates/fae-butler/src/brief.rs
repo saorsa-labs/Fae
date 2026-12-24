@@ -147,6 +147,7 @@ impl BriefBundle {
         struct Reply {
             intent: String,
             items: Vec<Item>,
+            // Accepted either way: refusing `true` would only throw away a valid order.
             #[serde(rename = "escalation_needed")]
             _escalation_needed: bool,
         }
@@ -154,8 +155,17 @@ impl BriefBundle {
         #[serde(deny_unknown_fields)]
         struct Item {
             #[serde(rename = "kind")]
-            _kind: String,
+            _kind: Kind,
             text: String,
+        }
+        // The kinds in the JSON schema. The answer is not used: a line keeps its own kind.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            Meeting,
+            Message,
+            OpenLoop,
+            Alert,
         }
 
         let reply: Reply = parse_object(reply)?;
@@ -256,9 +266,24 @@ mod tests {
             reply(&["Renew MOT"]).replace("\"brief\"", "\"none\""),
             reply(&["Renew MOT"]).replace("false", "\"no\""),
             reply(&["Renew MOT"]).replace("\"kind\"", "\"sort\""),
+            reply(&["Renew MOT"]).replace("\"message\"", "\"payment\""),
+            reply(&["Renew MOT"]).replace("\"message\"", "\"Message\""),
             "not json".to_owned(),
         ] {
             assert!(bundle.rank(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_kind_in_the_schema_and_either_escalation_flag_is_accepted() {
+        for kind in ["meeting", "message", "open_loop", "alert"] {
+            for flag in ["false", "true"] {
+                let reply = reply(&["Renew MOT"])
+                    .replace("\"message\"", &format!("\"{kind}\""))
+                    .replace("false", flag);
+                let bundle = bundle();
+                assert_eq!(bundle.rank(&reply).expect("valid")[0].line(), "Renew MOT");
+            }
         }
     }
 

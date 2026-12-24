@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fmt;
 use std::io::StdinLock;
 use std::ops::Range;
@@ -7,9 +6,10 @@ use serde::{Deserialize, Deserializer};
 
 use crate::scanner::{redact_for_storage, scan, Redacted, ScanResult};
 
-/// Returns true for invisible/format Unicode characters (`Cf`, zero-width chars,
-/// soft hyphen, bidi controls, Unicode tags, variation selectors, fillers) that
-/// must be escaped in display prompts and stripped before secret scanning so
+/// Returns true for invisible/format Unicode characters: `Cf`, and everything with the
+/// `Default_Ignorable_Code_Point` property (zero-width chars, soft hyphen, bidi controls,
+/// Unicode tags, variation selectors, fillers, and code points reserved for more). They
+/// must be escaped in display prompts and looked through by the secret scanner, so
 /// they cannot hide text or split secret keywords.
 pub fn is_invisible_format_char(c: char) -> bool {
     let code = c as u32;
@@ -25,7 +25,7 @@ pub fn is_invisible_format_char(c: char) -> bool {
         | 0x08E2             // ARABIC DISPUTED END OF AYAH
         | 0x115F..=0x1160    // HANGUL CHOSEONG/JUNGSEONG FILLER
         | 0x17B4..=0x17B5    // KHMER VOWEL INHERENT AQ/AA
-        | 0x180B..=0x180E    // MONGOLIAN FREE VARIATION SELECTORS & VOWEL SEPARATOR
+        | 0x180B..=0x180F    // MONGOLIAN FREE VARIATION SELECTORS & VOWEL SEPARATOR
         | 0x200B..=0x200F    // ZWSP, ZWNJ, ZWJ, LRM, RLM
         | 0x202A..=0x202E    // BIDI embedding/override/PDF
         | 0x2060..=0x206F    // WORD JOINER, invisible math, BIDI isolates (2066..=2069), deprecated Cf
@@ -33,28 +33,14 @@ pub fn is_invisible_format_char(c: char) -> bool {
         | 0xFE00..=0xFE0F    // VARIATION SELECTORS 1..16
         | 0xFEFF             // ZERO WIDTH NO-BREAK SPACE / BOM
         | 0xFFA0             // HALFWIDTH HANGUL FILLER
-        | 0xFFF9..=0xFFFB    // INTERLINEAR ANNOTATION controls
+        | 0xFFF0..=0xFFFB    // reserved default-ignorables, INTERLINEAR ANNOTATION controls
         | 0x110BD            // KAITHI NUMBER SIGN
         | 0x110CD            // KAITHI NUMBER SIGN ABOVE
         | 0x13430..=0x1343F  // EGYPTIAN HIEROGLYPH FORMAT CONTROLS
         | 0x1BCA0..=0x1BCA3  // SHORTHAND FORMAT CONTROLS
         | 0x1D173..=0x1D17A  // MUSICAL SYMBOL FORMAT CONTROLS
-        | 0xE0000..=0xE007F  // UNICODE TAGS (ASCII smuggling channel)
-        | 0xE0100..=0xE01EF  // VARIATION SELECTORS SUPPLEMENT
-    )
-}
-
-/// Strip invisible format characters before secret scanning so attackers cannot
-/// split keywords or tokens with zero-width, soft-hyphen, bidi, or tag characters.
-pub(crate) fn strip_invisible_format_chars(input: &str) -> Cow<'_, str> {
-    if !input.chars().any(is_invisible_format_char) {
-        return Cow::Borrowed(input);
-    }
-    Cow::Owned(
-        input
-            .chars()
-            .filter(|&c| !is_invisible_format_char(c))
-            .collect(),
+        | 0xE0000..=0xE0FFF  // UNICODE TAGS (ASCII smuggling channel), VARIATION SELECTORS
+                             // SUPPLEMENT, reserved default-ignorables
     )
 }
 
@@ -90,7 +76,7 @@ pub fn escape_for_display(input: &str) -> String {
     out
 }
 
-fn is_dangerous_display_char(c: char) -> bool {
+pub(crate) fn is_dangerous_display_char(c: char) -> bool {
     let code = c as u32;
     // All Cc (C0, DEL, C1), line/paragraph separators, Cf/zero-width/bidi/tags/variation selectors,
     // Private Use Areas (Co), noncharacters, and unassigned planes (Cn).
@@ -103,8 +89,7 @@ fn is_dangerous_display_char(c: char) -> bool {
             0xE000..=0xF8FF
             | 0xFDD0..=0xFDEF
             | 0x40000..=0xDFFFF
-            | 0xE0080..=0xE00FF
-            | 0xE01F0..=0xEFFFF
+            | 0xE1000..=0xEFFFF
             | 0xF0000..=0xFFFFD
             | 0x100000..=0x10FFFD
         )
@@ -264,8 +249,15 @@ impl OwnerInputCap {
 /// use fae_membrane::OwnerText;
 /// let _o = OwnerText("arbitrary string".to_owned());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnerText(String);
+
+/// Size only: owner text may hold credentials, and must not reach a log by accident.
+impl fmt::Debug for OwnerText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OwnerText({} bytes, redacted)", self.0.len())
+    }
+}
 
 impl OwnerText {
     pub fn as_str(&self) -> &str {

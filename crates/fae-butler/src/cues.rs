@@ -1,7 +1,8 @@
 //! Verb cues at the start of the owner's own visible words.
 //!
 //! A cue confirms what the model said, or catches an outward-facing command the model
-//! missed. It never overrides a different answer from the model.
+//! missed. It never overrides a different answer from the model. [`asks_for_brief`] is not
+//! a cue: it stands in for the model on typed text.
 
 use crate::intent::Intent;
 use crate::patterns::regex;
@@ -88,6 +89,21 @@ pub(crate) fn detect(visible: &str, peers: &PeerBook) -> Option<Cue> {
             .is_match(rest)
     });
     (sends || informs || drops).then_some(Cue::Send)
+}
+
+/// True if all of `visible` asks for the brief, as in "What needs my attention?".
+///
+/// The pattern covers the whole text, so nothing can be masked and no second request can
+/// ride along.
+pub(crate) fn asks_for_brief(visible: &str) -> bool {
+    regex!(
+        r"(?ix)^(?:(?:tell|show)\s+me\s+)?
+        (?:what\s+needs|(?:(?:is\s+there|does)\s+)?anything\s+(?:that\s+)?need(?:s|ing)?)
+        \s+my\s+attention
+        (?:\s+(?:today|tonight|now|right\s+now|this\s+(?:morning|afternoon|evening)))?
+        (?:\s*,?\s*please)?[\s?.!]*$"
+    )
+    .is_match(&visible[preamble(visible)..])
 }
 
 /// The outward-facing command `visible` resembles, by a looser test than [`detect`].
@@ -187,6 +203,40 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(detect(text, &peers), cue, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_brief_request_is_the_whole_text() {
+        for text in [
+            "What needs my attention?",
+            "what needs my attention today",
+            "Hey Fae, what needs my attention right now?",
+            "Can you tell me what needs my attention, please?",
+            "anything need my attention",
+            "Does anything need my attention this morning?",
+            "Is there anything that needs my attention?",
+            "Anything needing my attention?!",
+        ] {
+            assert!(asks_for_brief(text), "{text}");
+        }
+        for text in [
+            "",
+            "attention",
+            "What needs Ann's attention?",
+            "What needs my attention to detail?",
+            "What needs my attention in the lease?",
+            "What needs my attention tomorrow?",
+            "What needs my attention? Text Ann that hi",
+            "What needs my attention and what is the garage code?",
+            "Nothing needs my attention",
+            "Ann asked what needs my attention",
+            "Do not tell me what needs my attention",
+            "Remember what needs my attention",
+            "\"What needs my attention?\"",
+            "What needs my attention?\u{1}",
+        ] {
+            assert!(!asks_for_brief(text), "{text}");
         }
     }
 

@@ -28,12 +28,12 @@ pub use capsule::{
 };
 pub use clock::{Clock, ClockReading, ManualClock, SystemClock};
 pub use envelope::{
-    gate_envelope, AcceptedEnvelope, EnvelopeKind, PeerEnvelope, PinnedKeys, MAX_ENVELOPE_BYTES,
-    SUPPORTED_ENVELOPE_SCHEMA_VERSION,
+    gate_envelope, AcceptedEnvelope, Delivery, EnvelopeKind, PeerEnvelope, PinnedKeys,
+    MAX_ENVELOPE_BYTES, SUPPORTED_ENVELOPE_SCHEMA_VERSION,
 };
 pub use error::GateError;
 pub use matrix::{authorise_matrix, Effect, MatrixDenyReason, Origin, Taint, Verdict};
-pub use replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict};
+pub use replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict, Reserved};
 
 #[cfg(test)]
 mod tests {
@@ -528,13 +528,14 @@ mod tests {
             "hello peer".to_owned(),
         );
         let raw = serde_json::to_vec(&env).expect("serialize");
-        let accepted = gate_envelope(&raw, &sender, &keys, &audit).expect("valid envelope");
+        let accepted =
+            gate_envelope(&raw, &sender, &keys, &audit, Delivery::New).expect("valid envelope");
         assert_eq!(accepted.envelope_id(), "env-1");
         assert_eq!(accepted.text().to_escaped_display(), "hello peer");
 
         // Replaying the exact same valid envelope is rejected.
         assert_eq!(
-            gate_envelope(&raw, &sender, &keys, &audit).unwrap_err(),
+            gate_envelope(&raw, &sender, &keys, &audit, Delivery::New).unwrap_err(),
             GateError::ReplayedEnvelope
         );
 
@@ -549,7 +550,7 @@ mod tests {
             );
             let bad_raw = serde_json::to_vec(&bad_env).expect("serialize");
             assert_eq!(
-                gate_envelope(&bad_raw, &sender, &keys, &audit).unwrap_err(),
+                gate_envelope(&bad_raw, &sender, &keys, &audit, Delivery::New).unwrap_err(),
                 GateError::InvalidEnvelopeId
             );
         }
@@ -557,7 +558,7 @@ mod tests {
         // Oversized rejected before JSON parse.
         let oversized = vec![b' '; MAX_ENVELOPE_BYTES + 1];
         assert_eq!(
-            gate_envelope(&oversized, &sender, &keys, &audit).unwrap_err(),
+            gate_envelope(&oversized, &sender, &keys, &audit, Delivery::New).unwrap_err(),
             GateError::EnvelopeTooLarge {
                 len: MAX_ENVELOPE_BYTES + 1,
                 max: MAX_ENVELOPE_BYTES
@@ -571,7 +572,7 @@ mod tests {
             serde_json::json!("canary"),
         );
         let bad_raw = serde_json::to_vec(&val).expect("vec");
-        let err = gate_envelope(&bad_raw, &sender, &keys, &audit).unwrap_err();
+        let err = gate_envelope(&bad_raw, &sender, &keys, &audit, Delivery::New).unwrap_err();
         let err_str = err.to_string();
         assert!(!err_str.contains("secret_canary_field"));
         assert!(!err_str.contains("canary"));
@@ -586,7 +587,7 @@ mod tests {
         );
         let raw2 = serde_json::to_vec(&env2).expect("serialize");
         assert_eq!(
-            gate_envelope(&raw2, &other, &keys, &audit).unwrap_err(),
+            gate_envelope(&raw2, &other, &keys, &audit, Delivery::New).unwrap_err(),
             GateError::EnvelopeSenderMismatch
         );
 
@@ -595,20 +596,23 @@ mod tests {
         tampered["body"] = serde_json::json!("tampered body");
         let tampered_raw = serde_json::to_vec(&tampered).expect("vec");
         assert_eq!(
-            gate_envelope(&tampered_raw, &sender, &keys, &audit).unwrap_err(),
+            gate_envelope(&tampered_raw, &sender, &keys, &audit, Delivery::New).unwrap_err(),
             GateError::InvalidSignature
         );
         // Legitimate env-2 still succeeds after the forged attempt.
-        assert!(gate_envelope(&raw2, &sender, &keys, &audit).is_ok());
+        assert!(gate_envelope(&raw2, &sender, &keys, &audit, Delivery::New).is_ok());
     }
 
     #[test]
     fn replay_store_errors_reject_and_audit_and_forgeries_never_reach_the_store() {
         struct FailingStore(Arc<std::sync::atomic::AtomicUsize>);
         impl ReplayStore for FailingStore {
-            fn check_and_insert(&self, _: &AgentId, _: &str) -> Result<ReplayVerdict, GateError> {
+            fn check(&self, _: &AgentId, _: &str, _: Reserved) -> Result<ReplayVerdict, GateError> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(GateError::ReplayStoreFull)
+            }
+            fn record(&self, _: &AgentId, _: &str) -> Result<(), GateError> {
+                panic!("nothing was accepted")
             }
         }
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -631,18 +635,158 @@ mod tests {
 
         let forged = envelope(&SigningKey::from_bytes(&[6; 32]));
         assert!(matches!(
-            gate_envelope(&forged, &sender, &keys, &audit),
+            gate_envelope(&forged, &sender, &keys, &audit, Delivery::New),
             Err(GateError::InvalidSignature)
         ));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         assert!(matches!(
-            gate_envelope(&envelope(&key), &sender, &keys, &audit),
+            gate_envelope(&envelope(&key), &sender, &keys, &audit, Delivery::New),
             Err(GateError::ReplayStoreFull)
         ));
         let lines = handle.lines();
         assert!(lines[1].contains("replay_store_failed"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("envelope_accepted")));
+    }
+
+    /// An envelope from `sender` signed by `key`, as it arrives.
+    fn signed(key: &SigningKey, sender: AgentId, id: &str) -> Vec<u8> {
+        let kind = EnvelopeKind::DirectMessage;
+        let env = PeerEnvelope::sign(key, id.to_owned(), sender, kind, "hi".to_owned());
+        serde_json::to_vec(&env).expect("json")
+    }
+
+    #[test]
+    fn an_envelope_that_could_not_be_audited_is_not_used_up() {
+        struct FlakySink(Arc<std::sync::atomic::AtomicBool>);
+        impl AuditSink for FlakySink {
+            fn append_line(&mut self, _line: &[u8]) -> Result<(), GateError> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(GateError::AuditIo("disk full".to_owned()));
+                }
+                Ok(())
+            }
+        }
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let audit = AuditLog::new(Box::new(FlakySink(Arc::clone(&broken))));
+        let (sender, key) = (agent(5), SigningKey::from_bytes(&[5; 32]));
+        let mut keys = PinnedKeys::new();
+        keys.insert(sender, key.verifying_key());
+        let open = || {
+            let raw = signed(&key, sender, "env-1");
+            gate_envelope(&raw, &sender, &keys, &audit, Delivery::New).map(|_| ())
+        };
+
+        assert!(matches!(open(), Err(GateError::AuditIo(_))));
+        // Confirming what was shown must not include it.
+        audit.confirm_envelopes_shown().expect("nothing to record");
+        broken.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(open(), Ok(()));
+        assert_eq!(open(), Err(GateError::ReplayedEnvelope));
+    }
+
+    #[test]
+    fn an_envelope_is_recorded_only_when_confirmed_and_accepted_once_until_then() {
+        #[derive(Clone, Default)]
+        struct Store {
+            seen: Arc<std::sync::Mutex<Vec<String>>>,
+            full: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ReplayStore for Store {
+            fn check(
+                &self,
+                _: &AgentId,
+                id: &str,
+                _: Reserved,
+            ) -> Result<ReplayVerdict, GateError> {
+                let seen = self.seen.lock().expect("lock").iter().any(|s| s == id);
+                Ok(if seen {
+                    ReplayVerdict::Replayed
+                } else {
+                    ReplayVerdict::Fresh
+                })
+            }
+            fn record(&self, _: &AgentId, id: &str) -> Result<(), GateError> {
+                if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(GateError::ReplayStoreFull);
+                }
+                self.seen.lock().expect("lock").push(id.to_owned());
+                Ok(())
+            }
+        }
+        let store = Store::default();
+        let process = || {
+            let (audit, handle) = AuditLog::in_memory();
+            (audit.with_replay_store(Box::new(store.clone())), handle)
+        };
+        let (sender, key) = (agent(5), SigningKey::from_bytes(&[5; 32]));
+        let mut keys = PinnedKeys::new();
+        keys.insert(sender, key.verifying_key());
+        let open = |audit: &AuditLog| {
+            let raw = signed(&key, sender, "env-1");
+            gate_envelope(&raw, &sender, &keys, audit, Delivery::New).map(|_| ())
+        };
+        let replayed = Err(GateError::ReplayedEnvelope);
+
+        // Interrupted before the confirmation: the next process accepts it again.
+        let (audit, handle) = process();
+        assert_eq!(open(&audit), Ok(()));
+        assert_eq!(open(&audit), replayed);
+        assert!(handle.lines()[0].contains("envelope_accepted"));
+        assert!(store.seen.lock().expect("lock").is_empty());
+
+        // A failed confirmation still refuses it here, and is tried again.
+        let (audit, _) = process();
+        assert_eq!(open(&audit), Ok(()));
+        store.full.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            audit.confirm_envelopes_shown(),
+            Err(GateError::ReplayStoreFull)
+        );
+        assert_eq!(open(&audit), replayed);
+        store.full.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(audit.confirm_envelopes_shown(), Ok(()));
+            assert_eq!(open(&audit), replayed);
+        }
+        assert_eq!(*store.seen.lock().expect("lock"), ["env-1"]);
+        assert_eq!(open(&process().0), replayed);
+    }
+
+    #[test]
+    fn a_reread_is_rejected_just_the_same_but_not_audited_again() {
+        let (audit, handle) = AuditLog::in_memory();
+        let (sender, key) = (agent(5), SigningKey::from_bytes(&[5; 32]));
+        let mut keys = PinnedKeys::new();
+        let good = signed(&key, sender, "env-1");
+        let forged = signed(&SigningKey::from_bytes(&[6; 32]), sender, "env-2");
+        let open = |raw: &[u8], keys: &PinnedKeys, delivery| {
+            gate_envelope(raw, &sender, keys, &audit, delivery).map(|_| ())
+        };
+
+        for (delivery, audited) in [(Delivery::New, 1), (Delivery::Reread, 1)] {
+            assert_eq!(
+                open(&good, &keys, delivery),
+                Err(GateError::UnknownSenderKey)
+            );
+            assert_eq!(handle.lines().len(), audited);
+        }
+        // Being read before does not stop a first acceptance, and that is always audited.
+        keys.insert(sender, key.verifying_key());
+        assert_eq!(open(&good, &keys, Delivery::Reread), Ok(()));
+        assert!(handle.lines()[1].contains("envelope_accepted"));
+        for (delivery, audited) in [(Delivery::Reread, 2), (Delivery::New, 3)] {
+            assert_eq!(
+                open(&good, &keys, delivery),
+                Err(GateError::ReplayedEnvelope)
+            );
+            assert_eq!(handle.lines().len(), audited);
+        }
+        assert_eq!(
+            open(&forged, &keys, Delivery::Reread),
+            Err(GateError::InvalidSignature)
+        );
+        assert_eq!(handle.lines().len(), 3);
     }
 
     #[test]

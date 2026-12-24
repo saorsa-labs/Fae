@@ -194,7 +194,7 @@ pub(crate) fn fact(u: &Utterance<'_>) -> Option<OwnerSpan> {
 }
 
 /// What to look up: the words after "find", "about" or a question word, without the
-/// filler that a stored note is unlikely to contain.
+/// filler that a stored note is unlikely to contain. `None` if that runs into masked text.
 pub(crate) fn query(u: &Utterance<'_>) -> Option<OwnerSpan> {
     let mut c = Cursor {
         u,
@@ -214,7 +214,11 @@ pub(crate) fn query(u: &Utterance<'_>) -> Option<OwnerSpan> {
     let rest = c.rest();
     let tail = regex!(r"(?i)(?:\s+(?:was|is|are|were|again|please))*[\s?.!]*$").find(rest)?;
     let range = c.pos..c.pos + tail.start();
-    u.span(unquoted(u.folded(), range.clone()).unwrap_or(range))
+    let range = unquoted(u.folded(), range.clone()).unwrap_or(range);
+    if u.hides_part_of(&range) {
+        return None;
+    }
+    u.span(range)
 }
 
 /// The DM a receipt question is about: exactly one visible logical id and a delivery word.

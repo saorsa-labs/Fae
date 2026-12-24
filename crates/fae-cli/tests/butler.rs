@@ -92,6 +92,49 @@ fn remember_and_recall_in_plain_language() {
 }
 
 #[test]
+fn a_disguised_credential_is_a_secret_by_command_and_by_sentence() {
+    let s = setup("nl-disguised");
+    let mut fae = Robot::start(&s.args);
+    s.llama.classify("remember");
+    for text in [
+        "/remember my password\u{1}is hunter2",
+        "Remember my password\u{1}is hunter2",
+        "/remember my\u{200b}password is hunter2",
+        "Remember my pаsswоrd is hunter2",
+        "Remember my seed\u{a0}phrase, hunter2 and so on",
+        // Only the whole sentence looks like a credential, not the part that is stored.
+        "Save-password=hunter2",
+    ] {
+        let reply = fae.command(text);
+        assert!(reply.contains("will not appear in /recall"), "{reply}");
+        assert!(!reply.contains("hunter2"), "{reply}");
+    }
+    assert_eq!(s.llama.calls(), 0, "the model never sees one");
+    for text in ["password\u{1}is", "pаsswоrd is"] {
+        let reply = fae.command(&format!("/send {ANN} my {text} hunter2"));
+        assert!(reply.starts_with("Denied"), "{reply}");
+    }
+    fae.stop();
+    let mut fae = Robot::start(&s.args);
+    assert_eq!(fae.command("/recall hunter2"), "Nothing found.");
+    fae.stop();
+}
+
+#[test]
+fn a_send_the_model_reads_differently_is_answered_as_a_send() {
+    let s = setup("nl-conflict");
+    let mut fae = Robot::start(&s.args);
+    for intent in ["remember", "call", "research"] {
+        s.llama.classify(intent);
+        let reply = fae.command("Text Ann that I'll call her later");
+        assert!(reply.contains("nothing was sent"), "{reply}");
+        assert!(reply.contains("/send"), "{reply}");
+    }
+    assert_eq!(s.daemon.delivered(), 0);
+    fae.stop();
+}
+
+#[test]
 fn send_in_plain_language_is_confirmed_audited_and_receipted() {
     let s = setup("nl-send");
     let mut fae = Robot::start(&s.args);
@@ -258,11 +301,14 @@ fn a_broken_model_server_leaves_slash_commands_working() {
 fn brief_shows_only_source_lines() {
     let s = setup("nl-brief");
     let mut fae = Robot::start(&s.args);
+    s.llama.classify("none");
+    for text in ["/brief", "What needs my attention?"] {
+        assert_eq!(fae.command(text), "Nothing needs your attention.");
+    }
+    assert_eq!(s.llama.calls(), 0, "nothing to route or rank");
     s.llama.classify("brief");
-    assert_eq!(fae.command("/brief"), "Nothing needs your attention.");
-    assert_eq!(s.llama.calls(), 0, "nothing to rank");
     assert_eq!(
-        fae.command("What needs my attention?"),
+        fae.command("Prepare my brief"),
         "Nothing needs your attention."
     );
     assert_eq!(s.llama.calls(), 1, "only the routing call");
@@ -271,7 +317,7 @@ fn brief_shows_only_source_lines() {
     s.daemon.receive(ANN, b"Dinner is not at 19:00");
     s.daemon.receive(ANN, &envelope);
     let line = |text: &str| format!("- Recent DM from [untrusted peer Ann]: {text}");
-    let sealed = "- 1 recent signed envelope(s); read with /inbox";
+    let sealed = "- 1 unread signed envelope(s); read with /inbox";
 
     // A grounded reply changes the order, and the owner still sees the whole line.
     s.llama.set(Llama::Says(
