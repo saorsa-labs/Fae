@@ -18,19 +18,31 @@ The workspace is a text-only security foundation with zero ASR/TTS, zero Python 
 
 ## Quickstart
 
-Interactive REPL against a mock transport:
+With [`x0xd`](https://github.com/saorsa-labs/x0x) running on this machine, start Fae at a terminal without any options:
+
+```bash
+cargo run -p fae-cli
+```
+
+It finds `x0xd` and creates [a folder of its own](#faes-folder). On macOS, the [desktop UI](#desktop-ui-macos) does the same when you open it. Programs have to ask for this with `--live`, so that a script never reaches a live `x0xd` by accident:
+
+```bash
+cargo run -p fae-cli -- --jsonl --live
+```
+
+Without `x0xd`, against a mock transport:
 
 ```bash
 cargo run -p fae-cli -- --transport mock
 ```
 
-Headless JSONL protocol mode (explicit `--transport` required):
+Headless JSONL protocol mode (explicit `--live` or `--transport` required):
 
 ```bash
 cargo run -p fae-cli -- --jsonl --transport mock
 ```
 
-Live `x0xd` daemon (`--audit` is required so every irreversible send leaves a durable trail; `--transport` is also required when stdin is not a terminal):
+With files of your choice instead of Fae's folder, name each of them (`--audit` is required so every irreversible send leaves a durable trail; `--transport` is also required when stdin is not a terminal):
 
 ```bash
 cargo run -p fae-cli -- --transport x0x --token-file PATH --audit fae.audit.jsonl
@@ -53,21 +65,57 @@ Supported commands:
 - `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt; `--jsonl` asks only with `--confirm-notes`. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
 
+## Fae's folder
+
+| | macOS | Linux |
+| --- | --- | --- |
+| Fae | `~/Library/Application Support/saorsa-fae` | `${XDG_DATA_HOME:-~/.local/share}/saorsa-fae` |
+| `x0xd` | `~/Library/Application Support/x0x` | `${XDG_DATA_HOME:-~/.local/share}/x0x` |
+
+`--live`, which is also what `fae` does at a terminal if you give it neither a transport nor a path, uses these. It cannot be combined with `--transport`, `--api`, `--token-file`, `--audit`, `--pinned-keys` or the vault options. In Fae's folder:
+
+| File | |
+| --- | --- |
+| `vault.redb`, `vault.key` | The [encrypted vault](#encrypted-vault) and its key. Made on the first start |
+| `audit.jsonl` | The [audit log](#startup-reconciliation) |
+| `peers.json` | Optional: [who you know](#peers-and-signed-envelopes) |
+| `config.json` | Optional: the address of a [model server](#natural-language-butler) |
+
+- **Back up `vault.key`, and keep the copy somewhere else.** Without it nobody can read the vault.
+- **The key lies beside the vault.** That protects a copy of `vault.redb` alone, such as one in a backup that leaves out the key. It does not protect a copy of the whole folder, nor against programs that run as you.
+- The folder must have mode `0700` and the files `0600`, and none may be a symbolic link. Otherwise Fae does not start.
+- If `vault.redb` is missing but `vault.key` or `audit.jsonl` is there, Fae does not start either. A new vault would forget which messages were already received. Restore it from a backup, or move the folder away to start afresh.
+- A first start that was interrupted is finished, or done again, by the next one.
+- Only one Fae can use the folder at a time.
+
+### Finding `x0xd`
+
+`x0xd` writes its address to `api.port` and its API token to `api-token`. Fae reads both when it starts, so restart it if they change.
+
+- Without `api.port`, Fae tries `127.0.0.1:12700`. An address that is not a loopback one stops it from starting, and so does a token file that others can read.
+- If `x0xd` is not running or has no token yet, Fae starts anyway. Notes work, and `/status` says what is wrong. Fae never starts `x0xd` itself.
+- **The token gives Fae every right that `x0xd` gives its owner**, although Fae uses only the few routes listed above and asks before it sends. `x0xd` has no narrower token yet.
+
 ## Desktop UI (macOS)
 
-[`ui/fae-ui`](ui/fae-ui/README.md) is an optional text-only front end: a menu bar item and a small panel that run `fae --jsonl --confirm-notes`. It is a separate package in Blood with an Objective-C shim, outside the Cargo workspace, so what this README says about the workspace does not cover it, and CI does not build it.
+[`ui/fae-ui`](ui/fae-ui/README.md) is an optional text-only front end: a menu bar item and a small panel that run `fae --jsonl --confirm-notes --live`. `ui/fae-ui/scripts/bundle.sh` builds it, together with `fae`, as an app that you can open from the Finder. It is a separate package in Blood with an Objective-C shim, outside the Cargo workspace, so what this README says about the workspace does not cover it, and CI does not build it.
 
 ## Natural language (butler)
 
-Off unless you pass `--butler-url`. Fae never downloads a model or starts a server; run [`llama-server`](https://github.com/ggml-org/llama.cpp) yourself:
+Off until you name a model server; only slash commands work without one. Fae never downloads a model or starts a server; run [`llama-server`](https://github.com/ggml-org/llama.cpp) yourself:
 
 ```bash
 llama-server -m MiniCPM5-2B-Q4_K_M.gguf --host 127.0.0.1 --port PORT \
   -c 4096 -np 1 --jinja --reasoning off --reasoning-budget 0
-cargo run -p fae-cli -- --transport x0x --token-file PATH --audit fae.audit.jsonl \
-  --vault fae.vault --vault-key-file fae.vault.key \
-  --pinned-keys peers.json --butler-url http://127.0.0.1:PORT
 ```
+
+Then put its address in `config.json` in [Fae's folder](#faes-folder), with mode `0600`, and restart Fae:
+
+```json
+{"schema_version": 1, "butler_url": "http://127.0.0.1:PORT"}
+```
+
+or pass `--butler-url http://127.0.0.1:PORT`, which works with every transport and takes precedence. Fae does not start if `config.json` is malformed, has unknown fields, or can be read by others.
 
 The URL must be `http://` with a loopback IP address and a port: no host names, TLS, or path. Prompts and rules were validated with `MiniCPM5-2B-Q4_K_M` (Apache-2.0) and a llama.cpp build with llguidance; Fae asks for that model by name but cannot verify what the server loaded.
 
@@ -86,7 +134,7 @@ How it stays safe:
 - **The model only picks one of 21 intents.** It never supplies a recipient, message, note, or query. Those are cut verbatim from what you typed.
 - **The model alone cannot cause a write.** Your own words must also start with a matching verb, such as "text" or "remember". The one exception runs without the model: a note that looks like a credential is saved locally on your verb alone, after the same confirmation as any note, and is never shown to the model.
 - **Quoted, pasted, forwarded, fenced, tagged and JSON text is masked** before the model classifies the rest. The turn is then tainted: a send is marked `[TAINTED]` in its confirmation, and a note is stored as `[untrusted]`.
-- **Sends need a dictated message** ("that…", "saying…", a colon, quotes, or "let Ann know…") and a recipient that is a name from `--pinned-keys` or a 64-hex agent id. Otherwise Fae asks. A message that is only partly quoted, or runs into pasted or other masked text, is refused; put all of it in quotes to send it.
+- **Sends need a dictated message** ("that…", "saying…", a colon, quotes, or "let Ann know…") and a recipient that is a name from [your peers file](#peers-and-signed-envelopes) or a 64-hex agent id. Otherwise Fae asks. A message that is only partly quoted, or runs into pasted or other masked text, is refused; put all of it in quotes to send it.
 - **Input that [looks like it contains a credential](#credentials) is not shown to the model.**
 - **If your words start a send but the model reads something else, nothing is sent**, and Fae says so. `Let Ann know dinner is at eight`, for example, can be taken for a note. If the model sees no request at all, your verb decides and you get the usual confirmation.
 - **A failed or malformed model answer does nothing.** Slash commands keep working.
@@ -161,7 +209,7 @@ This is a safety net and not a guarantee: a secret that does not look like one i
 
 ## Peers and signed envelopes
 
-`--pinned-keys` names the agents you know and the Ed25519 keys that sign their envelopes. `name` and `envelope_key` are optional:
+`peers.json` in [Fae's folder](#faes-folder), or the file given with `--pinned-keys`, names the agents you know and the Ed25519 keys that sign their envelopes. `name` and `envelope_key` are optional:
 
 ```json
 {"schema_version": 1, "peers": [
@@ -197,7 +245,7 @@ With a vault this survives restarts, for the latest 1,024 DMs; without one, for 
 
 ## Startup reconciliation
 
-With `--audit`, every start replays the log. Sends that were authorised but never settled are reported as unknown, after `Ready` in `--jsonl` mode and before the first prompt otherwise. An interrupted final line is removed and noted in the log; any other damage aborts startup. Use one audit log per running process, because the log itself is not locked.
+Every start replays the audit log: `audit.jsonl` in Fae's folder, or the one given with `--audit`. Sends that were authorised but never settled are reported as unknown, after `Ready` in `--jsonl` mode and before the first prompt otherwise. An interrupted final line is removed and noted in the log; any other damage aborts startup. Use one audit log per running process, because the log itself is not locked.
 
 ## Verification
 
