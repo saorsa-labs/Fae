@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fmt;
 use std::io::StdinLock;
 use std::ops::Range;
@@ -9,7 +8,7 @@ use crate::scanner::{redact_for_storage, scan, Redacted, ScanResult};
 
 /// Returns true for invisible/format Unicode characters (`Cf`, zero-width chars,
 /// soft hyphen, bidi controls, Unicode tags, variation selectors, fillers) that
-/// must be escaped in display prompts and stripped before secret scanning so
+/// must be escaped in display prompts and looked through by the secret scanner, so
 /// they cannot hide text or split secret keywords.
 pub fn is_invisible_format_char(c: char) -> bool {
     let code = c as u32;
@@ -41,20 +40,6 @@ pub fn is_invisible_format_char(c: char) -> bool {
         | 0x1D173..=0x1D17A  // MUSICAL SYMBOL FORMAT CONTROLS
         | 0xE0000..=0xE007F  // UNICODE TAGS (ASCII smuggling channel)
         | 0xE0100..=0xE01EF  // VARIATION SELECTORS SUPPLEMENT
-    )
-}
-
-/// Strip invisible format characters before secret scanning so attackers cannot
-/// split keywords or tokens with zero-width, soft-hyphen, bidi, or tag characters.
-pub(crate) fn strip_invisible_format_chars(input: &str) -> Cow<'_, str> {
-    if !input.chars().any(is_invisible_format_char) {
-        return Cow::Borrowed(input);
-    }
-    Cow::Owned(
-        input
-            .chars()
-            .filter(|&c| !is_invisible_format_char(c))
-            .collect(),
     )
 }
 
@@ -264,8 +249,15 @@ impl OwnerInputCap {
 /// use fae_membrane::OwnerText;
 /// let _o = OwnerText("arbitrary string".to_owned());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnerText(String);
+
+/// Size only: owner text may hold credentials, and must not reach a log by accident.
+impl fmt::Debug for OwnerText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OwnerText({} bytes, redacted)", self.0.len())
+    }
+}
 
 impl OwnerText {
     pub fn as_str(&self) -> &str {

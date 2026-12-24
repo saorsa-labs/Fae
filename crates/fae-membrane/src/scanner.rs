@@ -1,9 +1,8 @@
-use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::taint::{narrow_fullwidth, strip_invisible_format_chars};
+use crate::taint::{is_invisible_format_char, narrow_fullwidth};
 
 /// Sensitivity severity reached by the linear-time secret scanner.
 ///
@@ -192,77 +191,210 @@ fn compiled_rules() -> &'static [CompiledRule] {
     })
 }
 
-/// `text` as the rules see it: without invisible format characters, and with fullwidth
-/// ASCII narrowed, so neither can disguise a secret.
-fn normalize(text: &str) -> Cow<'_, str> {
-    let stripped = strip_invisible_format_chars(text);
-    if stripped.chars().all(|c| narrow_fullwidth(c) == c) {
-        return stripped;
-    }
-    Cow::Owned(stripped.chars().map(narrow_fullwidth).collect())
+/// What a view of a text does with its hidden characters: invisible format characters,
+/// and control characters that are not whitespace.
+#[derive(Clone, Copy)]
+enum Hidden {
+    /// Undoes a split inside a word, as in `pass\u{1}word`.
+    Dropped,
+    /// Invisible characters dropped, controls read as spaces. This is how `fae-butler`
+    /// folds an utterance, so anything it recognises is recognised here too.
+    ControlsSpaced,
+    /// Undoes a hidden character standing in for a space, as in `backup\u{200b}code`.
+    Spaced,
 }
 
-/// Scan `text` against all 14 ReDoS-safe secret detection rules after stripping
-/// invisible format characters (zero-width, soft hyphen, bidi, Unicode tags) and
-/// narrowing fullwidth ASCII.
-pub fn scan(text: &str) -> ScanResult {
-    if text.is_empty() {
-        return ScanResult {
-            severity: Severity::Normal,
-            labels: Vec::new(),
-        };
-    }
+fn is_hidden(c: char) -> bool {
+    is_invisible_format_char(c) || (c.is_control() && !c.is_whitespace())
+}
 
-    let normalized = normalize(text);
+/// `text` as the rules see it: hidden characters treated as `hidden` says, fullwidth ASCII
+/// narrowed, lookalike letters folded, and each run of whitespace made a single space.
+fn view(text: &str, hidden: Hidden) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let c = if is_hidden(c) {
+            match hidden {
+                Hidden::Dropped => continue,
+                Hidden::ControlsSpaced if is_invisible_format_char(c) => continue,
+                Hidden::ControlsSpaced | Hidden::Spaced => ' ',
+            }
+        } else {
+            narrow_fullwidth(c)
+        };
+        if !c.is_whitespace() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    fold_lookalikes(out)
+}
+
+/// Every reading of `text` that has to be free of secrets. More than one only if it
+/// contains hidden characters.
+fn views(text: &str) -> Vec<String> {
+    let all = [Hidden::Dropped, Hidden::ControlsSpaced, Hidden::Spaced];
+    let needed = if text.contains(is_hidden) {
+        &all[..]
+    } else {
+        &all[..1]
+    };
+    needed.iter().map(|&hidden| view(text, hidden)).collect()
+}
+
+/// The Latin letter that a Cyrillic or Greek one looks the same as. Deliberately small:
+/// it only has to cover the words and token prefixes in the rules.
+const fn latin_lookalike(c: char) -> Option<char> {
+    Some(match c {
+        // Cyrillic
+        'а' => 'a',
+        'е' => 'e',
+        'о' => 'o',
+        'р' => 'p',
+        'с' => 'c',
+        'у' => 'y',
+        'х' => 'x',
+        'к' => 'k',
+        'і' => 'i',
+        'ѕ' => 's',
+        'һ' => 'h',
+        'ӏ' => 'l',
+        'ԁ' => 'd',
+        'ԝ' => 'w',
+        'А' => 'A',
+        'В' => 'B',
+        'Е' => 'E',
+        'І' => 'I',
+        'К' => 'K',
+        'М' => 'M',
+        'Н' => 'H',
+        'О' => 'O',
+        'Р' => 'P',
+        'С' => 'C',
+        'Ѕ' => 'S',
+        'Т' => 'T',
+        'У' => 'Y',
+        'Х' => 'X',
+        'Ԝ' => 'W',
+        // Greek
+        'α' => 'a',
+        'ι' => 'i',
+        'κ' => 'k',
+        'ν' => 'v',
+        'ο' => 'o',
+        'ρ' => 'p',
+        'υ' => 'u',
+        'Α' => 'A',
+        'Β' => 'B',
+        'Ε' => 'E',
+        'Η' => 'H',
+        'Ι' => 'I',
+        'Κ' => 'K',
+        'Μ' => 'M',
+        'Ν' => 'N',
+        'Ο' => 'O',
+        'Ρ' => 'P',
+        'Τ' => 'T',
+        'Υ' => 'Y',
+        'Χ' => 'X',
+        _ => return None,
+    })
+}
+
+fn is_cyrillic_or_greek(c: char) -> bool {
+    matches!(c, '\u{370}'..='\u{52f}' | '\u{1f00}'..='\u{1fff}') && c.is_alphabetic()
+}
+
+/// Fold lookalike letters to Latin, without misreading real Russian or Greek.
+///
+/// A word that also has Latin letters is a disguise and is always folded. A word made only
+/// of lookalikes, such as the name `ОТР`, may be real, so it is left alone if the text has
+/// any Cyrillic or Greek letter that no Latin one looks like.
+fn fold_lookalikes(text: String) -> String {
+    if !text.chars().any(|c| latin_lookalike(c).is_some()) {
+        return text;
+    }
+    let really_foreign = text
+        .chars()
+        .any(|c| is_cyrillic_or_greek(c) && latin_lookalike(c).is_none());
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        if really_foreign && !word.contains(|c: char| c.is_ascii_alphabetic()) {
+            out.push_str(word);
+        } else {
+            out.extend(word.chars().map(|c| latin_lookalike(c).unwrap_or(c)));
+        }
+    }
+    out
+}
+
+/// Scan `text` against all 14 ReDoS-safe secret detection rules.
+///
+/// Hidden characters (zero-width, soft hyphen, bidi, Unicode tags, controls), fullwidth
+/// ASCII, unusual whitespace, and common Cyrillic and Greek lookalike letters do not
+/// disguise a secret.
+pub fn scan(text: &str) -> ScanResult {
     let mut severity = Severity::Normal;
     let mut labels = Vec::new();
-    for rule in compiled_rules() {
-        if rule_matches(rule, &normalized) {
-            labels.push(rule.label);
-            if rule.severity > severity {
-                severity = rule.severity;
+    if !text.is_empty() {
+        let views = views(text);
+        for rule in compiled_rules() {
+            if views.iter().any(|view| rule_matches(rule, view)) {
+                labels.push(rule.label);
+                severity = severity.max(rule.severity);
             }
         }
     }
     ScanResult { severity, labels }
 }
 
+/// Replace whatever a rule matches in `text` exactly as it is written.
+fn mask(text: &str) -> String {
+    let mut output = text.to_owned();
+    for rule in compiled_rules() {
+        output = rule
+            .regex
+            .replace_all(&output, |caps: &regex::Captures<'_>| {
+                let matched = caps.get(0).map_or("", |m| m.as_str());
+                if rule.label == "long_opaque_token" && is_benign_hex_identifier(matched) {
+                    matched.to_owned()
+                } else {
+                    "[REDACTED_SENSITIVE]".to_owned()
+                }
+            })
+            .into_owned();
+    }
+    output
+}
+
 /// Redact or withhold secret-shaped text for local storage or previews.
+///
+/// A disguised secret is always withheld, because a match in a view of the text cannot be
+/// masked reliably in the text itself.
 pub fn redact_for_storage(text: &str) -> Redacted {
-    let normalized = normalize(text);
-    let result = scan(&normalized);
+    let result = scan(text);
     if result.severity == Severity::Normal {
         return Redacted::Clean(text.to_owned());
     }
     if result.severity == Severity::HighlySensitive
         || result.labels.contains(&"one_time_code")
         || result.labels.contains(&"credential_phrase")
+        || text.contains(is_hidden)
     {
         return Redacted::Withheld;
     }
 
-    let mut output = normalized.into_owned();
-    for rule in compiled_rules() {
-        if rule.label == "long_opaque_token" {
-            output = rule
-                .regex
-                .replace_all(&output, |caps: &regex::Captures<'_>| {
-                    let matched = caps.get(0).map_or("", |m| m.as_str());
-                    if is_benign_hex_identifier(matched) {
-                        matched.to_owned()
-                    } else {
-                        "[REDACTED_SENSITIVE]".to_owned()
-                    }
-                })
-                .into_owned();
-        } else {
-            output = rule
-                .regex
-                .replace_all(&output, "[REDACTED_SENSITIVE]")
-                .into_owned();
-        }
+    let narrowed: String = text.chars().map(narrow_fullwidth).collect();
+    let masked = mask(&narrowed);
+    // Masking has to hide the same text whether or not disguises are undone first. A rule
+    // may take in one whitespace character before the secret, so whitespace is ignored.
+    let solid = |s: &str| -> String { s.split_whitespace().collect() };
+    let undisguised = |s: &str| view(s, Hidden::Dropped);
+    if solid(&undisguised(&masked)) != solid(&mask(&undisguised(&narrowed))) {
+        return Redacted::Withheld;
     }
-    Redacted::Masked(output)
+    Redacted::Masked(masked)
 }
 
 /// True if `text` reaches the remote egress block threshold (`>= LikelyCredential`,
@@ -502,20 +634,91 @@ mod tests {
             other => panic!("expected Masked, got {other:?}"),
         }
 
-        // Zero-width obfuscated secret must also be masked cleanly without surviving.
-        let zw_sk = format!("token s\u{200b}k-{}", "abcdefghijklmnop");
-        match redact_for_storage(&zw_sk) {
-            Redacted::Masked(s) => {
-                assert!(!s.contains("abcdefghijklmnop"));
-                assert!(s.contains("[REDACTED_SENSITIVE]"));
-            }
-            other => panic!("expected Masked, got {other:?}"),
-        }
-
         assert_eq!(
             redact_for_storage("clean hello"),
             Redacted::Clean("clean hello".into())
         );
+    }
+
+    #[test]
+    fn disguised_secrets_are_found_and_withheld() {
+        for (text, label) in [
+            // Controls, inside a word and in place of a space.
+            ("my password\u{1}is hunter2", "password_assignment"),
+            ("my pass\u{1}word is hunter2", "password_assignment"),
+            ("my pass\u{7f}word=hunter2", "password_assignment"),
+            ("s\u{1b}k-abcdefghijklmnop", "openai_key"),
+            ("my\u{9f}backup\u{1}code 1234", "credential_phrase"),
+            // Invisible characters, likewise.
+            ("my\u{200b}password is hunter2", "password_assignment"),
+            ("s\u{200b}k-abcdefghijklmnop", "openai_key"),
+            ("backup\u{2060}code 1234", "credential_phrase"),
+            ("pass\u{202e}word: hunter2", "password_assignment"),
+            ("\u{2066}pass\u{2069}word: hunter2", "password_assignment"),
+            ("sk-abcdefghijklmnop\u{200b}qrstuvwxyz", "openai_key"),
+            // Unusual whitespace.
+            ("seed\u{a0}phrase abandon", "seed_phrase"),
+            ("seed\r\nphrase abandon", "seed_phrase"),
+            ("verification\u{3000} code 1234", "one_time_code"),
+            ("seed\u{2028}phrase abandon", "seed_phrase"),
+            ("api\u{a0}key = abc123", "api_key_assignment"),
+            // Lookalikes: Cyrillic, Greek, and words with no Latin letter left.
+            ("my раsswоrd is hunter2", "password_assignment"),
+            ("my pαsswοrd is hunter2", "password_assignment"),
+            ("аpі_kеy = abc123", "api_key_assignment"),
+            ("my ОТР is 123456", "one_time_code"),
+            ("ΡΙΝ: 1234", "password_assignment"),
+            ("мой раsswоrd: hunter2", "password_assignment"),
+            ("sk-abcdefghijklmnорqrst", "openai_key"),
+            ("sk-abcdefghijklmnop-аbcd", "openai_key"),
+            // Several at once.
+            (
+                "my ра\u{1}ss\u{200b}word\u{a0}is hunter2",
+                "password_assignment",
+            ),
+        ] {
+            let result = scan(text);
+            assert!(result.labels.contains(&label), "{text:?}: {result:?}");
+            assert!(result.should_block_remote_egress(), "{text:?}");
+            assert_eq!(redact_for_storage(text), Redacted::Withheld, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn foreign_text_and_harmless_controls_stay_clean() {
+        for text in [
+            "Смотрю ОТР вечером, а потом спать",
+            "Мой пароль на столе у компьютера",
+            "Сорок рублей за USB-кабель и SIM-карту",
+            "Росс, сосна, рост, хор и кот",
+            "ΠΡΙΝ από το ΟΤΡ θα πάμε στην αγορά",
+            "Το κινητό μου είναι στο σπίτι",
+            "Їжак і ґава, об'їзд",
+            "👩\u{200d}👩\u{200d}👧 at the park ❤\u{fe0f}",
+            "bell \u{7} and escape \u{1b}[2J",
+            "two\u{a0}words\r\nand a line",
+        ] {
+            assert_eq!(scan(text).labels, Vec::<&str>::new(), "{text:?}");
+            assert_eq!(redact_for_storage(text), Redacted::Clean(text.to_owned()));
+        }
+    }
+
+    #[test]
+    fn plain_secrets_are_still_masked_in_foreign_or_multi_line_text() {
+        for (before, after) in [
+            ("Привет, вот ключ: ", " и всё"),
+            ("line\n\n", "\n\nmore\u{a0}text"),
+            ("", " Ορίστε"),
+        ] {
+            let text = format!("{before}{}{}{after}", "sk-", "abcdefghijklmnop");
+            assert_eq!(
+                redact_for_storage(&text),
+                Redacted::Masked(format!("{before}[REDACTED_SENSITIVE]{after}"))
+            );
+        }
+        // One plain and one disguised secret: masking only the first would leak the other.
+        let both = format!("{0}abcdefghijklmnop {0}qrstuvwxyzаbcdef", "sk-");
+        assert_eq!(redact_for_storage(&both), Redacted::Withheld);
     }
 
     #[test]
@@ -532,6 +735,8 @@ mod tests {
         for _ in 0..10_000 {
             payload.push_str("password   ");
         }
+        // A hidden character makes the scanner look at every view.
+        payload.push_str("\u{1}раss");
         let start = Instant::now();
         let _ = scan(&payload);
         assert!(
