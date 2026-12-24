@@ -790,6 +790,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_delivery_is_audited_except_as_a_replay() {
+        let (audit, handle) = AuditLog::in_memory();
+        let (sender, key) = (agent(5), SigningKey::from_bytes(&[5; 32]));
+        let mut keys = PinnedKeys::new();
+        keys.insert(sender, key.verifying_key());
+        let good = signed(&key, sender, "env-1");
+        let forged = signed(&SigningKey::from_bytes(&[6; 32]), sender, "env-2");
+        let open =
+            |raw: &[u8], delivery| gate_envelope(raw, &sender, &keys, &audit, delivery).map(|_| ());
+        let replayed = Err(GateError::ReplayedEnvelope);
+
+        // Accepted once, like any other.
+        assert_eq!(open(&good, Delivery::Unknown), Ok(()));
+        for _ in 0..2 {
+            assert_eq!(open(&good, Delivery::Unknown), replayed);
+        }
+        audit.confirm_envelopes_shown().expect("recorded");
+        assert_eq!(open(&good, Delivery::Unknown), replayed);
+        let lines = handle.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("envelope_accepted"), "{lines:?}");
+
+        // Any other rejection is evidence whether or not it was seen before.
+        for (raw, reason) in [(&forged[..], "invalid_signature"), (b"{}", "invalid_json")] {
+            assert!(open(raw, Delivery::Unknown).is_err());
+            assert!(handle.lines().last().expect("line").contains(reason));
+        }
+        assert_eq!(handle.lines().len(), 3);
+        // The replay is recorded as soon as it is known to be one.
+        assert_eq!(open(&good, Delivery::New), replayed);
+        assert!(handle.lines()[3].contains("replayed_envelope"));
+    }
+
+    #[test]
     fn confirm_delivered_refines_only_unknown_sends_to_the_recorded_recipient() {
         let (audit, handle) = AuditLog::in_memory();
         let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");

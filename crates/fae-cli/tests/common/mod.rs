@@ -134,7 +134,7 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
         let mut events = String::new();
         let stored = state.lock().unwrap();
         for (i, (sender, payload)) in stored.inbox.iter().enumerate() {
-            // Every delivery has its own id, which reading it again does not change.
+            // Every signed DM has its own id, which reading it again does not change.
             let id = if stored.no_ids {
                 String::new()
             } else {

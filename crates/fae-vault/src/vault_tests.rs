@@ -641,7 +641,10 @@ fn read_dms_survive_reopen_are_capped_and_optional() {
     // Damage neither blocks the vault nor passes for a list, and the next mark repairs it.
     fx.tamper(|txn| put(txn, META, READ_DMS_KEY, b"junk").unwrap());
     let vault = fx.open().unwrap();
-    assert!(vault.read_dms(&[id(1)]).is_err());
+    assert!(vault.read_dms(&[id(1)]).unwrap_err().is_corrupt());
+    for passing in [VaultError::Poisoned, VaultError::Storage("busy".to_owned())] {
+        assert!(!passing.is_corrupt(), "{passing}");
+    }
     assert!(
         vault.read_dms(&[]).unwrap().is_empty(),
         "nothing to look up"

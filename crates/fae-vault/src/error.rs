@@ -46,6 +46,12 @@ pub enum VaultError {
 }
 
 impl VaultError {
+    /// True if what was read is damaged, so that reading it again cannot help. Any other
+    /// error may pass.
+    pub const fn is_corrupt(&self) -> bool {
+        matches!(self, Self::WrongKeyOrCorrupt | Self::Corrupt(_))
+    }
+
     pub(crate) fn io(err: &std::io::Error) -> Self {
         Self::Io(err.to_string())
     }

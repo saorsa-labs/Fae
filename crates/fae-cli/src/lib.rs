@@ -27,15 +27,15 @@ use fae_gate::{
     LocalWriteOp, Origin, Outcome, PendingId, Reconciliation, TailRepair, Taint,
 };
 use fae_io_v1::{
-    encode_output_line, parse_input_line, read_bounded_line, AskId, BoundedText, Choice, Input,
-    Output, Sha256Hex, State, Via, MAX_LINE_BYTES, PROTOCOL_VERSION,
+    encode_output_line, parse_input_line, read_bounded_line, shown_sha256, AskId, BoundedText,
+    Choice, Input, Output, Sha256Hex, State, Via, MAX_LINE_BYTES, PROTOCOL_VERSION,
 };
 use fae_membrane::{
     escape_for_display, should_block_remote_egress, AgentId, Compartment, DataTier, Label,
     MembraneError, OwnerInputCap, OwnerText, Recipient, RecipientSet, UntrustedText,
 };
 use fae_vault::{
-    LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault, MAX_READ_DMS,
+    LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault, VaultError, MAX_READ_DMS,
 };
 use fae_x0x::{
     InboundBody, InboundDm, LoopbackAddr, SendOutcome, X0xClient, X0xError, X0xTransport,
@@ -56,6 +56,12 @@ const RECALL_LIMIT: usize = 10;
 /// Most characters shown per recalled record, so one long note cannot crowd out the
 /// rest of a 4096-byte reply.
 const RECALL_PREVIEW_CHARS: usize = 300;
+
+/// Most bytes shown by [`preview`].
+const PREVIEW_BYTES: usize = 2000;
+
+/// Begins the ids of confirmations for notes. Those of the gate begin with `ask-`.
+const NOTE_ASK_PREFIX: &str = "note-";
 
 /// Most unresolved sends listed individually at startup.
 const STARTUP_UNKNOWN_LIMIT: usize = 10;
@@ -271,13 +277,63 @@ pub fn usage_text() -> &'static str {
      --butler-url sends plain-language input to a llama-server you started on this machine."
 }
 
+/// Something the owner has been asked to confirm.
+enum OpenAsk {
+    /// A DM, which the gate holds.
+    Send(PendingId),
+    Note {
+        note: HeldNote,
+        shown_sha256: Sha256Hex,
+    },
+}
+
+/// A note that is not stored yet.
+struct HeldNote {
+    id: RecordId,
+    origin: Origin,
+    taint: Taint,
+    /// It looks like a credential.
+    secret: bool,
+    text: OwnerText,
+}
+
+/// What is known about which DMs the owner has been shown before.
+struct ReadState {
+    /// Certainly shown.
+    known: HashSet<[u8; 32]>,
+    /// Why the vault could not tell. Then any other DM may have been shown too.
+    error: Option<VaultError>,
+}
+
+impl ReadState {
+    fn notice(&self) -> Option<String> {
+        self.error.as_ref().map(|e| {
+            format!(
+                "Could not load which messages were read, so earlier ones count as unread: {}",
+                escaped(e)
+            )
+        })
+    }
+
+    /// A DM without an id never counts as shown.
+    fn delivery(&self, msg_id: Option<[u8; 32]>) -> Delivery {
+        match msg_id {
+            Some(id) if self.known.contains(&id) => Delivery::Reread,
+            Some(_) if self.error.is_some() => Delivery::Unknown,
+            _ => Delivery::New,
+        }
+    }
+}
+
 /// Text-only session coordinating `fae-io-v1`, `fae-gate`, `fae-membrane`, `fae-vault`,
 /// and `fae-x0x`.
 pub struct Session<T: X0xTransport> {
     gate: Gate,
     client: X0xClient<T>,
     input_cap: OwnerInputCap,
-    open_asks: BTreeMap<String, PendingId>,
+    open_asks: BTreeMap<String, OpenAsk>,
+    /// See [`Session::set_confirm_notes`].
+    confirm_notes: bool,
     vault: Option<Vault>,
     peers: Peers,
     butler: Option<Butler>,
@@ -302,6 +358,7 @@ impl<T: X0xTransport> Session<T> {
             client,
             input_cap,
             open_asks: BTreeMap::new(),
+            confirm_notes: false,
             vault: None,
             peers: Peers::default(),
             butler: None,
@@ -317,6 +374,16 @@ impl<T: X0xTransport> Session<T> {
     pub fn with_vault(mut self, vault: Option<Vault>) -> Self {
         self.vault = vault;
         self
+    }
+
+    /// Whether the owner has to confirm each note before it is stored. Off by default.
+    ///
+    /// A note is a reversible draft that needs no capsule from the gate, so this proves only
+    /// that the owner is there. It is for a terminal, where a pasted `/remember` can look
+    /// typed. If on, a note is dropped if
+    /// anything else is said before it is approved.
+    pub fn set_confirm_notes(&mut self, confirm: bool) {
+        self.confirm_notes = confirm;
     }
 
     /// Accept signed envelopes from these peers, and let sends name them.
@@ -424,26 +491,40 @@ impl<T: X0xTransport> Session<T> {
                 state: State::Stopped,
             }];
         }
+        let mut out = self.drop_held_notes();
         let text = self.input_cap.admit(text.into_inner());
         let Some(butler) = &self.butler else {
-            return vec![supported_commands()];
+            out.push(supported_commands());
+            return out;
         };
         match butler.turn_pasted(&text, &self.peers.book) {
-            TurnVerdict::Plan(ButlerPlan::Write(_)) => vec![reply_truncated(PASTED_WRITE)],
-            verdict => self.handle_butler_verdict(Via::Typed, verdict),
+            TurnVerdict::Plan(ButlerPlan::Write(_)) => out.push(reply_truncated(PASTED_WRITE)),
+            verdict => out.extend(self.handle_butler_verdict(Via::Typed, verdict)),
         }
+        out
+    }
+
+    /// Forget the notes that wait for a confirmation, and retract it.
+    fn drop_held_notes(&mut self) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.open_asks.retain(|ask_id, ask| {
+            let keep = matches!(ask, OpenAsk::Send(_));
+            if !keep {
+                out.extend(retract(ask_id));
+            }
+            keep
+        });
+        out
     }
 
     /// Retract all open asks and transition cleanly to `State::Stopped`.
     pub fn retract_all_and_stop(&mut self) -> Vec<Output> {
         let mut out = Vec::new();
-        let pending_ids: Vec<(String, PendingId)> =
-            std::mem::take(&mut self.open_asks).into_iter().collect();
-        for (ask_str, pending_id) in pending_ids {
-            let _ = self.gate.decline(&pending_id);
-            if let Ok(ask_id) = AskId::new(ask_str) {
-                out.push(Output::Retract { ask_id });
+        for (ask_id, ask) in std::mem::take(&mut self.open_asks) {
+            if let OpenAsk::Send(pending_id) = ask {
+                let _ = self.gate.decline(&pending_id);
             }
+            out.extend(retract(&ask_id));
         }
         self.stopped = true;
         out.push(Output::Status {
@@ -456,6 +537,7 @@ impl<T: X0xTransport> Session<T> {
         let mut out = vec![Output::Status {
             state: State::Thinking,
         }];
+        out.extend(self.drop_held_notes());
         let owner_text = self.input_cap.admit(text.into_inner());
         let trimmed = owner_text.as_str().trim();
 
@@ -482,7 +564,7 @@ impl<T: X0xTransport> Session<T> {
         } else if let Some(rest) = command_args(trimmed, "/receipt") {
             out.push(reply_truncated(&self.handle_receipt_command(via, rest)));
         } else if let Some(rest) = command_args(trimmed, "/remember") {
-            out.push(reply_truncated(&self.handle_remember_command(via, rest)));
+            out.push(self.handle_remember_command(via, rest));
         } else if let Some(rest) = command_args(trimmed, "/recall") {
             out.push(reply_truncated(&self.handle_recall_command(via, rest)));
         } else if let (Some(butler), false) = (&self.butler, trimmed.starts_with('/')) {
@@ -512,24 +594,20 @@ impl<T: X0xTransport> Session<T> {
             .and_then(|mut s| s.collect_bounded(INBOX_LIMIT, INBOX_DEADLINE))
     }
 
-    /// Which of `dms` the owner has been shown before, and a notice if the vault could not
-    /// tell. A DM without an id never counts as read.
-    fn read_among(&self, dms: &[InboundDm]) -> (HashSet<[u8; 32]>, Option<String>) {
+    /// Which of `dms` the owner has been shown before.
+    fn read_among(&self, dms: &[InboundDm]) -> ReadState {
         let ids: Vec<[u8; 32]> = dms.iter().filter_map(|dm| dm.msg_id).collect();
-        let mut read: HashSet<[u8; 32]> = self.read.iter().copied().collect();
-        let mut problem = None;
+        let mut state = ReadState {
+            known: self.read.iter().copied().collect(),
+            error: None,
+        };
         if let Some(vault) = &self.vault {
             match vault.read_dms(&ids) {
-                Ok(stored) => read.extend(stored),
-                Err(e) => {
-                    problem = Some(format!(
-                        "Could not load which messages were read, so earlier ones count as unread: {}",
-                        escaped(&e)
-                    ));
-                }
+                Ok(stored) => state.known.extend(stored),
+                Err(e) => state.error = Some(e),
             }
         }
-        (read, problem)
+        state
     }
 
     /// Record that everything in earlier outputs has reached the owner. Call this only
@@ -570,8 +648,12 @@ impl<T: X0xTransport> Session<T> {
         if dms.is_empty() {
             return vec![reply_truncated("Inbox is empty.")];
         }
-        let (read, problem) = self.read_among(&dms);
-        let mut out: Vec<Output> = problem.iter().map(|p| reply_truncated(p)).collect();
+        let state = self.read_among(&dms);
+        self.show_inbox(dms, state)
+    }
+
+    fn show_inbox(&mut self, dms: Vec<InboundDm>, mut state: ReadState) -> Vec<Output> {
+        let mut out: Vec<Output> = state.notice().iter().map(|n| reply_truncated(n)).collect();
         let mut lines: Vec<String> = Vec::new();
         let mut shown = Vec::new();
         for dm in dms {
@@ -583,26 +665,34 @@ impl<T: X0xTransport> Session<T> {
                 )),
                 InboundBody::Envelope(sealed) => {
                     out.extend(reply_lines(&std::mem::take(&mut lines)));
-                    let delivery = match dm.msg_id {
-                        Some(id) if read.contains(&id) => Delivery::Reread,
-                        _ => Delivery::New,
-                    };
+                    let delivery = state.delivery(dm.msg_id);
                     let opened =
                         sealed.open(&dm.sender, &self.peers.keys, self.gate.audit(), delivery);
                     out.extend(envelope_replies(&dm.sender, &opened));
-                    // Fae's own trouble, not a verdict on the envelope, so it stays unread. A
-                    // full replay store is final: no entry is ever evicted.
-                    if let Err(
-                        GateError::AuditIo(_)
-                        | GateError::ReplayStoreFailed(_)
-                        | GateError::LockPoisoned,
-                    ) = opened
-                    {
+                    let stays_unread = match &opened {
+                        // Fae's own trouble, not a verdict on the envelope. A full replay
+                        // store is final: no entry is ever evicted.
+                        Err(
+                            GateError::AuditIo(_)
+                            | GateError::ReplayStoreFailed(_)
+                            | GateError::LockPoisoned,
+                        ) => true,
+                        // Not judged as a replay until the list loads. A damaged one never
+                        // will: marking the DM as read replaces it.
+                        Err(GateError::ReplayedEnvelope) => {
+                            delivery == Delivery::Unknown
+                                && state.error.as_ref().is_some_and(|e| !e.is_corrupt())
+                        }
+                        _ => false,
+                    };
+                    if stays_unread {
                         continue;
                     }
                 }
             }
             shown.extend(dm.msg_id);
+            // The same id again in this batch is a reread.
+            state.known.extend(dm.msg_id);
         }
         out.extend(reply_lines(&lines));
         remember_dms(self.shown.get_or_insert_default(), &shown);
@@ -664,9 +754,9 @@ impl<T: X0xTransport> Session<T> {
         }
         match self.fetch_inbox() {
             Ok(mut dms) => {
-                let (read, problem) = self.read_among(&dms);
-                problems.extend(problem);
-                dms.retain(|dm| dm.msg_id.is_none_or(|id| !read.contains(&id)));
+                let read = self.read_among(&dms);
+                problems.extend(read.notice());
+                dms.retain(|dm| read.delivery(dm.msg_id) != Delivery::Reread);
                 let mut sealed = 0;
                 let mut texts = Vec::new();
                 for dm in dms.iter().rev() {
@@ -754,7 +844,7 @@ impl<T: X0xTransport> Session<T> {
             }
             TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) => {
                 let (taint, secret) = (note.taint(), note.is_secret());
-                self.remember(&origin, taint, secret, note.into_fact().into_text())
+                return vec![self.remember(origin, taint, secret, note.into_fact().into_text())];
             }
             TurnVerdict::Plan(ButlerPlan::Recall { query }) => {
                 self.recall(&origin, query.as_str())
@@ -788,38 +878,92 @@ impl<T: X0xTransport> Session<T> {
         vec![reply_truncated(&msg)]
     }
 
-    fn handle_remember_command(&self, via: Via, text: &str) -> String {
+    fn handle_remember_command(&mut self, via: Via, text: &str) -> Output {
         if text.is_empty() {
-            return "Usage: /remember <text>".to_owned();
+            return reply_truncated("Usage: /remember <text>");
         }
         let text = self.input_cap.admit(text.to_owned());
-        self.remember(&origin_of(via), Taint::Clean, false, text)
+        self.remember(origin_of(via), Taint::Clean, false, text)
     }
 
-    /// Store owner text locally. This is a reversible draft, so it needs the matrix but
-    /// no approval capsule. Tainted text is stored, and later shown, as untrusted.
-    /// `secret` if it is known to be a credential, whatever `text` looks like by itself.
-    fn remember(&self, origin: &Origin, taint: Taint, secret: bool, text: OwnerText) -> String {
+    /// Store owner text locally, or ask the owner first, see [`Self::set_confirm_notes`].
+    /// This is a reversible draft, so it needs the matrix but no approval capsule. Tainted
+    /// text is stored, and later shown, as untrusted. `secret` if it is known to be a
+    /// credential, whatever `text` looks like by itself.
+    fn remember(&mut self, origin: Origin, taint: Taint, secret: bool, text: OwnerText) -> Output {
+        if self.vault.is_none() {
+            return reply_truncated(NO_VAULT);
+        }
+        let id = match RecordId::random() {
+            Ok(id) => id,
+            Err(e) => return reply_truncated(&format!("Not remembered: {}", escaped(&e))),
+        };
+        let secret = secret || should_block_remote_egress(text.as_str());
+        let note = HeldNote {
+            id,
+            origin,
+            taint,
+            secret,
+            text,
+        };
+        if !self.confirm_notes {
+            return reply_truncated(&self.store_note(note));
+        }
+        // Do not ask about what will be denied anyway.
+        if let Err(e) = self
+            .gate
+            .authorise_local(&note.origin, Effect::Draft, taint)
+        {
+            return reply_truncated(&format!("Denied: {}", escaped(&e)));
+        }
+        let mark = match taint {
+            Taint::Clean => "",
+            Taint::Untrusted => "[untrusted] ",
+        };
+        let shown = format!(
+            "Save this note? {mark}{}",
+            preview(note.text.as_str(), secret)
+        );
+        let shown_sha256 = shown_sha256(&shown);
+        let name = format!("{NOTE_ASK_PREFIX}{id}");
+        let (Ok(ask_id), Ok(shown)) = (AskId::new(name.clone()), BoundedText::new(shown)) else {
+            return reply_truncated("Not remembered: the confirmation is too long.");
+        };
+        self.open_asks
+            .insert(name, OpenAsk::Note { note, shown_sha256 });
+        Output::Ask {
+            ask_id,
+            shown,
+            shown_sha256,
+        }
+    }
+
+    fn store_note(&self, note: HeldNote) -> String {
         let Some(vault) = &self.vault else {
             return NO_VAULT.to_owned();
         };
-        let secret = secret || should_block_remote_egress(text.as_str());
+        let HeldNote {
+            id,
+            origin,
+            taint,
+            secret,
+            text,
+        } = note;
         let tier = if secret {
             DataTier::T0Secret
         } else {
             DataTier::T2Private
         };
-        let (id, compartment) = match (RecordId::random(), notes_compartment()) {
-            (Ok(id), Ok(compartment)) => (id, compartment),
-            (Err(e), _) => return format!("Not remembered: {}", escaped(&e)),
-            (_, Err(e)) => return format!("Not remembered: {}", escaped(&e)),
+        let compartment = match notes_compartment() {
+            Ok(compartment) => compartment,
+            Err(e) => return format!("Not remembered: {}", escaped(&e)),
         };
         let text = match taint {
             Taint::Clean => NewText::Owner(text),
             Taint::Untrusted => NewText::Untrusted(UntrustedText::from_external(text.as_str())),
         };
         let written = self.gate.local_write(
-            origin,
+            &origin,
             taint,
             LocalWriteOp::Remember,
             &id.to_string(),
@@ -992,7 +1136,8 @@ impl<T: X0xTransport> Session<T> {
                     return vec![reply_truncated("Approval prompt exceeded 4096 bytes.")];
                 };
                 let digest = Sha256Hex::from_bytes(pending.shown_sha256());
-                self.open_asks.insert(ask_id_str, pending.id().clone());
+                self.open_asks
+                    .insert(ask_id_str, OpenAsk::Send(pending.id().clone()));
                 vec![Output::Ask {
                     ask_id,
                     shown,
@@ -1010,8 +1155,25 @@ impl<T: X0xTransport> Session<T> {
         choice: Choice,
         digest: Sha256Hex,
     ) -> Vec<Output> {
-        let Some(pending_id) = self.open_asks.remove(ask_id.as_str()) else {
-            return vec![reply_truncated("No pending confirmation with that ask_id.")];
+        let pending_id = match self.open_asks.remove(ask_id.as_str()) {
+            Some(OpenAsk::Send(pending_id)) => pending_id,
+            Some(OpenAsk::Note { note, shown_sha256 }) => {
+                let reply = match (via, choice) {
+                    (Via::Typed, Choice::Approve) if digest == shown_sha256 => {
+                        return vec![reply_truncated(&self.store_note(note))];
+                    }
+                    (Via::Typed, Choice::Approve) => {
+                        "Not saved: that approves something other than what was shown."
+                    }
+                    (Via::Typed, Choice::Decline) => "Not saved.",
+                    (Via::Typed, Choice::Pick(_)) => {
+                        "Not saved: pick choice is not valid for a note."
+                    }
+                    (Via::Speech, _) => "Not saved: speech input cannot confirm a note.",
+                };
+                return vec![Output::Retract { ask_id }, reply_truncated(reply)];
+            }
+            None => return vec![reply_truncated("No pending confirmation with that ask_id.")],
         };
 
         if via == Via::Speech {
@@ -1286,6 +1448,35 @@ fn open_loops_in(vault: &Vault) -> Result<Vec<Record>, String> {
 fn command_args<'a>(line: &'a str, command: &str) -> Option<&'a str> {
     let rest = line.strip_prefix(command)?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+fn retract(ask_id: &str) -> Option<Output> {
+    AskId::new(ask_id)
+        .ok()
+        .map(|ask_id| Output::Retract { ask_id })
+}
+
+/// True if `ask_id` is that of a note, see [`Session::set_confirm_notes`].
+pub fn is_note_ask(ask_id: &AskId) -> bool {
+    ask_id.as_str().starts_with(NOTE_ASK_PREFIX)
+}
+
+/// What to show the owner of `text` when asking about it: escaped, and with its length if not
+/// all of it fits. Nothing of it if it is a `secret`.
+pub fn preview(text: &str, secret: bool) -> String {
+    let length = text.chars().count();
+    if secret {
+        return format!("(looks like a credential; {length} characters, not shown)");
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        let shown = escape_for_display(c.encode_utf8(&mut [0; 4]));
+        if out.len() + shown.len() > PREVIEW_BYTES {
+            return format!("{out}... (cut off; {length} characters in all)");
+        }
+        out.push_str(&shown);
+    }
+    out
 }
 
 /// `text`, or a placeholder if it looks like a credential. New ones are stored as secrets
@@ -1618,6 +1809,162 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("tea")));
     }
 
+    /// A session with a vault that asks before it saves, and what it puts in the audit log.
+    fn asking_session(dir: &TempDir) -> (Session<MockTransport>, InMemoryAuditHandle, Vault) {
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let (session, _, audit) = new_audited_session();
+        let mut session = session.with_vault(Some(vault.clone()));
+        session.set_confirm_notes(true);
+        (session, audit, vault)
+    }
+
+    fn saved(vault: &Vault) -> usize {
+        let scope = notes_compartment().expect("valid");
+        vault.search(&scope, "tea", 10).expect("search").len()
+    }
+
+    /// The only confirmation in `outs`.
+    fn asked(outs: &[Output]) -> (AskId, String, Sha256Hex) {
+        let asks: Vec<_> = outs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Ask {
+                    ask_id,
+                    shown,
+                    shown_sha256,
+                } => Some((ask_id.clone(), shown.as_str().to_owned(), *shown_sha256)),
+                _ => None,
+            })
+            .collect();
+        let [ask] = <[_; 1]>::try_from(asks).expect("one confirmation");
+        ask
+    }
+
+    #[test]
+    fn a_held_note_is_stored_only_by_a_typed_approval_of_what_was_shown() {
+        let dir = TempDir::new("held");
+        let (mut session, audit, vault) = asking_session(&dir);
+        let other = fae_io_v1::shown_sha256("Save this note? something else");
+        for (via, choice, digest, reply) in [
+            (Via::Typed, Choice::Decline, None, "Not saved."),
+            (
+                Via::Typed,
+                Choice::Approve,
+                Some(other),
+                "Not saved: that approves",
+            ),
+            (Via::Typed, Choice::Pick(1), None, "Not saved: pick"),
+            (Via::Speech, Choice::Approve, None, "Not saved: speech"),
+        ] {
+            let (ask_id, shown, shown_sha256) = asked(&say(&mut session, "/remember tea"));
+            assert!(is_note_ask(&ask_id));
+            assert_eq!(shown, "Save this note? tea");
+            assert_eq!(shown_sha256, fae_io_v1::shown_sha256(&shown));
+            let decide = Input::Decide {
+                ask_id: ask_id.clone(),
+                via,
+                choice,
+                shown_sha256: digest.unwrap_or(shown_sha256),
+            };
+            let outs = session.handle_input(decide);
+            assert_eq!(
+                outs[0],
+                Output::Retract {
+                    ask_id: ask_id.clone()
+                }
+            );
+            assert!(reply_text(&outs).starts_with(reply), "{outs:?}");
+            // One answer is all it takes.
+            let again = session.handle_input(Input::Decide {
+                ask_id,
+                via: Via::Typed,
+                choice: Choice::Approve,
+                shown_sha256,
+            });
+            assert!(reply_text(&again).starts_with("No pending"), "{again:?}");
+        }
+        // Nothing was even attempted.
+        assert_eq!((saved(&vault), audit.lines().len()), (0, 0));
+
+        let (ask_id, _, shown_sha256) = asked(&say(&mut session, "/remember tea"));
+        let outs = session.handle_input(Input::Decide {
+            ask_id,
+            via: Via::Typed,
+            choice: Choice::Approve,
+            shown_sha256,
+        });
+        assert!(reply_text(&outs).starts_with("Remembered (id "), "{outs:?}");
+        assert_eq!((saved(&vault), audit.lines().len()), (1, 2));
+    }
+
+    #[test]
+    fn stopping_or_another_request_drops_a_held_note() {
+        let dir = TempDir::new("dropped");
+        let (mut session, audit, vault) = asking_session(&dir);
+        let peer = AgentId::from_bytes([0x42; 32]);
+        let (dm, ..) = asked(&say(&mut session, &format!("/send {peer} hello")));
+        type Request = fn(&mut Session<MockTransport>) -> Vec<Output>;
+        let next: [Request; 3] = [
+            |session| say(session, "/brief"),
+            |session| session.handle_pasted(BoundedText::new("hello").expect("fits")),
+            |session| session.handle_input(Input::Stop {}),
+        ];
+        for (i, next) in next.into_iter().enumerate() {
+            let (ask_id, _, shown_sha256) = asked(&say(&mut session, "/remember tea"));
+            let outs = next(&mut session);
+            let retracted = |id: &AskId| outs.contains(&Output::Retract { ask_id: id.clone() });
+            assert!(retracted(&ask_id), "{outs:?}");
+            // The DM is the gate's, and waits until the session stops.
+            assert_eq!(retracted(&dm), i == 2, "{outs:?}");
+            if i == 0 {
+                assert!(
+                    reply_text(&outs).contains("- 1 confirmation(s)"),
+                    "{outs:?}"
+                );
+            }
+            session.handle_input(Input::Decide {
+                ask_id,
+                via: Via::Typed,
+                choice: Choice::Approve,
+                shown_sha256,
+            });
+        }
+        assert_eq!(saved(&vault), 0);
+        assert_eq!(audited(&audit, "local_write"), 0);
+    }
+
+    #[test]
+    fn only_a_note_that_can_be_stored_is_asked_about() {
+        let dir = TempDir::new("no-question");
+        let (mut session, _, vault) = asking_session(&dir);
+        let outs = say(&mut session, "/remember");
+        assert!(reply_text(&outs).starts_with("Usage: "), "{outs:?}");
+        let denied = session.remember(
+            Origin::Peer(EVE),
+            Taint::Clean,
+            false,
+            session.input_cap.admit("tea".to_owned()),
+        );
+        assert!(reply_text(&[denied]).starts_with("Denied: "));
+        assert!(session.open_asks.is_empty());
+        let mut no_vault = session.with_vault(None);
+        assert_eq!(reply_text(&say(&mut no_vault, "/remember tea")), NO_VAULT);
+
+        // `--jsonl` does not ask: approving is the client's business there.
+        let (session, _) = new_mock_session();
+        let mut session = session.with_vault(Some(vault.clone()));
+        let input = r#"{"type":"say","via":"typed","text":"/remember tea"}"#;
+        let mut out = Vec::new();
+        session
+            .run_jsonl(&mut Cursor::new(input), &mut out)
+            .expect("run");
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(out.contains("Remembered (id "), "{out}");
+        assert!(!out.contains("Save this note?"), "{out}");
+        assert_eq!(saved(&vault), 1);
+    }
+
     /// Stored before the scanner could tell, so filed as an ordinary note.
     #[test]
     fn a_misfiled_credential_stays_hidden() {
@@ -1659,32 +2006,215 @@ mod tests {
         }
     }
 
-    /// One text DM and one signed envelope, both with ids, and the peers to open it.
-    fn inbox_with_an_envelope(transport: &MockTransport) -> Peers {
+    /// Who sends the envelopes in these tests.
+    const EVE: AgentId = AgentId::from_bytes([8; 32]);
+
+    fn eves_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn eve_is_known() -> Peers {
+        let mut peers = Peers::default();
+        peers.keys.insert(EVE, eves_key().verifying_key());
+        peers
+    }
+
+    /// The JSON of an envelope signed by [`EVE`].
+    fn sealed(envelope_id: &str, body: &str) -> Vec<u8> {
+        let envelope = fae_gate::PeerEnvelope::sign(
+            &eves_key(),
+            envelope_id.to_owned(),
+            EVE,
+            EnvelopeKind::DirectMessage,
+            body.to_owned(),
+        );
+        serde_json::to_vec(&envelope).expect("json")
+    }
+
+    fn sealed_dm(envelope_id: &str, body: &str) -> Vec<u8> {
+        [fae_x0x::ENVELOPE_DM_PREFIX, &sealed(envelope_id, body)].concat()
+    }
+
+    /// What `x0xd` sends for stored DMs from [`EVE`], each with the first byte of its id.
+    fn stored(dms: &[(u8, &[u8])]) -> String {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
-        let sender = AgentId::from_bytes([8; 32]);
-        let signer = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let envelope = fae_gate::PeerEnvelope::sign(
-            &signer,
-            "env-1".to_owned(),
-            sender,
-            EnvelopeKind::DirectMessage,
-            "sealed hi".to_owned(),
-        );
-        let mut payload = fae_x0x::ENVELOPE_DM_PREFIX.to_vec();
-        payload.extend(serde_json::to_vec(&envelope).expect("json"));
-        let frames = [b"plain hi".to_vec(), payload].map(|payload| {
-            format!(
-                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\",\"msg_id\":\"{:064x}\"}}\n\n",
-                BASE64.encode(&payload),
-                payload.len()
-            )
-        });
-        transport.set_sse_payload(frames.concat());
-        let mut peers = Peers::default();
-        peers.keys.insert(sender, signer.verifying_key());
-        peers
+        dms.iter()
+            .map(|(id, payload)| {
+                format!(
+                    "event: history_direct_message\ndata: {{\"sender\":\"{EVE}\",\"verified\":true,\"payload\":\"{}\",\"msg_id\":\"{id:02x}{:062}\"}}\n\n",
+                    BASE64.encode(payload),
+                    0
+                )
+            })
+            .collect()
+    }
+
+    /// One text DM and one signed envelope, both with ids, and the peers to open it.
+    fn inbox_with_an_envelope(transport: &MockTransport) -> Peers {
+        transport.set_sse_payload(stored(&[
+            (1, b"plain hi"),
+            (2, &sealed_dm("env-1", "sealed hi")),
+        ]));
+        eve_is_known()
+    }
+
+    const ALREADY: &str = "was already received";
+
+    /// How often `event` is in the audit log.
+    fn audited(audit: &InMemoryAuditHandle, event: &str) -> usize {
+        audit.lines().iter().filter(|l| l.contains(event)).count()
+    }
+
+    #[test]
+    fn a_dm_is_known_by_its_id_and_not_by_its_content() {
+        let (session, transport, audit) = new_audited_session();
+        let mut session = session.with_peers(eve_is_known());
+        let envelope = sealed_dm("env-1", "sealed hi");
+        let mut inbox = |dms: &[(u8, &[u8])]| {
+            transport.set_sse_payload(stored(dms));
+            let brief = reply_text(&say(&mut session, "/brief"));
+            let inbox = reply_text(&say(&mut session, "/inbox"));
+            assert_eq!(session.confirm_shown(), []);
+            (brief, inbox)
+        };
+
+        // The same signed DM again, in one batch and in the next: read once, no replay.
+        for fresh in [true, false] {
+            let (brief, shown) = inbox(&[(1, b"hi"), (2, &envelope), (2, &envelope)]);
+            assert_eq!(brief.contains(": hi"), fresh, "{brief}");
+            assert_eq!(shown.contains("sealed hi"), fresh, "{shown}");
+            assert_eq!(audited(&audit, "envelope_accepted"), 1);
+            assert_eq!(audited(&audit, "replayed_envelope"), 0);
+        }
+
+        // The same content, signed again: a new message, and a replay of the envelope.
+        for unread in [true, false] {
+            let (brief, shown) = inbox(&[(1, b"hi"), (3, b"hi"), (4, &envelope)]);
+            assert_eq!(
+                brief.matches(": hi").count(),
+                usize::from(unread),
+                "{brief}"
+            );
+            assert!(shown.contains(ALREADY), "{shown}");
+            assert!(!shown.contains("sealed hi"), "{shown}");
+            assert_eq!(audited(&audit, "replayed_envelope"), 1);
+        }
+        assert_eq!(audited(&audit, "envelope_accepted"), 1);
+    }
+
+    /// DMs 1 and 2 were read by an earlier process, which accepted `env-old` in DM 2. DM 3
+    /// repeats `env-old`, and DM 4 is new. Returns a session that has seen none of it.
+    fn after_a_restart(dir: &TempDir) -> (Session<MockTransport>, InMemoryAuditHandle, Vault) {
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let (old, new) = (sealed_dm("env-old", "old"), sealed_dm("env-new", "new"));
+        let start = |dms: &[(u8, &[u8])]| {
+            let (audit, handle) = AuditLog::in_memory();
+            let audit = audit.with_replay_store(Box::new(vault.replay_store()));
+            let gate = Gate::open(audit, Box::new(ManualClock::new(1, 0))).expect("gate");
+            let transport = MockTransport::new();
+            transport.set_sse_payload(stored(dms));
+            let cap = OwnerInputCap::from_local_stdin(&std::io::stdin().lock());
+            let session = Session::new(gate, X0xClient::new(transport), cap)
+                .with_vault(Some(vault.clone()))
+                .with_peers(eve_is_known());
+            (session, handle)
+        };
+        let before: [(u8, &[u8]); 2] = [(1, b"hi"), (2, &old)];
+        let (mut session, _) = start(&before);
+        say(&mut session, "/inbox");
+        assert_eq!(session.confirm_shown(), []);
+        let (session, audit) = start(&[before[0], before[1], (3, &old), (4, &new)]);
+        (session, audit, vault)
+    }
+
+    /// `/inbox`, if the vault answers `error` when asked what was read.
+    fn inbox_without_read_list(session: &mut Session<MockTransport>, error: VaultError) -> String {
+        let dms = session.fetch_inbox().expect("inbox");
+        let state = ReadState {
+            known: session.read.iter().copied().collect(),
+            error: Some(error),
+        };
+        reply_text(&session.show_inbox(dms, state))
+    }
+
+    fn dm_id(first: u8) -> [u8; 32] {
+        let mut id = [0; 32];
+        id[0] = first;
+        id
+    }
+
+    #[test]
+    fn an_unreadable_read_list_records_no_false_replays_and_loses_nothing() {
+        let dir = TempDir::new("read-list-busy");
+        let (mut session, audit, vault) = after_a_restart(&dir);
+        let busy = || VaultError::Storage("busy".to_owned());
+
+        for accepted_before in [false, true] {
+            let inbox = inbox_without_read_list(&mut session, busy());
+            assert!(
+                inbox.starts_with("Could not load which messages"),
+                "{inbox}"
+            );
+            assert_eq!(inbox.contains("]: new"), !accepted_before, "{inbox}");
+            assert!(!inbox.contains("]: old"), "{inbox}");
+            // One more once the new one has been accepted.
+            let refused = 2 + usize::from(accepted_before);
+            assert_eq!(inbox.matches(ALREADY).count(), refused, "{inbox}");
+            // DMs 2 and 3 were not judged, so they are not recorded as read.
+            let shown = session.shown.clone().expect("shown");
+            assert!(shown.contains(&dm_id(1)) && shown.contains(&dm_id(4)));
+            assert!(!shown.contains(&dm_id(2)) && !shown.contains(&dm_id(3)));
+            assert_eq!(session.confirm_shown(), []);
+            assert_eq!(audited(&audit, "envelope_accepted"), 1);
+            assert_eq!(audited(&audit, "envelope_rejected"), 0);
+        }
+        let ids = [1, 2, 3, 4].map(dm_id);
+        let read = vault.read_dms(&ids).expect("read list");
+        assert_eq!(read, HashSet::from([ids[0], ids[1], ids[3]]));
+
+        // Once the list loads, only the real replay is recorded, and only once.
+        for _ in 0..2 {
+            let inbox = reply_text(&say(&mut session, "/inbox"));
+            assert_eq!(inbox.matches(ALREADY).count(), 3, "{inbox}");
+            assert_eq!(session.confirm_shown(), []);
+            assert_eq!(audited(&audit, "replayed_envelope"), 1);
+            assert_eq!(audited(&audit, "envelope_accepted"), 1);
+        }
+        assert_eq!(vault.read_dms(&ids).expect("read list").len(), 4);
+    }
+
+    #[test]
+    fn a_damaged_read_list_is_replaced_without_false_replays() {
+        for error in [VaultError::WrongKeyOrCorrupt, VaultError::Corrupt("list")] {
+            let dir = TempDir::new("read-list-damaged");
+            let (mut session, audit, vault) = after_a_restart(&dir);
+            let inbox = inbox_without_read_list(&mut session, error);
+            assert!(
+                inbox.starts_with("Could not load which messages"),
+                "{inbox}"
+            );
+            assert!(inbox.contains("]: new"), "{inbox}");
+            // All of them are marked as read, or the list would never be replaced.
+            assert_eq!(session.confirm_shown(), []);
+            let ids = [1, 2, 3, 4].map(dm_id);
+            assert_eq!(vault.read_dms(&ids).expect("read list").len(), 4);
+            say(&mut session, "/inbox");
+            assert_eq!(audited(&audit, "envelope_accepted"), 1);
+            assert_eq!(audited(&audit, "envelope_rejected"), 0);
+        }
+    }
+
+    #[test]
+    fn a_forgery_is_audited_even_if_the_read_list_cannot_be_loaded() {
+        let (session, transport, audit) = new_audited_session();
+        let mut session = session.with_peers(eve_is_known());
+        let forged = String::from_utf8(sealed_dm("env-1", "BODY")).expect("utf8");
+        transport.set_sse_payload(stored(&[(1, forged.replace("BODY", "BODy").as_bytes())]));
+        let inbox = inbox_without_read_list(&mut session, VaultError::Poisoned);
+        assert!(inbox.contains("rejected: invalid Ed25519"), "{inbox}");
+        assert_eq!(audited(&audit, "invalid_signature"), 1);
     }
 
     #[test]

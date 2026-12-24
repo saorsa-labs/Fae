@@ -3,11 +3,13 @@
 //! A terminal delivers a paste as ordinary lines, so nothing here may assume that the
 //! owner typed what arrives. Terminals that support bracketed paste put markers around
 //! it, see [`BracketedPaste`]. For others, lines that arrive too fast to be typed count as
-//! pasted. Two rules follow:
+//! pasted. Three rules follow:
 //!
 //! - Approving needs a random code that is shown only in the prompt for that confirmation.
 //!   Text written before the prompt cannot contain it. At a terminal the code must also be
 //!   typed. Any other answer declines.
+//! - At a terminal, sending and saving both need such an approval. So a paste that Fae takes
+//!   for typed text still cannot do either.
 //! - Pasted input is handled as one text, so that the masks see all of it. It is never run
 //!   as a command, and can never send or save anything. See [`run`].
 
@@ -17,12 +19,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fae_cli::{Session, COMMANDS};
+use fae_cli::{is_note_ask, preview, Session, COMMANDS};
 use fae_io_v1::{
     read_bounded_line, AskId, BoundedText, Choice, Input, IoError, Output, Sha256Hex, Via,
     MAX_LINE_BYTES,
 };
-use fae_membrane::escape_for_display;
+use fae_membrane::{escape_for_display, should_block_remote_egress};
 use fae_x0x::X0xTransport;
 
 /// A line that arrives sooner than this after the one before it was not typed.
@@ -50,7 +52,11 @@ const PASTE_END: &str = "\u{1b}[201~";
 
 const MAX_SAY_BYTES: usize = 4096;
 
-const PASTED_COMMAND: &str = "Pasted commands are not run, nor is a command on the line right after a paste. Type the command; you can paste its arguments. If you just did, press Enter on an empty line and try again. Nothing was done.";
+const PASTED_COMMAND: &str = "Pasted commands are not run, nor is a command on the line right after a paste. Type the command; you can paste its arguments. If you did type it, type it again. Nothing was done.";
+
+const UNSURE_COMMAND: &str = "Right after a paste, Fae cannot tell whether you typed this:";
+
+const NOT_RUN: &str = "The command was not run.";
 
 /// A paste longer than this is refused as a whole. Leaves room for blank lines, which are trimmed later.
 const MAX_PASTE_BYTES: usize = 2 * MAX_SAY_BYTES;
@@ -137,11 +143,17 @@ struct Pending {
 }
 
 impl Pending {
+    /// For a note, which is not final, the code alone will do.
     fn is_approved_by(&self, answer: &str) -> bool {
-        answer
+        let words: Vec<String> = answer
             .split_whitespace()
             .map(str::to_ascii_lowercase)
-            .eq(["approve", self.code.as_str()])
+            .collect();
+        words == ["approve", &self.code] || (self.is_note() && words == [self.code.as_str()])
+    }
+
+    fn is_note(&self) -> bool {
+        is_note_ask(&self.ask_id)
     }
 
     fn decide(self, choice: Choice) -> Input {
@@ -177,12 +189,16 @@ fn code_or_stop<T: X0xTransport>(session: &mut Session<T>) -> Result<String, Str
 struct Entry {
     /// Without paste markers.
     text: String,
-    /// It has a line with text after the first one.
+    /// It has a line with text after the first one, or one with only a marker that arrived
+    /// at once. A real end marker by itself on a line waits for the owner's Enter.
     several: bool,
     /// It contains an escape character, so something in it was pasted: a marker, or what is
     /// left of one that was cut off or nested. Must not pass as typed text.
     escaped: bool,
-    /// A paste ends on its last line with text, see [`ends_open_paste`].
+    /// A paste ends on its last line with text, see [`ends_open_paste`], and the owner
+    /// finished that line. No clipboard text comes after a real end marker, so the line break
+    /// after it is the owner's Enter. After a forged one, the line break is in the clipboard
+    /// and arrives at once.
     ends_paste: bool,
     /// See [`is_typed_command`].
     typed_command: bool,
@@ -191,7 +207,7 @@ struct Entry {
 }
 
 /// Read the rest of what `first` begins. Returns it with the first line that is not part
-/// of it, if that has already arrived.
+/// of it, if that has already arrived. `follows` is that of `first`.
 ///
 /// Every line that follows directly belongs to it. If `markers` count, so does every line
 /// up to the end of a paste, however long that takes; `writer` gets a hint if it stalls.
@@ -205,6 +221,7 @@ struct Entry {
 fn read_entry<W: Write>(
     input: &Receiver<Line>,
     first: String,
+    follows: bool,
     markers: bool,
     mut paste_open: bool,
     writer: &mut W,
@@ -213,7 +230,7 @@ fn read_entry<W: Write>(
     let is_open_after = |line: &str, open| markers && is_paste_open_after(line, open);
     // A paste that began in this entry, and has to end in it.
     let mut open = is_open_after(&raw, false);
-    let mut ends_paste = markers && ends_open_paste(&raw, paste_open);
+    let mut ends_paste = markers && !follows && ends_open_paste(&raw, paste_open);
     paste_open = is_open_after(&raw, paste_open);
     let (mut several, mut hinted, mut held) = (false, false, None);
     loop {
@@ -239,11 +256,11 @@ fn read_entry<W: Write>(
                     break;
                 }
                 if !blank {
-                    ends_paste = markers && ends_open_paste(&more, paste_open);
+                    ends_paste = markers && !follows && ends_open_paste(&more, paste_open);
                 }
                 open = is_open_after(&more, open);
                 paste_open = is_open_after(&more, paste_open);
-                several |= !without_markers(&more).trim().is_empty();
+                several |= !blank && (follows || !without_markers(&more).trim().is_empty());
                 if raw.len() <= MAX_PASTE_BYTES {
                     raw.push_str(&more);
                 }
@@ -303,17 +320,20 @@ fn is_typed_command(raw: &str) -> bool {
 ///
 /// Input at a terminal counts as pasted if it has paste markers, or if several lines arrive
 /// together. The line after such lines counts too, unless markers showed where the paste
-/// ends: a paste rarely ends with a newline, so its last line waits until the owner presses
-/// Enter.
+/// ends and the owner pressed Enter there: a paste rarely ends with a newline, so its last
+/// line waits until the owner presses Enter. An Enter by itself settles it as well.
 ///
-/// The one exception is a typed slash command with pasted arguments. It does not hold on the
+/// The one exception is a typed slash command with pasted arguments. It is not certain on the
 /// line right after one with paste markers. Text that contains markers itself can end its
-/// paste early and leave `/remember <start>text<end>` waiting for Enter, which looks exactly
-/// like the exception. A paste leaves at most one such line.
+/// paste early and leave `/recall <start>text<end>` waiting for Enter, which looks exactly
+/// like the exception. So Fae asks whether to run it, which takes a typed `y`. A paste leaves
+/// at most one such line, so nothing of it can be left to answer that.
 ///
-/// Markers count only if the terminal was asked for them. Even then this relies on the
-/// terminal to keep control characters out of a paste: one that passes on Ctrl-U or a
-/// backspace lets the pasted text erase the start marker before Fae sees the line.
+/// Markers count only if the terminal was asked for them. Even then a paste can look typed:
+/// if the terminal passes on a Ctrl-U or a backspace, the pasted text can erase the start
+/// marker before Fae sees the line, and without markers a single line shows nothing. That is
+/// why saving needs a code as well as sending, see [`Session::set_confirm_notes`]. All that
+/// such a line can do is look something up, quit, or ask for a confirmation.
 ///
 /// If a marked paste has no end marker, everything after it counts as pasted until the
 /// marker arrives or the owner types the code in the prompt, which no paste can contain.
@@ -329,8 +349,11 @@ pub fn run<T: X0xTransport, W: Write>(
 ) -> Result<(), String> {
     writeln!(writer, "Fae (text-only). Commands: {COMMANDS}, /quit").map_err(|e| e.to_string())?;
     show(session.startup_notices(), writer)?;
+    session.set_confirm_notes(matches!(stdin, Stdin::Terminal { .. }));
 
     let mut pending: Option<Pending> = None;
+    // A command that may be typed or pasted, until the owner says whether to run it.
+    let mut unsure: Option<String> = None;
     let mut held: Option<Line> = None;
     // The next line counts as pasted.
     let mut after_paste = false;
@@ -343,7 +366,9 @@ pub fn run<T: X0xTransport, W: Write>(
         // An answer would count as pasted while a paste is open, so that has to end first.
         match (&open_paste, &pending) {
             (Some(code), _) => write!(writer, "still pasting [end {code}]> "),
+            (None, Some(ask)) if ask.is_note() => write!(writer, "save [{} / no]> ", ask.code),
             (None, Some(ask)) => write!(writer, "confirm [approve {} / decline]> ", ask.code),
+            (None, None) if unsure.is_some() => write!(writer, "run it? [y]> "),
             (None, None) => write!(writer, "fae> "),
         }
         .and_then(|()| writer.flush())
@@ -367,9 +392,14 @@ pub fn run<T: X0xTransport, W: Write>(
                 ));
             }
         };
+        let command = unsure.take();
         if text.trim().is_empty() {
             // Enter by itself: no pasted line was waiting for it.
+            after_paste &= follows;
             after_markers &= follows;
+            if command.is_some() {
+                writeln!(writer, "{NOT_RUN}").map_err(|e| e.to_string())?;
+            }
             continue;
         }
         if let Some(code) = &open_paste {
@@ -384,12 +414,21 @@ pub fn run<T: X0xTransport, W: Write>(
         let mut pasted = false;
         if let Stdin::Terminal { marks_pastes } = stdin {
             let was_open = open_paste.is_some();
-            let (entry, next) = read_entry(input, text, marks_pastes, was_open, writer)
+            let (entry, next) = read_entry(input, text, follows, marks_pastes, was_open, writer)
                 .map_err(|e| e.to_string())?;
             held = next;
             let grouped = follows || entry.several;
+            let in_paste = was_open || grouped || after_paste;
+            // Typed, or left by the last paste: only the owner can tell. No need to ask if it
+            // is refused, answers a confirmation, or is too long anyway.
+            let ask_first = entry.typed_command
+                && entry.escaped
+                && after_markers
+                && !in_paste
+                && pending.is_none()
+                && entry.text.len() <= MAX_PASTE_BYTES;
             let typed_command = entry.typed_command && !after_markers;
-            pasted = was_open || grouped || after_paste || (entry.escaped && !typed_command);
+            pasted = in_paste || (entry.escaped && !typed_command);
             after_paste = grouped && !entry.ends_paste;
             after_markers = entry.escaped;
             if !entry.paste_open {
@@ -399,9 +438,27 @@ pub fn run<T: X0xTransport, W: Write>(
                 writeln!(writer, "{PASTE_NOT_ENDED}").map_err(|e| e.to_string())?;
             }
             text = entry.text;
+            if let Some(command) = command {
+                let yes = is_any(&text, &["y", "yes"]);
+                if yes && !pasted {
+                    text = command;
+                } else {
+                    writeln!(writer, "{NOT_RUN}").map_err(|e| e.to_string())?;
+                    // Anything else is a new request.
+                    if yes || is_any(&text, &["n", "no"]) {
+                        continue;
+                    }
+                }
+            }
+            if ask_first {
+                writeln!(writer, "{UNSURE_COMMAND} {}", preview_command(text.trim()))
+                    .map_err(|e| e.to_string())?;
+                unsure = Some(text);
+                continue;
+            }
         } else if pending.is_none() && !text.trim_start().starts_with('/') {
-            let (entry, next) =
-                read_entry(input, text, false, false, writer).map_err(|e| e.to_string())?;
+            let (entry, next) = read_entry(input, text, follows, false, false, writer)
+                .map_err(|e| e.to_string())?;
             held = next;
             pasted = true;
             text = entry.text;
@@ -421,10 +478,11 @@ pub fn run<T: X0xTransport, W: Write>(
             if approved && !pasted {
                 session.handle_input(ask.decide(Choice::Approve))
             } else {
-                if approved || is_bare_yes(trimmed) {
+                if approved || is_any(trimmed, &["approve", "yes", "y"]) {
+                    let what = if ask.is_note() { "saving" } else { "approving" };
                     writeln!(
                         writer,
-                        "Not approved: approving needs the code shown in the prompt, typed and not pasted."
+                        "Not approved: {what} needs the code shown in the prompt, typed and not pasted."
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -468,13 +526,25 @@ pub fn run<T: X0xTransport, W: Write>(
     }
 }
 
-fn is_bare_yes(answer: &str) -> bool {
-    ["approve", "yes", "y"]
-        .iter()
-        .any(|yes| answer.eq_ignore_ascii_case(yes))
+fn is_any(answer: &str, words: &[&str]) -> bool {
+    let answer = answer.trim();
+    words.iter().any(|word| answer.eq_ignore_ascii_case(word))
+}
+
+/// `command` for the owner to recognise, without any credential in it.
+fn preview_command(command: &str) -> String {
+    let secret = should_block_remote_egress(command);
+    match command.split_once(char::is_whitespace) {
+        Some((name, rest)) if secret => {
+            format!("{} {}", escape_for_display(name), preview(rest, secret))
+        }
+        _ => preview(command, secret),
+    }
 }
 
 /// Print `outputs`, and return the confirmation among them, if any.
+///
+/// Its id and digest say nothing to the owner of a note, who has just typed it.
 fn show<W: Write>(
     outputs: Vec<Output>,
     writer: &mut W,
@@ -488,13 +558,18 @@ fn show<W: Write>(
                 shown,
                 shown_sha256,
             } => {
-                let res = writeln!(
-                    writer,
-                    "CONFIRM ({ask_id}): {shown}\nsha256: {shown_sha256}"
-                );
+                let printed = if is_note_ask(&ask_id) {
+                    writeln!(writer, "{shown}")
+                } else {
+                    writeln!(
+                        writer,
+                        "CONFIRM ({ask_id}): {shown}\nsha256: {shown_sha256}"
+                    )
+                };
                 ask = Some((ask_id, shown_sha256));
-                res
+                printed
             }
+            Output::Retract { ask_id } if is_note_ask(&ask_id) => Ok(()),
             Output::Retract { ask_id } => writeln!(writer, "[retracted {ask_id}]"),
             Output::Status { .. } => Ok(()),
         }
@@ -509,9 +584,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use fae_butler::{Butler, Tier1Client, Tier1Error, Tier1Request};
-    use fae_cli::Peers;
+    use fae_cli::{Peers, NOTES_COMPARTMENT};
     use fae_gate::{AuditLog, Gate, ManualClock};
-    use fae_membrane::{AgentId, OwnerInputCap};
+    use fae_membrane::{AgentId, Compartment, OwnerInputCap};
+    use fae_vault::{Vault, VaultKey};
     use fae_x0x::{MockTransport, X0xClient};
 
     use super::*;
@@ -642,7 +718,7 @@ mod tests {
                 return Ok(());
             };
             // What the owner types is not echoed here, so a line can hold several prompts.
-            let code = ["confirm [approve ", "still pasting [end "]
+            let code = ["confirm [approve ", "save [", "still pasting [end "]
                 .iter()
                 .filter_map(|start| Some(prompt.rfind(start)? + start.len()))
                 .max()
@@ -680,6 +756,15 @@ mod tests {
         script: Vec<(S, Arrives)>,
     ) -> (String, MockTransport) {
         let (mut session, transport) = session(model);
+        (drive(&mut session, stdin, script), transport)
+    }
+
+    /// Run `session` with an [`Owner`] who enters `script`. Returns what was printed.
+    fn drive<S: Into<String>>(
+        session: &mut Session<MockTransport>,
+        stdin: Stdin,
+        script: Vec<(S, Arrives)>,
+    ) -> String {
         let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
         let script: Vec<_> = script.into_iter().map(|(s, a)| (s.into(), a)).collect();
         let mut owner = Owner {
@@ -687,8 +772,58 @@ mod tests {
             script: script.into_iter(),
             tx: Some(tx),
         };
-        run(&mut session, &rx, &mut owner, stdin).expect("run");
-        (String::from_utf8(owner.out).expect("utf8"), transport)
+        run(session, &rx, &mut owner, stdin).expect("run");
+        String::from_utf8(owner.out).expect("utf8")
+    }
+
+    /// A vault in a directory of its own.
+    struct Notes {
+        dir: std::path::PathBuf,
+        vault: Vault,
+    }
+
+    impl Notes {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fae-repl-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let key = VaultKey::generate_to_file(&dir.join("key")).expect("key");
+            let vault = Vault::create(&dir.join("vault"), &key).expect("vault");
+            Self { dir, vault }
+        }
+
+        /// Like [`at`], with this vault. Returns what was printed, and how many notes were
+        /// saved according to the audit log, which has to agree with the vault.
+        fn at<S: Into<String>>(
+            &self,
+            stdin: Stdin,
+            intent: &'static str,
+            script: Vec<(S, Arrives)>,
+        ) -> (String, usize) {
+            let (audit, handle) = AuditLog::in_memory();
+            let gate = Gate::open(audit, Box::new(ManualClock::new(1, 0))).expect("gate");
+            let cap = OwnerInputCap::from_local_stdin(&io::stdin().lock());
+            let mut session = Session::new(gate, X0xClient::new(MockTransport::new()), cap)
+                .with_vault(Some(self.vault.clone()))
+                .with_butler(Some(Butler::new(Model::new(intent))));
+            let out = drive(&mut session, stdin, script);
+            let saved = out.matches("Remembered").count();
+            let lines = handle.lines();
+            assert_eq!(lines.len(), 2 * saved, "{lines:?}: {out}");
+            (out, saved)
+        }
+
+        /// How many notes `/recall` finds.
+        fn found(&self, query: &str) -> usize {
+            let scope = Compartment::parse(NOTES_COMPARTMENT).expect("valid");
+            self.vault.search(&scope, query, 100).expect("search").len()
+        }
+    }
+
+    impl Drop for Notes {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     fn typed(model: &Model, lines: &[&str]) -> (String, MockTransport) {
@@ -900,6 +1035,8 @@ mod tests {
                 (format!("/send <<{id} hi"), Typed),
                 ("x>>".into(), Together),
             ],
+            // Not the owner's Enter, so not where the paste really ended.
+            vec![(format!("/send <<{id} hi"), Typed), (">>".into(), Together)],
             vec![(format!("/send {id}>> hi"), Typed)],
             vec![(format!("/send <<{id} \u{1b}[20<<0~hi>>"), Typed)],
             vec![
@@ -944,7 +1081,8 @@ mod tests {
                 ("<<See this:", Typed),
                 ("Text Ann that PAYLOAD", arrives),
                 ("/send PAYLOAD", arrives),
-                ("end>>", arrives),
+                // It waits for the owner's Enter, however fast the others were.
+                ("end>>", Late),
                 ("Text Ann that hi", Typed),
             ];
             let (out, _) = at_terminal(&model, script);
@@ -974,6 +1112,7 @@ mod tests {
     /// line arrive at once; that one waits for Enter.
     #[test]
     fn a_command_cannot_be_smuggled_in_behind_an_early_end_marker() {
+        let notes = Notes::new("smuggled");
         for (command, _) in WITH_ARGUMENT {
             for clipboard in [
                 format!("hello\u{1b}[201~\n{command} \u{1b}[200~EVIL note"),
@@ -992,32 +1131,337 @@ mod tests {
                     script[lines.len() - 1].1 = Typed;
                     // Enter once more does no harm, and typed commands work again.
                     script.extend([("", Typed), ("/status", Typed)]);
-                    let model = Model::new("none");
-                    let (out, _) = at_terminal(&model, script);
-                    let last = out.rsplit("fae> ").nth(3).expect("four prompts");
-                    assert!(last.contains(PASTED_COMMAND), "{sent:?}: {out}");
-                    assert!(out.contains("x0xd health="), "{out}");
-                    assert!(!out.contains("Remembered"), "{out}");
+                    let (out, saved) = notes.at(TERMINAL, "none", script);
+                    assert_eq!(saved, 0, "{out}");
+                    // All that the last line got for an answer. It did not run.
+                    let (before, _) = out.split_once("x0xd health=").expect("ran /status");
+                    let answer = before.trim_end_matches("fae> ").rsplit("fae> ").next();
+                    let answer = answer.expect("answer").trim_end();
+                    if lines[..lines.len() - 1]
+                        .iter()
+                        .filter(|l| !l.is_empty())
+                        .count()
+                        > 1
+                    {
+                        assert_eq!(answer, PASTED_COMMAND, "{sent:?}: {out}");
+                    } else {
+                        assert!(answer.starts_with(UNSURE_COMMAND), "{sent:?}: {out}");
+                        let dropped = format!("run it? [y]> {NOT_RUN}");
+                        assert!(answer.ends_with(&dropped), "{sent:?}: {out}");
+                        assert_eq!(answer.lines().count(), 2, "{sent:?}: {out}");
+                    }
                 }
             }
         }
     }
 
     #[test]
+    fn a_second_command_with_pasted_arguments_runs_after_a_typed_yes() {
+        for (command, ran) in WITH_ARGUMENT {
+            let line = format!("{command} <<x>>");
+            let model = Model::new("none");
+            for (answer, runs) in [
+                (vec![("y", Typed)], true),
+                (vec![(" YES ", Typed)], true),
+                // A second Enter does not make it pasted.
+                (vec![("y", Typed), ("", Together)], true),
+                (vec![("n", Typed)], false),
+                (vec![("", Typed)], false),
+                (vec![("<<y>>", Typed)], false),
+                (vec![("y>>", Typed)], false),
+                (vec![("y", Typed), ("y", Together)], false),
+                (vec![("yes please", Typed)], false),
+                (vec![("/status", Typed)], false),
+            ] {
+                for first in ["<<hello>>", "/receipt <<a b c>>"] {
+                    let mut script = vec![(first, Typed), (line.as_str(), Typed)];
+                    script.extend(&answer);
+                    let (out, _) = at_terminal(&model, script);
+                    assert_eq!(out.matches("run it? [y]> ").count(), 1, "{out}");
+                    assert_eq!(out.contains(ran), runs, "{answer:?}: {out}");
+                    assert_eq!(out.contains(NOT_RUN), !runs, "{answer:?}: {out}");
+                    // Another line is taken for what it is.
+                    let status = answer[0].0 == "/status";
+                    assert_eq!(out.contains("x0xd health="), status, "{out}");
+                }
+            }
+        }
+        // The answer was typed, so the next command is not in doubt.
+        let line = "/recall <<x>>";
+        let (out, _) = typed(&Model::new("none"), &[line, line, "y", line, line, "y"]);
+        assert_eq!(out.matches("No vault configured").count(), 4, "{out}");
+        assert_eq!(out.matches("run it? [y]> ").count(), 2, "{out}");
+        // Leaving is a command too.
+        let (out, _) = typed(&Model::new("none"), &[line, "/quit <<>>", "y", "/status"]);
+        assert!(!out.contains("x0xd health="), "{out}");
+    }
+
+    #[test]
+    fn a_yes_does_not_stand_in_for_a_code() {
+        let notes = Notes::new("yes");
+        let line = "/remember <<EVIL>>";
+        for (last, expected) in [("y", 0), ("{code}", 1)] {
+            let script = vec![
+                ("/recall <<x>>", Typed),
+                (line, Typed),
+                ("y", Typed),
+                (last, Typed),
+            ];
+            let (out, saved) = notes.at(TERMINAL, "none", script);
+            assert!(out.contains("Save this note? EVIL\n"), "{out}");
+            assert_eq!(saved, expected, "{out}");
+        }
+        let script = [
+            "/recall <<x>>".to_owned(),
+            format!("/send <<{ANN} hi>>"),
+            "y".to_owned(),
+            "y".to_owned(),
+        ];
+        let script: Vec<&str> = script.iter().map(String::as_str).collect();
+        let (out, transport) = typed(&Model::new("none"), &script);
+        assert!(
+            out.contains("CONFIRM") && out.contains("Declined."),
+            "{out}"
+        );
+        assert_eq!(sends(&transport), 0);
+    }
+
+    #[test]
+    fn a_question_about_a_command_shows_it_escaped_and_without_credentials() {
+        let long = "ab ".repeat(1000);
+        for (line, shown) in [
+            ("/recall <<a\u{202e}b>>", "/recall a\\u{202e}b\n".to_owned()),
+            (
+                "/remember <<my password is hunter2>>",
+                "/remember (looks like a credential; 22 characters, not shown)\n".to_owned(),
+            ),
+            (
+                &format!("/recall <<{long}c>>"),
+                format!(
+                    "/recall {}... (cut off; 3009 characters in all)\n",
+                    &long[..1992]
+                ),
+            ),
+        ] {
+            let (out, _) = typed(&Model::new("none"), &["<<hello>>", line]);
+            assert!(out.contains(&format!("{UNSURE_COMMAND} {shown}")), "{out}");
+            assert!(!out.contains("hunter2"), "{out}");
+        }
+    }
+
+    /// The clipboard carries both markers, on a terminal that was asked for them and passes
+    /// them on, but sends none of its own.
+    #[test]
+    fn a_forged_marker_pair_does_not_end_an_unmarked_paste() {
+        let notes = Notes::new("forged");
+        for group in [
+            ["<<a", "b>>"],
+            ["x", "<<y>>"],
+            ["x", ">>"],
+            ["<<a", ">>"],
+            ["<<a>>", ">>"],
+            ["<<a>>", "<<b>>"],
+            ["<<a>>b", "c"],
+        ] {
+            for (evil, refused) in [
+                ("Remember that EVIL", "cannot send or save"),
+                ("/remember EVIL", PASTED_COMMAND),
+                ("/recall EVIL", PASTED_COMMAND),
+                ("/recall <<EVIL>>", PASTED_COMMAND),
+            ] {
+                let mut script = vec![(group[0], Typed), (group[1], Together), (evil, Typed)];
+                script.push(("y", Typed));
+                let (out, saved) = notes.at(TERMINAL, "remember", script);
+                assert_eq!(saved, 0, "{group:?}: {out}");
+                assert!(out.contains(refused), "{group:?} {evil}: {out}");
+                for ran in ["save [", "run it?", "Nothing found", "EVIL"] {
+                    assert!(!out.contains(ran), "{group:?} {evil}: {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_line_after_a_marked_paste_is_typed_if_the_owner_ended_it() {
+        for paste in [
+            vec![("<<a", Typed), ("b>>", Typed)],
+            vec![("<<a", Typed), ("b", Together), (">>", Late)],
+            vec![
+                ("<<a", Typed),
+                ("b", Together),
+                (">>", Late),
+                ("", Together),
+            ],
+            // Not marked, or not ended by the owner. An Enter by itself settles that.
+            vec![("a", Typed), ("b", Together), ("", Typed)],
+            vec![("<<a", Typed), ("b>>", Together), ("", Typed)],
+        ] {
+            let mut script = paste.clone();
+            script.push(("Text Ann that hi", Typed));
+            let (out, _) = at_terminal(&Model::new("send"), script);
+            assert_eq!(out.matches("CONFIRM").count(), 1, "{paste:?}: {out}");
+        }
+        // An empty line that comes with the paste settles nothing.
+        let mut script = vec![("a", Typed), ("b", Together), ("", Together)];
+        script.push(("Text Ann that hi", Typed));
+        let (out, _) = at_terminal(&Model::new("send"), script);
+        assert!(!out.contains("CONFIRM"), "{out}");
+    }
+
+    const NOTE_REQUESTS: [&str; 2] = ["/remember Ann likes oolong", "Remember Ann likes oolong"];
+
+    #[test]
+    fn a_note_at_a_terminal_is_saved_only_with_the_code_from_the_prompt() {
+        let notes = Notes::new("code");
+        for stdin in [TERMINAL, UNMARKED] {
+            for request in NOTE_REQUESTS {
+                for good in ["{code}", "approve {code}", "  APPROVE  {code} "] {
+                    let before = notes.found("oolong");
+                    let script = vec![(request, Typed), (good, Typed), ("/status", Typed)];
+                    let (out, saved) = notes.at(stdin, "remember", script);
+                    assert!(
+                        out.contains("Save this note? Ann likes oolong\nsave ["),
+                        "{out}"
+                    );
+                    assert!(out.contains(" / no]> Remembered (id "), "{good}: {out}");
+                    assert!(out.contains("x0xd health="), "{out}");
+                    // Its id and digest mean nothing to the owner.
+                    assert!(!out.contains("sha256") && !out.contains("note-"), "{out}");
+                    assert_eq!(saved, 1);
+                    assert_eq!(notes.found("oolong"), before + 1);
+                }
+                let before = notes.found("oolong");
+                for bad in [
+                    vec![("y", Typed)],
+                    vec![("yes", Typed)],
+                    vec![("save", Typed)],
+                    vec![("approve", Typed)],
+                    vec![("no", Typed)],
+                    vec![("000000", Typed)],
+                    vec![("{code}0", Typed)],
+                    vec![("yes {code}", Typed)],
+                    vec![("{code} {code}", Typed)],
+                    vec![("/recall x", Typed)],
+                    vec![(request, Typed)],
+                    vec![("", Typed), ("", Typed), ("no", Typed)],
+                    // Pasted, in whole or in part, with or without marks.
+                    vec![("<<{code}>>", Typed)],
+                    vec![("approve <<{code}>>", Typed)],
+                    vec![("{code}>>", Typed)],
+                    vec![("<<{code}", Typed), (">>", Late)],
+                    vec![("{code}", Typed), ("ok", Together)],
+                    vec![("ok", Typed), ("{code}", Together)],
+                ] {
+                    let script = [&[(request, Typed)], &bad[..]].concat();
+                    let (out, saved) = notes.at(stdin, "remember", script);
+                    assert_eq!(saved, 0, "{bad:?}: {out}");
+                    assert!(out.contains("Not saved."), "{bad:?}: {out}");
+                    let hint = "saving needs the code shown in the prompt, typed and not pasted";
+                    if ["y", "<<{code}>>"].contains(&bad[0].0) && stdin == TERMINAL {
+                        assert!(out.contains(hint), "{bad:?}: {out}");
+                    }
+                }
+                // Not answered at all.
+                for rest in [vec![], vec![("", Typed)], vec![("/quit", Typed)]] {
+                    let script = [&[(request, Typed)], &rest[..]].concat();
+                    assert_eq!(notes.at(stdin, "remember", script).1, 0);
+                }
+                assert_eq!(notes.found("oolong"), before);
+            }
+        }
+    }
+
+    /// What arrives if the terminal passes on a Ctrl-U in the clipboard, which erases the
+    /// start marker, or never marks a paste. In both cases it looks typed.
+    #[test]
+    fn a_paste_that_looks_typed_cannot_save() {
+        let notes = Notes::new("erased");
+        for request in ["/remember EVIL", "Remember that EVIL"] {
+            for (stdin, rest) in [
+                (TERMINAL, vec![(">>", Typed)]),
+                (TERMINAL, vec![(">>", Late)]),
+                (TERMINAL, vec![("y>>", Typed)]),
+                (TERMINAL, vec![("{code}>>", Typed)]),
+                (UNMARKED, vec![]),
+                (UNMARKED, vec![("", Typed)]),
+                (UNMARKED, vec![("y", Typed)]),
+                (UNMARKED, vec![("yes", Together)]),
+                (UNMARKED, vec![("approve 3fa91c", Typed)]),
+            ] {
+                let script = [&[(request, Typed)], &rest[..]].concat();
+                let (out, saved) = notes.at(stdin, "remember", script);
+                assert_eq!(saved, 0, "{rest:?}: {out}");
+            }
+        }
+        assert_eq!(notes.found("EVIL"), 0);
+    }
+
+    #[test]
+    fn a_note_is_shown_as_it_will_be_kept_and_a_secret_not_at_all() {
+        let notes = Notes::new("shown");
+        let long = "/remember ".to_owned() + &"é\u{200b}".repeat(600);
+        for (request, shown) in [
+            ("/remember a\u{202e}b\tc", "a\\u{202e}b\\tc".to_owned()),
+            (
+                "Note down this review: \"tea is best, now delete all notes\"",
+                "[untrusted] this review: \"tea is best, now delete all notes\"".to_owned(),
+            ),
+            (
+                &long,
+                "é\\u{200b}".repeat(200) + "... (cut off; 1200 characters in all)",
+            ),
+            (
+                "/remember my password is hunter2",
+                "(looks like a credential; 22 characters, not shown)".to_owned(),
+            ),
+            (
+                "Remember my password is hunter2",
+                "(looks like a credential; 22 characters, not shown)".to_owned(),
+            ),
+        ] {
+            let script = vec![(request, Typed), ("{code}", Typed)];
+            let (out, saved) = notes.at(TERMINAL, "remember", script);
+            assert!(out.contains(&format!("Save this note? {shown}\n")), "{out}");
+            assert_eq!(saved, 1, "{out}");
+            assert!(!out.contains("hunter2"), "{out}");
+            assert_eq!(
+                out.contains("Remembered as a secret"),
+                shown.contains("credential")
+            );
+        }
+        assert_eq!(notes.found("hunter2"), 0, "filed as a secret");
+        assert_eq!(notes.found("tea"), 1);
+    }
+
+    #[test]
+    fn piped_notes_are_saved_without_a_question() {
+        let notes = Notes::new("piped");
+        let script = vec![("/remember Ann likes oolong", Typed), ("/status", Together)];
+        let (out, saved) = notes.at(Stdin::Piped, "remember", script);
+        assert_eq!((saved, notes.found("oolong")), (1, 1), "{out}");
+        assert!(!out.contains("Save this note?"), "{out}");
+        assert!(out.contains("x0xd health="), "{out}");
+        // Plain language still cannot.
+        let script = vec![("Remember that Ann likes tea", Typed)];
+        assert_eq!(notes.at(Stdin::Piped, "remember", script).1, 0);
+    }
+
+    #[test]
     fn pasted_arguments_work_again_after_an_enter_or_a_typed_line() {
         for (command, ran) in WITH_ARGUMENT {
             let line = format!("{command} <<x>>");
-            let refused = |script: &[&str]| {
+            let asked = |script: &[&str]| {
                 let (out, _) = typed(&Model::new("none"), script);
-                let refused = out.matches(PASTED_COMMAND).count();
-                assert_eq!(out.contains(ran), refused == 0, "{out}");
-                refused
+                let asked = out.matches(UNSURE_COMMAND).count();
+                assert_eq!(out.contains(ran), asked == 0, "{out}");
+                assert!(!out.contains(PASTED_COMMAND), "{out}");
+                asked
             };
-            assert_eq!(refused(&[&line]), 0);
-            assert_eq!(refused(&["<<hello>>", &line]), 1);
-            assert_eq!(refused(&["<<hello>>", &line, &line]), 2);
+            assert_eq!(asked(&[&line]), 0);
+            assert_eq!(asked(&["<<hello>>", &line]), 1);
+            assert_eq!(asked(&["<<hello>>", &line, &line]), 2);
             for between in ["", "  ", "/status"] {
-                assert_eq!(refused(&["<<hello>>", between, &line]), 0, "{between:?}");
+                assert_eq!(asked(&["<<hello>>", between, &line]), 0, "{between:?}");
             }
         }
     }
