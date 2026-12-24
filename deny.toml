@@ -1,0 +1,63 @@
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "cc", reason = "pure Rust only; no C compiler build scripts" },
+    { crate = "cmake", reason = "pure Rust only; no CMake native builds" },
+    { crate = "bindgen", reason = "pure Rust only; no C header binding generation" },
+    { crate = "pkg-config", reason = "pure Rust only; no system native library probing" },
+    { crate = "openssl", reason = "pure Rust loopback only; no OpenSSL" },
+    { crate = "openssl-sys", reason = "pure Rust loopback only; no OpenSSL" },
+    { crate = "native-tls", reason = "pure Rust loopback only; no native TLS" },
+    { crate = "rustls", reason = "loopback-only PR 1; no TLS stack" },
+    { crate = "ring", reason = "pure Rust only; no C/ASM crypto" },
+    { crate = "aws-lc-sys", reason = "pure Rust only; no C/ASM crypto" },
+    { crate = "libsqlite3-sys", reason = "no C SQLite bindings" },
+    { crate = "sherpa-onnx-sys", reason = "text-only PR 1; no ASR native bindings" },
+    { crate = "mlx-sys", reason = "text-only PR 1; no MLX native bindings" },
+    { crate = "onig_sys", reason = "use linear-time pure-Rust regex, not Oniguruma" },
+    { crate = "espeak-ng-sys", reason = "text-only PR 1; no TTS native bindings" },
+    { crate = "hf-hub", reason = "text-only PR 1; no HuggingFace model downloads" },
+    { crate = "pyo3", reason = "pure Rust workspace; no Python runtime" },
+    { crate = "rquickjs", reason = "pure Rust workspace; no JS runtime" },
+    { crate = "webkit2gtk", reason = "UI-free PR 1; no WebView" },
+    { crate = "wry", reason = "UI-free PR 1; no WebView" },
+    { crate = "tauri", reason = "UI-free PR 1; no Tauri" },
+    { crate = "cef", reason = "UI-free PR 1; no CEF" },
+    { crate = "tao", reason = "UI-free PR 1; no windowing" },
+    { crate = "reqwest", reason = "loopback-only std::net client; no general HTTP client" },
+    { crate = "hyper", reason = "loopback-only std::net client; no general HTTP stack" },
+    { crate = "tokio-rustls", reason = "loopback-only PR 1; no TLS stack" },
+    { crate = "cpal", reason = "text-only PR 1; no audio I/O" },
+    { crate = "rodio", reason = "text-only PR 1; no audio playback" },
+    { crate = "coreaudio-sys", reason = "text-only PR 1; no native audio bindings" },
+    { crate = "alsa-sys", reason = "text-only PR 1; no native audio bindings" },
+    { crate = "ort", reason = "text-only PR 1; no ONNX Runtime bindings" },
+    { crate = "whisper-rs", reason = "text-only PR 1; no ASR native bindings" },
+    { crate = "whisper-rs-sys", reason = "text-only PR 1; no ASR native bindings" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
