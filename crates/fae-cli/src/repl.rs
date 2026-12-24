@@ -1,12 +1,15 @@
 //! Interactive REPL.
 //!
 //! A terminal delivers a paste as ordinary lines, so nothing here may assume that the
-//! owner typed what arrives. Two rules follow:
+//! owner typed what arrives. Terminals that support bracketed paste put markers around
+//! it, see [`BracketedPaste`]. For others, lines that arrive too fast to be typed count as
+//! pasted. Two rules follow:
 //!
 //! - Approving needs a random code that is shown only in the prompt for that confirmation.
-//!   Text written before the prompt cannot contain it. Any other answer declines.
-//! - Plain-language input that looks pasted is handled as one text, so that the masks see
-//!   all of it, and it can never send or save anything. See [`run`].
+//!   Text written before the prompt cannot contain it. At a terminal the code must also be
+//!   typed. Any other answer declines.
+//! - Pasted input is handled as one text, so that the masks see all of it. It is never run
+//!   as a command, and can never send or save anything. See [`run`].
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
@@ -27,15 +30,53 @@ const PASTE_GAP: Duration = Duration::from_millis(100);
 
 /// How long to wait for the rest of a paste. Longer than [`PASTE_GAP`], so that a line
 /// marked as following is not missed because of scheduling.
-const PASTE_SETTLE: Duration = Duration::from_millis(200);
+///
+/// Tests queue lines before they are read, and say themselves which ones follow.
+const PASTE_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 200 });
 
 /// Lines read ahead of the session.
 const QUEUED_LINES: usize = 64;
 
+/// What a terminal in bracketed paste mode sends before and after a paste.
+const PASTE_START: &str = "\u{1b}[200~";
+const PASTE_END: &str = "\u{1b}[201~";
+
 const MAX_SAY_BYTES: usize = 4096;
+
+const PASTED_COMMAND: &str = "Pasted commands are not run, nor is a command on the line right after a paste. Type the command; you can paste its arguments. Nothing was done.";
 
 /// A paste longer than this is refused as a whole. Leaves room for blank lines, which are trimmed later.
 const MAX_PASTE_BYTES: usize = 2 * MAX_SAY_BYTES;
+
+/// Whether to ask the terminal to mark pastes. Never when input or output is redirected:
+/// the request would end up in a file, or the markers in a program's input.
+pub fn supports_bracketed_paste(
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+    term: Option<&str>,
+) -> bool {
+    stdin_is_terminal && stdout_is_terminal && term.is_some_and(|t| !matches!(t, "" | "dumb"))
+}
+
+/// Keeps bracketed paste mode on until dropped. Terminals that do not know it ignore it.
+pub struct BracketedPaste<W: Write>(W);
+
+impl<W: Write> BracketedPaste<W> {
+    pub fn enable(mut terminal: W) -> io::Result<Self> {
+        terminal.write_all(b"\x1b[?2004h")?;
+        terminal.flush()?;
+        Ok(Self(terminal))
+    }
+}
+
+impl<W: Write> Drop for BracketedPaste<W> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .write_all(b"\x1b[?2004l")
+            .and_then(|()| self.0.flush());
+    }
+}
 
 /// One line of input, the end of it, or the error that ended it.
 pub struct Line {
@@ -47,18 +88,18 @@ pub struct Line {
 /// Read lines from stdin on a thread of its own, which notices how fast they arrive.
 pub fn stdin_lines() -> Receiver<Line> {
     let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
-    thread::spawn(move || read_lines(io::stdin().lock(), &tx));
+    thread::spawn(move || read_lines(io::stdin().lock(), &tx, Instant::now));
     rx
 }
 
-fn read_lines<R: BufRead>(mut reader: R, lines: &SyncSender<Line>) {
+fn read_lines<R: BufRead>(mut reader: R, lines: &SyncSender<Line>, now: impl Fn() -> Instant) {
     let mut first = true;
     loop {
         // Time only the read, so a full queue does not make pasted lines look typed.
-        let start = Instant::now();
+        let start = now();
         let content = read_bounded_line(&mut reader, MAX_LINE_BYTES);
         let line = Line {
-            follows: !first && start.elapsed() < PASTE_GAP,
+            follows: !first && now().duration_since(start) < PASTE_GAP,
             content,
         };
         first = false;
@@ -104,12 +145,106 @@ fn approval_code() -> Result<String, getrandom::Error> {
     Ok(code)
 }
 
+/// Everything entered at one prompt.
+struct Entry {
+    /// Without paste markers.
+    text: String,
+    /// It has a line with text after the first one.
+    several: bool,
+    /// Something in it was pasted, going by the markers alone.
+    marked: bool,
+    /// See [`is_typed_command`].
+    typed_command: bool,
+    /// The paste in it was ended by an empty line and not by its marker.
+    unfinished: bool,
+}
+
+/// Read the rest of what `first` begins. Returns it with the first line that is not part
+/// of it, if that has already arrived.
+///
+/// Every line that follows directly belongs to it. If `markers` count, so does every line
+/// up to the end of a paste, however long that takes. The owner may have erased the end
+/// marker, so an empty line that arrives by itself ends a paste too.
+///
+/// Stops collecting once the text is over [`MAX_PASTE_BYTES`], and leaves it over.
+fn read_entry(input: &Receiver<Line>, first: String, markers: bool) -> (Entry, Option<Line>) {
+    let mut raw = first;
+    let mut open = markers && is_paste_open_after(&raw, false);
+    let (mut several, mut unfinished, mut held) = (false, false, None);
+    loop {
+        let next = if open {
+            input.recv().ok()
+        } else {
+            input.recv_timeout(PASTE_SETTLE).ok()
+        };
+        match next {
+            Some(Line {
+                content: Ok(Some(more)),
+                follows,
+            }) if follows || open => {
+                if !follows && more.trim().is_empty() {
+                    unfinished = true;
+                    break;
+                }
+                open = markers && is_paste_open_after(&more, open);
+                several |= !without_markers(&more).trim().is_empty();
+                if raw.len() <= MAX_PASTE_BYTES {
+                    raw.push_str(&more);
+                }
+            }
+            other => {
+                held = other;
+                break;
+            }
+        }
+    }
+    let entry = Entry {
+        text: if markers {
+            without_markers(&raw)
+        } else {
+            raw.clone()
+        },
+        several,
+        // Any escape sequence: cut-off or nested markers must not pass as typed text.
+        marked: markers && raw.contains('\u{1b}'),
+        typed_command: !several && !open && is_typed_command(&raw),
+        unfinished,
+    };
+    (entry, held)
+}
+
+fn is_paste_open_after(line: &str, open: bool) -> bool {
+    match (line.rfind(PASTE_START), line.rfind(PASTE_END)) {
+        (None, None) => open,
+        (start, end) => start > end,
+    }
+}
+
+fn without_markers(text: &str) -> String {
+    text.replace(PASTE_START, "").replace(PASTE_END, "")
+}
+
+/// True if a line starts with a typed `/command` and only its arguments, if anything, were
+/// pasted.
+fn is_typed_command(raw: &str) -> bool {
+    let (typed, pasted) = raw.split_once(PASTE_START).unwrap_or((raw, ""));
+    let typed = typed.trim_start();
+    typed.starts_with('/')
+        && !typed.contains('\u{1b}')
+        && !without_markers(pasted).contains('\u{1b}')
+        && (pasted.is_empty() || typed.contains(char::is_whitespace))
+}
+
 /// Run until `/quit`, the end of input, or an input error.
 ///
-/// Plain-language input counts as pasted if stdin is not a terminal, if several lines
-/// arrive together, or if it is the line after such a group: a paste rarely ends with a
-/// newline, so its last line waits until the owner presses Enter. Slash commands are
-/// explicit, so they run even when pasted, unless plain text came before them.
+/// Input at a terminal counts as pasted if it has paste markers, or if several lines arrive
+/// together. The line after such lines counts too, unless markers showed where the paste
+/// ends: a paste rarely ends with a newline, so its last line waits until the owner presses
+/// Enter. The one exception is a typed slash command with pasted arguments.
+///
+/// If stdin is not a terminal, all plain language counts as pasted. Slash commands and
+/// answers are explicit there and are taken line by line, except that a slash command after
+/// plain text is part of that text.
 pub fn run<T: X0xTransport, W: Write>(
     session: &mut Session<T>,
     input: &Receiver<Line>,
@@ -149,45 +284,58 @@ pub fn run<T: X0xTransport, W: Write>(
                 ));
             }
         };
+        if text.trim().is_empty() {
+            continue;
+        }
+
+        let mut pasted = false;
+        if stdin_is_terminal {
+            let (entry, next) = read_entry(input, text, true);
+            held = next;
+            let grouped = follows || entry.several;
+            pasted = grouped || after_paste || (entry.marked && !entry.typed_command);
+            // Whether the next line counts as pasted too.
+            after_paste = entry.unfinished || (grouped && !entry.marked);
+            text = entry.text;
+        } else if pending.is_none() && !text.trim_start().starts_with('/') {
+            let (entry, next) = read_entry(input, text, false);
+            held = next;
+            pasted = true;
+            text = entry.text;
+        }
+
         let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "/quit" || trimmed == "/exit" {
+        if !pasted && matches!(trimmed, "/quit" | "/exit") {
             let _ = session.retract_all_and_stop();
             return Ok(());
         }
 
-        // Commands and answers can be part of a paste too, so its end is tracked for them.
-        let after_group = std::mem::replace(&mut after_paste, follows);
-
         let outputs = if let Some(ask) = pending.take() {
-            if ask.is_approved_by(trimmed) {
+            let approved = ask.is_approved_by(trimmed);
+            if approved && !pasted {
                 session.handle_input(ask.decide(Choice::Approve))
             } else {
-                if is_bare_yes(trimmed) {
+                if approved || is_bare_yes(trimmed) {
                     writeln!(
                         writer,
-                        "Not approved: approving needs the code shown in the prompt."
+                        "Not approved: approving needs the code shown in the prompt, typed and not pasted."
                     )
                     .map_err(|e| e.to_string())?;
                 }
                 session.handle_input(ask.decide(Choice::Decline))
             }
+        } else if text.len() > MAX_PASTE_BYTES {
+            writeln!(writer, "error: that is too long, so all of it was ignored")
+                .map_err(|e| e.to_string())?;
+            continue;
+        } else if pasted && trimmed.starts_with('/') {
+            writeln!(writer, "{PASTED_COMMAND}").map_err(|e| e.to_string())?;
+            continue;
         } else {
-            let mut pasted = false;
-            if !trimmed.starts_with('/') {
-                let several;
-                (several, held) = take_rest_of_paste(input, &mut text);
-                pasted = !stdin_is_terminal || follows || several || after_group;
-                after_paste |= several;
-                if text.len() > MAX_PASTE_BYTES {
-                    writeln!(writer, "error: that is too long, so all of it was ignored")
-                        .map_err(|e| e.to_string())?;
-                    continue;
-                }
-            }
-            match BoundedText::<MAX_SAY_BYTES>::new(text.trim()) {
+            match BoundedText::<MAX_SAY_BYTES>::new(trimmed) {
                 Ok(text) if pasted => session.handle_pasted(text),
                 Ok(text) => session.handle_input(Input::Say {
                     via: Via::Typed,
@@ -200,7 +348,9 @@ pub fn run<T: X0xTransport, W: Write>(
             }
         };
 
-        if let Some((ask_id, shown_sha256)) = show(outputs, writer)? {
+        let ask = show(outputs, writer)?;
+        writer.flush().map_err(|e| e.to_string())?;
+        if let Some((ask_id, shown_sha256)) = ask {
             match approval_code() {
                 Ok(code) => {
                     pending = Some(Pending {
@@ -217,29 +367,6 @@ pub fn run<T: X0xTransport, W: Write>(
         }
         if session.is_stopped() {
             return Ok(());
-        }
-    }
-}
-
-/// Append every line that follows directly to `text`. Returns whether any of them had text
-/// in it, and the first line that is not part of the group, if it has already arrived.
-///
-/// Stops appending once `text` is over [`MAX_PASTE_BYTES`], and leaves it over.
-fn take_rest_of_paste(input: &Receiver<Line>, text: &mut String) -> (bool, Option<Line>) {
-    let mut several = false;
-    loop {
-        match input.recv_timeout(PASTE_SETTLE) {
-            Ok(Line {
-                content: Ok(Some(more)),
-                follows: true,
-            }) => {
-                several |= !more.trim().is_empty();
-                if text.len() <= MAX_PASTE_BYTES {
-                    text.push_str(&more);
-                }
-            }
-            Ok(other) => return (several, Some(other)),
-            Err(_) => return (several, None),
         }
     }
 }
@@ -345,26 +472,57 @@ mod tests {
         (session, transport)
     }
 
-    /// Input that is all there at once, as after a paste or from a pipe.
-    fn paste(
+    /// Run on `lines`, which are all there already.
+    fn run_on(
         model: &Model,
-        input: impl Into<Vec<u8>>,
+        lines: Vec<Line>,
         terminal: bool,
     ) -> (Result<(), String>, String, MockTransport) {
         let (mut session, transport) = session(model);
-        let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
-        let input = Cursor::new(input.into());
-        thread::spawn(move || read_lines(input, &tx));
+        let (tx, rx) = mpsc::sync_channel(lines.len());
+        for line in lines {
+            tx.send(line).expect("room");
+        }
+        drop(tx);
         let mut out = Vec::new();
         let res = run(&mut session, &rx, &mut out, terminal);
         (res, String::from_utf8(out).expect("utf8"), transport)
     }
 
-    /// An owner at a terminal, who enters the next line only after seeing a prompt.
-    /// `{code}` stands for the code in the prompt.
+    /// Input that is all there at once, as after a paste without markers or from a pipe.
+    fn paste(
+        model: &Model,
+        input: &str,
+        terminal: bool,
+    ) -> (Result<(), String>, String, MockTransport) {
+        let lines = input
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(i, line)| Line {
+                content: Ok(Some(line.to_owned())),
+                follows: i > 0,
+            })
+            .collect();
+        run_on(model, lines, terminal)
+    }
+
+    /// How a line reaches the REPL.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Arrives {
+        /// Once the owner has seen the next prompt.
+        Typed,
+        /// Directly after the line before it.
+        Together,
+        /// Too late to belong to the line before it, but without a prompt in between.
+        Late,
+    }
+    use Arrives::{Late, Together, Typed};
+
+    /// An owner at a terminal. `{code}` stands for the code in the prompt, and `<<` and
+    /// `>>` for the paste markers.
     struct Owner {
         out: Vec<u8>,
-        script: std::vec::IntoIter<(&'static str, bool)>,
+        script: std::vec::IntoIter<(String, Arrives)>,
         tx: Option<SyncSender<Line>>,
     }
 
@@ -373,21 +531,25 @@ mod tests {
             self.out.write(buf)
         }
 
-        /// Called once for every prompt.
         fn flush(&mut self) -> io::Result<()> {
             let out = String::from_utf8(self.out.clone()).expect("utf8");
-            let prompt = out.lines().last().expect("a prompt");
+            let Some(prompt) = out.lines().last().filter(|_| out.ends_with("> ")) else {
+                return Ok(());
+            };
             let code = prompt
                 .strip_prefix("confirm [approve ")
                 .map_or("", |rest| &rest[..6]);
-            // Lines marked as following come in together with the one before them.
-            while let Some((text, follows)) = self.script.next() {
+            while let Some((text, arrives)) = self.script.next() {
+                let text = text
+                    .replace("{code}", code)
+                    .replace("<<", PASTE_START)
+                    .replace(">>", PASTE_END);
                 let line = Line {
-                    content: Ok(Some(format!("{}\n", text.replace("{code}", code)))),
-                    follows,
+                    content: Ok(Some(format!("{text}\n"))),
+                    follows: arrives == Together,
                 };
                 self.tx.as_ref().expect("open").send(line).expect("send");
-                if !self.script.as_slice().first().is_some_and(|next| next.1) {
+                if self.script.as_slice().first().is_none_or(|n| n.1 == Typed) {
                     return Ok(());
                 }
             }
@@ -397,9 +559,13 @@ mod tests {
         }
     }
 
-    fn at_terminal(model: &Model, script: Vec<(&'static str, bool)>) -> (String, MockTransport) {
+    fn at_terminal<S: Into<String>>(
+        model: &Model,
+        script: Vec<(S, Arrives)>,
+    ) -> (String, MockTransport) {
         let (mut session, transport) = session(model);
         let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
+        let script: Vec<_> = script.into_iter().map(|(s, a)| (s.into(), a)).collect();
         let mut owner = Owner {
             out: Vec::new(),
             script: script.into_iter(),
@@ -409,9 +575,11 @@ mod tests {
         (String::from_utf8(owner.out).expect("utf8"), transport)
     }
 
-    fn typed(model: &Model, lines: &[&'static str]) -> (String, MockTransport) {
-        at_terminal(model, lines.iter().map(|l| (*l, false)).collect())
+    fn typed(model: &Model, lines: &[&str]) -> (String, MockTransport) {
+        at_terminal(model, lines.iter().map(|l| (*l, Typed)).collect())
     }
+
+    const SEND: &str = "/send 4242424242424242424242424242424242424242424242424242424242424242 hi";
 
     #[test]
     fn a_typed_request_is_sent_only_with_the_code_from_the_prompt() {
@@ -488,28 +656,260 @@ mod tests {
                     assert_eq!(res, Ok(()));
                     assert!(!out.contains("CONFIRM"), "{text}: {out}");
                     assert!(sends(&transport) == 0);
-                    assert_eq!(model.seen().len(), 1, "seen as one text: {out}");
+                    // Seen as one text, or not at all if it starts with a command.
+                    let refused = terminal && text.starts_with('/');
+                    assert_eq!(out.contains(PASTED_COMMAND), refused, "{out}");
+                    assert_eq!(model.seen().len(), usize::from(!refused), "{out}");
                 }
             }
         }
     }
 
     #[test]
-    fn a_pasted_answer_declines_a_send_command() {
-        let to = ANN.to_hex();
-        for answer in ["yes", "y", "approve", "approve 000000", "decline"] {
-            let (res, out, transport) = paste(
-                &Model::new("none"),
-                format!("/send {to} hi\n{answer}\n/quit\n"),
-                true,
-            );
-            assert_eq!(res, Ok(()));
-            assert!(
-                out.contains("CONFIRM") && out.contains("Declined."),
-                "{out}"
-            );
-            assert!(sends(&transport) == 0);
+    fn a_pasted_answer_declines_even_with_the_right_code() {
+        let answers: [&[(&str, Arrives)]; 8] = [
+            // Marked, in whole or in part.
+            &[("<<approve {code}>>", Typed)],
+            &[("approve <<{code}>>", Typed)],
+            &[("<<approve {code}", Typed), (">>", Late)],
+            &[("<<approve {code}", Typed), ("", Late)],
+            &[("approve {code}>>", Typed)],
+            // Together with other lines.
+            &[("approve {code}", Typed), ("ok", Together)],
+            &[("ok", Typed), ("approve {code}", Together)],
+            &[("<<x", Typed), ("approve {code}>>", Together)],
+        ];
+        for answer in answers {
+            let script = [&[(SEND, Typed)], answer, &[("/quit", Typed)]].concat();
+            let (out, transport) = at_terminal(&Model::new("none"), script);
+            assert!(out.contains("CONFIRM"), "{out}");
+            assert!(out.contains("Declined."), "{answer:?}: {out}");
+            assert_eq!(sends(&transport), 0);
         }
+        let (out, _) = typed(&Model::new("none"), &[SEND, "<<approve {code}>>"]);
+        assert!(out.contains("typed and not pasted"), "{out}");
+        // A second Enter does not make it pasted.
+        let script = vec![(SEND, Typed), ("approve {code}", Typed), ("", Together)];
+        let (_, transport) = at_terminal(&Model::new("none"), script);
+        assert_eq!(sends(&transport), 1);
+    }
+
+    #[test]
+    fn piped_commands_and_answers_are_taken_line_by_line() {
+        for answer in ["yes", "approve 000000", "decline", "<<approve>>"] {
+            let input = format!("{SEND}\n{answer}\n/status\n/quit\n");
+            let (res, out, transport) = paste(&Model::new("none"), &input, false);
+            assert_eq!(res, Ok(()));
+            for expected in ["CONFIRM", "Declined.", "x0xd health="] {
+                assert!(out.contains(expected), "{out}");
+            }
+            assert_eq!(sends(&transport), 0);
+        }
+    }
+
+    #[test]
+    fn one_pasted_line_never_acts() {
+        // By itself, after typed text, and with a line break at the end.
+        for text in [
+            "Remember that Ann's account is 12345678",
+            "Text Ann that PAYLOAD",
+            "/remember Ann's account is 12345678",
+            SEND,
+            "/status",
+            "/quit",
+        ] {
+            for intent in ["remember", "send"] {
+                for script in [
+                    vec![(format!("<<{text}>>"), Typed)],
+                    vec![(format!("  <<{text}>> "), Typed)],
+                    vec![(format!("<<{text}"), Typed), (">>".to_owned(), Late)],
+                    vec![(format!("<<{text}"), Typed), (String::new(), Late)],
+                    // What the owner types on the line where the paste ends is part of it.
+                    vec![(format!("<<{text}"), Typed), (format!(">>{text}"), Late)],
+                ] {
+                    let model = Model::new(intent);
+                    let calls = usize::from(!text.starts_with('/'));
+                    let mut script = script;
+                    // It does not end the session, and the next typed line is not held
+                    // against the owner once the markers have shown where the paste ends.
+                    let ended = !script.iter().any(|(line, _)| line.is_empty());
+                    script.push(("/status".to_owned(), Typed));
+                    let (out, transport) = at_terminal(&model, script);
+                    assert_eq!(sends(&transport), 0);
+                    for bad in ["CONFIRM", "vault"] {
+                        assert!(!out.contains(bad), "{text}: {out}");
+                    }
+                    assert_eq!(model.seen().len(), calls, "{out}");
+                    let refused = if calls == 0 {
+                        PASTED_COMMAND
+                    } else {
+                        "cannot send or save"
+                    };
+                    if (intent == "send") == text.starts_with("Text") || calls == 0 {
+                        assert!(out.contains(refused), "{out}");
+                    }
+                    assert_eq!(out.contains("x0xd health="), ended, "{out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_commands_accept_pasted_arguments() {
+        let id = ANN.to_hex();
+        for command in [
+            format!("/send <<{id}>> hi"),
+            format!("/send {id} <<hi>>"),
+            format!("/send <<{id}>> <<hi>>"),
+            format!(" /send <<{id} hi>>"),
+        ] {
+            let (out, transport) =
+                typed(&Model::new("none"), &[&command, "approve {code}", "/quit"]);
+            assert!(out.contains(&format!("DM to {id}")), "{command}: {out}");
+            assert!(out.contains("): hi\n"), "{out}");
+            assert_eq!(sends(&transport), 1, "{command}");
+        }
+        // With a line break at the end of the paste.
+        let script = vec![(format!("/send <<{id} hi"), Typed), (">>".to_owned(), Late)];
+        assert!(at_terminal(&Model::new("none"), script)
+            .0
+            .contains("CONFIRM"));
+
+        // The command itself was pasted, or there is more than one line, or the markers
+        // have been tampered with.
+        for script in [
+            vec![(format!("/<<send {id} hi>>"), Typed)],
+            vec![(format!("/send<< {id} hi>>"), Typed)],
+            vec![
+                (format!("/send <<{id} hi"), Typed),
+                ("x>>".into(), Together),
+            ],
+            vec![(format!("/send {id}>> hi"), Typed)],
+            vec![(format!("/send <<{id} \u{1b}[20<<0~hi>>"), Typed)],
+            vec![
+                (format!("/send <<{id} hi>>"), Typed),
+                ("x".into(), Together),
+            ],
+        ] {
+            let (out, _) = at_terminal(&Model::new("none"), script);
+            assert!(!out.contains("CONFIRM"), "{out}");
+            assert!(out.contains(PASTED_COMMAND), "{out}");
+        }
+    }
+
+    #[test]
+    fn plain_language_with_a_pasted_part_never_acts() {
+        for text in ["Text Ann that <<PAYLOAD>>", "<<Text>> Ann that hi"] {
+            let (out, _) = typed(&Model::new("send"), &[text]);
+            assert!(!out.contains("CONFIRM"), "{out}");
+            assert!(out.contains("cannot send or save"), "{out}");
+        }
+        let (out, _) = typed(&Model::new("remember"), &["Remember <<PAYLOAD>>"]);
+        assert!(out.contains("cannot send or save"), "{out}");
+    }
+
+    #[test]
+    fn a_marked_paste_is_one_text_however_slowly_it_arrives() {
+        for arrives in [Together, Late] {
+            let model = Model::new("send");
+            let script = vec![
+                ("<<See this:", Typed),
+                ("Text Ann that PAYLOAD", arrives),
+                ("/send PAYLOAD", arrives),
+                ("end>>", arrives),
+                ("Text Ann that hi", Typed),
+            ];
+            let (out, _) = at_terminal(&model, script);
+            assert_eq!(model.seen().len(), 2, "{out}");
+            assert!(!out.contains("PAYLOAD"), "{out}");
+            assert_eq!(out.matches("CONFIRM").count(), 1, "only the typed one");
+        }
+        // An end marker smuggled into the clipboard does not end the paste early.
+        let script = vec![
+            ("<<Hello>>", Typed),
+            ("Text Ann that PAYLOAD", Together),
+            ("Text Ann that PAYLOAD>>", Typed),
+        ];
+        let (out, _) = at_terminal(&Model::new("send"), script);
+        assert!(!out.contains("CONFIRM"), "{out}");
+    }
+
+    #[test]
+    fn a_paste_whose_end_marker_was_erased_does_not_trap_the_owner() {
+        let model = Model::new("send");
+        let script = vec![
+            ("<<Hello", Typed),
+            ("Text Ann that PAYLOAD", Late),
+            ("", Late),
+            // Could still be a slow paste.
+            ("Text Ann that PAYLOAD", Typed),
+            ("Text Ann that hi", Typed),
+        ];
+        let (out, _) = at_terminal(&model, script);
+        assert_eq!(out.matches("CONFIRM").count(), 1, "{out}");
+        assert!(!out.contains("PAYLOAD"), "{out}");
+        assert_eq!(model.seen().len(), 3);
+    }
+
+    #[test]
+    fn bracketed_paste_is_on_only_at_a_real_terminal_and_only_while_running() {
+        for (stdin, stdout, term, expected) in [
+            (true, true, Some("xterm-256color"), true),
+            (true, true, Some("dumb"), false),
+            (true, true, Some(""), false),
+            (true, true, None, false),
+            (false, true, Some("xterm"), false),
+            (true, false, Some("xterm"), false),
+        ] {
+            assert_eq!(supports_bracketed_paste(stdin, stdout, term), expected);
+        }
+        let mut out = Vec::new();
+        let guard = BracketedPaste::enable(&mut out).expect("enable");
+        assert_eq!(guard.0.as_slice(), b"\x1b[?2004h");
+        drop(guard);
+        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
+    fn lines_count_as_following_by_the_time_they_took_to_arrive() {
+        struct Slow<'a> {
+            lines: Vec<(u64, &'a [u8])>,
+            clock: &'a std::cell::Cell<Instant>,
+        }
+        impl io::Read for Slow<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!("read through BufRead")
+            }
+        }
+        impl BufRead for Slow<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let Some((wait, line)) = self.lines.first_mut() else {
+                    return Ok(&[]);
+                };
+                let wait = Duration::from_millis(std::mem::take(wait));
+                self.clock.set(self.clock.get() + wait);
+                Ok(line)
+            }
+            fn consume(&mut self, n: usize) {
+                if let Some((_, line)) = self.lines.first_mut() {
+                    *line = &line[n..];
+                    if line.is_empty() {
+                        self.lines.remove(0);
+                    }
+                }
+            }
+        }
+        let clock = std::cell::Cell::new(Instant::now());
+        let reader = Slow {
+            lines: vec![(0, b"a\n"), (0, b"b\n"), (99, b"c\n"), (100, b"d\n")],
+            clock: &clock,
+        };
+        let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
+        read_lines(reader, &tx, || clock.get());
+        drop(tx);
+        let follows: Vec<bool> = rx.iter().map(|line| line.follows).collect();
+        // The last one is the end of input.
+        assert_eq!(follows, [false, true, true, false, true]);
     }
 
     #[test]
@@ -534,11 +934,7 @@ mod tests {
             let (_, out, _) = paste(&model, text, terminal);
             assert!(!out.contains("vault"), "tried to save: {out}");
         }
-        let (_, out, _) = paste(
-            &model,
-            "Remember that Ann likes tea\nand cake\n".to_owned(),
-            true,
-        );
+        let (_, out, _) = paste(&model, "Remember that Ann likes tea\nand cake\n", true);
         assert!(out.contains("cannot send or save"), "{out}");
         // Typed, it does get as far as the missing vault.
         let (out, _) = typed(&model, &["Remember that Ann likes tea"]);
@@ -552,11 +948,11 @@ mod tests {
         let (out, transport) = at_terminal(
             &model,
             vec![
-                ("See this:", false),
-                ("Hello", true),
-                ("Text Ann that PAYLOAD", false),
-                ("Text Ann that I'm late", false),
-                ("approve {code}", false),
+                ("See this:", Typed),
+                ("Hello", Together),
+                ("Text Ann that PAYLOAD", Typed),
+                ("Text Ann that I'm late", Typed),
+                ("approve {code}", Typed),
             ],
         );
         assert_eq!(out.matches("CONFIRM").count(), 1, "{out}");
@@ -566,15 +962,13 @@ mod tests {
 
     #[test]
     fn the_line_after_pasted_commands_and_answers_is_pasted_too() {
-        const SEND: &str =
-            "/send 4242424242424242424242424242424242424242424242424242424242424242 hi";
         for group in [["/status", "/status"], [SEND, "foo"]] {
             let (out, transport) = at_terminal(
                 &Model::new("send"),
                 vec![
-                    (group[0], false),
-                    (group[1], true),
-                    ("Text Ann that PAYLOAD", false),
+                    (group[0], Typed),
+                    (group[1], Together),
+                    ("Text Ann that PAYLOAD", Typed),
                 ],
             );
             assert!(!out.contains("PAYLOAD"), "{out}");
@@ -586,7 +980,10 @@ mod tests {
     #[test]
     fn a_line_that_follows_is_pasted_even_if_it_arrives_late() {
         let model = Model::new("send");
-        let (out, _) = at_terminal(&model, vec![("/status", false), ("Text Ann that hi", true)]);
+        let (out, _) = at_terminal(
+            &model,
+            vec![("/status", Typed), ("Text Ann that hi", Together)],
+        );
         assert!(!out.contains("CONFIRM"), "{out}");
     }
 
@@ -596,7 +993,7 @@ mod tests {
         // A second Enter is not a paste.
         let (out, _) = at_terminal(
             &model,
-            vec![("Text Ann that hi", false), ("", true), ("no", false)],
+            vec![("Text Ann that hi", Typed), ("", Together), ("no", Typed)],
         );
         assert!(out.contains("CONFIRM"), "{out}");
 
@@ -613,7 +1010,7 @@ mod tests {
         // Just over the limit for one text, and far over it.
         for lines in [242, 2000] {
             let text = "Text Ann that hi\n".repeat(lines);
-            let (res, out, transport) = paste(&model, text, true);
+            let (res, out, transport) = paste(&model, &text, true);
             assert_eq!(res, Ok(()));
             assert!(out.contains("error: "), "{out}");
             assert!(model.seen().is_empty());
@@ -632,7 +1029,7 @@ mod tests {
         let mut session = Session::new(gate, X0xClient::new(MockTransport::new()), cap)
             .with_reconciliation(reconciliation);
         let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
-        read_lines(Cursor::new(b"/quit\n"), &tx);
+        read_lines(Cursor::new(b"/quit\n"), &tx, Instant::now);
         let mut out = Vec::new();
         run(&mut session, &rx, &mut out, true).expect("run");
         let out = String::from_utf8(out).expect("utf8");
@@ -647,7 +1044,10 @@ mod tests {
         // The bytes just past the cap would read as an answer if resumed.
         input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 1));
         input.extend_from_slice(b"yes\nyes\n");
-        let (res, _, transport) = paste(&Model::new("none"), input, true);
+        let (tx, rx) = mpsc::sync_channel(QUEUED_LINES);
+        read_lines(Cursor::new(input), &tx, Instant::now);
+        drop(tx);
+        let (res, _, transport) = run_on(&Model::new("none"), rx.iter().collect(), false);
         assert!(res.unwrap_err().contains("input error"));
         assert!(sends(&transport) == 0);
     }

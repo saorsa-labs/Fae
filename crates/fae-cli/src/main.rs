@@ -74,5 +74,13 @@ fn drive_session<T: X0xTransport>(
     }
 
     let terminal = stdin.is_terminal();
+    let term = std::env::var("TERM").ok();
+    let marks_pastes =
+        repl::supports_bracketed_paste(terminal, io::stdout().is_terminal(), term.as_deref());
+    // Switched off again when this function returns.
+    let _bracketed_paste = marks_pastes
+        .then(|| repl::BracketedPaste::enable(io::stdout()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     repl::run(&mut session, &repl::stdin_lines(), &mut writer, terminal)
 }
