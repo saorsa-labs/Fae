@@ -1,6 +1,8 @@
+use std::borrow::Cow;
+use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet, SetMatches};
 
 use crate::taint::{is_dangerous_display_char, narrow_fullwidth};
 
@@ -68,6 +70,17 @@ struct CompiledRule {
     regex: Regex,
     /// For texts with hidden characters, see [`seen_through`].
     gapped: Regex,
+}
+
+impl CompiledRule {
+    /// The pattern to use on `view`, which is a [`view`] of a text or a part of one.
+    fn regex_for(&self, view: &str) -> &Regex {
+        if view.contains(GAP) {
+            &self.gapped
+        } else {
+            &self.regex
+        }
+    }
 }
 
 const OPAQUE_TOKEN: &str = "long_opaque_token";
@@ -157,20 +170,55 @@ fn is_benign_hex_identifier(matched: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether `rule` matches a [`view`] of a text.
-fn rule_matches(rule: &CompiledRule, view: &str) -> bool {
-    let regex = if view.contains(GAP) {
-        &rule.gapped
-    } else {
-        &rule.regex
-    };
-    if rule.label == OPAQUE_TOKEN {
-        regex
-            .find_iter(view)
-            .any(|m| !is_benign_hex_identifier(&m.as_str().replace(GAP, "")))
-    } else {
-        regex.is_match(view)
+/// The length of the part of `text` before the first byte that is not `wanted`, which must
+/// be true for ASCII only.
+fn ascii_prefix_len(text: &str, wanted: impl Fn(u8) -> bool) -> usize {
+    let bytes = text.as_bytes();
+    // A plain loop, because iterator chains are many times slower in debug builds.
+    let mut len = 0;
+    while len < bytes.len() && wanted(bytes[len]) {
+        len += 1;
     }
+    len
+}
+
+const fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+/// Whether the [`OPAQUE_TOKEN`] `rule` matches a [`view`] of a text.
+///
+/// It is matched against each run of characters that a token can consist of, not against the
+/// whole view: `\b` makes the regex engine many times slower on text that is not all ASCII.
+/// Only the characters next to a run can make a difference to it. ASCII ones do not, because
+/// all that `\b` counts as part of a word are in the run.
+fn has_opaque_token(rule: &CompiledRule, view: &str) -> bool {
+    let bytes = view.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let mut token_bytes = 0;
+        while at < bytes.len() && (is_token_byte(bytes[at]) || bytes[at] == GAP as u8) {
+            token_bytes += usize::from(bytes[at] != GAP as u8);
+            at += 1;
+        }
+        if token_bytes >= 40 {
+            let before = view[..start].chars().next_back();
+            let after = view[at..].chars().next();
+            let neighbour_len =
+                |c: Option<char>| c.filter(|c| !c.is_ascii()).map_or(0, char::len_utf8);
+            let run = &view[start - neighbour_len(before)..at + neighbour_len(after)];
+            if rule
+                .regex_for(run)
+                .find_iter(run)
+                .any(|m| !is_benign_hex_identifier(&m.as_str().replace(GAP, "")))
+            {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    false
 }
 
 fn compile_rules(raw: &[RawRule]) -> Result<Vec<CompiledRule>, String> {
@@ -194,16 +242,46 @@ fn compile_rules(raw: &[RawRule]) -> Result<Vec<CompiledRule>, String> {
     Ok(compiled)
 }
 
-fn compiled_rules() -> &'static [CompiledRule] {
-    static RULES: OnceLock<Vec<CompiledRule>> = OnceLock::new();
-    RULES.get_or_init(|| match compile_rules(RAW_RULES) {
-        Ok(rules) => rules,
-        Err(err) => {
-            eprintln!("FATAL: fae-membrane secret rule table failed to compile: {err}");
-            std::process::abort();
-        }
+/// The compiled rules, or the end of the process if there are none.
+fn or_abort<T>(compiled: Result<T, String>) -> T {
+    compiled.unwrap_or_else(|err| {
+        eprintln!("FATAL: fae-membrane secret rule table failed to compile: {err}");
+        std::process::abort();
     })
 }
+
+fn compiled_rules() -> &'static [CompiledRule] {
+    static RULES: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+    RULES.get_or_init(|| or_abort(compile_rules(RAW_RULES)))
+}
+
+/// One pattern for each of `raw` that finds at least all that the rule does in a [`view`],
+/// with or without gaps, unless that has a letter of [`NON_ASCII_CASES`].
+///
+/// A single pass of these rules out nearly all rules for nearly all texts. They differ from
+/// the [`seen_through`] ones in `\b`, which slows the regex engine down on text that is not
+/// all ASCII. Here it also holds next to any character that is not ASCII, so never less often.
+fn compile_loosened(raw: &[RawRule]) -> Result<RegexSet, String> {
+    let patterns = raw
+        .iter()
+        .map(|rule| match rule.label {
+            // `has_opaque_token` does without, so this matches nothing. It only keeps the place.
+            OPAQUE_TOKEN => Ok(r"[^\s\S]".to_owned()),
+            _ => seen_through(rule.pattern)
+                .map(|pattern| pattern.replace(r"\b", r"(?:(?-u:\b)|[^\x00-\x7f])")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RegexSet::new(patterns).map_err(|e| format!("loosened rules failed to compile: {e}"))
+}
+
+/// The set of [`compile_loosened`] patterns, in the order of [`compiled_rules`].
+fn loosened_rules() -> &'static RegexSet {
+    static LOOSENED: OnceLock<RegexSet> = OnceLock::new();
+    LOOSENED.get_or_init(|| or_abort(compile_loosened(RAW_RULES)))
+}
+
+/// The long s and the Kelvin sign: all that `(?i)` takes for an ASCII letter without being one.
+const NON_ASCII_CASES: [char; 2] = ['\u{17f}', '\u{212a}'];
 
 /// Stands for hidden characters in the view that [`seen_through`] patterns are for. It is
 /// hidden itself, so in a view it never comes from the text.
@@ -385,6 +463,28 @@ fn plain(c: char) -> char {
     unstyled(c).unwrap_or_else(|| narrow_fullwidth(c))
 }
 
+/// The length of the visible ASCII that `text` begins with, including single spaces in or after
+/// it. Nothing in it is hidden, styled or a lookalike.
+fn visible_ascii_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut len = 0;
+    while len < bytes.len()
+        && (bytes[len].is_ascii_graphic()
+            || (bytes[len] == b' ' && len > 0 && bytes[len - 1] != b' '))
+    {
+        len += 1;
+    }
+    len
+}
+
+/// Begin a visible part of a [`view`]. `hidden` says whether there are hidden characters
+/// between it and `out`, and is reset.
+fn end_gap(out: &mut String, hidden: &mut bool) {
+    if std::mem::take(hidden) && !out.is_empty() && !out.ends_with(' ') {
+        out.push(GAP);
+    }
+}
+
 /// `text` as the rules see it: each character made [`plain`], lookalike letters folded, each
 /// run of whitespace made a single space, and each run of hidden characters a single
 /// [`GAP`]. Next to whitespace, or at an end of the text, hidden characters change nothing
@@ -393,7 +493,19 @@ fn plain(c: char) -> char {
 fn view(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut hidden = false;
-    for c in text.chars() {
+    let mut has_lookalike = false;
+    // Any Cyrillic or Greek letter that no Latin one looks like.
+    let mut really_foreign = false;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let visible = visible_ascii_len(rest);
+        if visible > 0 {
+            end_gap(&mut out, &mut hidden);
+            out.push_str(&rest[..visible]);
+            rest = &rest[visible..];
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
         match c {
             // Hidden too, but nobody reads it as a space.
             '\u{ad}' => {}
@@ -407,14 +519,22 @@ fn view(text: &str) -> String {
                 }
             }
             _ => {
-                if std::mem::take(&mut hidden) && !out.is_empty() && !out.ends_with(' ') {
-                    out.push(GAP);
+                end_gap(&mut out, &mut hidden);
+                let c = plain(c);
+                out.push(c);
+                if latin_lookalike(c).is_some() {
+                    has_lookalike = true;
+                } else {
+                    really_foreign |= is_cyrillic_or_greek(c);
                 }
-                out.push(plain(c));
             }
         }
     }
-    fold_lookalikes(out)
+    if has_lookalike {
+        fold_lookalikes(&out, really_foreign)
+    } else {
+        out
+    }
 }
 
 /// Characters that begin an ANSI escape sequence: ESC, and the C1 controls that stand for ESC
@@ -447,21 +567,26 @@ fn escape_sequence(text: &str) -> (usize, &str) {
         },
     };
     let body = &text[intro..];
+    let skip = |text, bytes: RangeInclusive<u8>| {
+        let (_, rest) = str::split_at(text, ascii_prefix_len(text, |b| bytes.contains(&b)));
+        rest
+    };
     let (rest, first_final) = match kind {
-        '[' => (body.trim_start_matches(|c| matches!(c, '0'..='?')), '@'),
+        '[' => (skip(body, b'0'..=b'?'), '@'),
         ' ' => (body, '0'),
         _ => {
             let (string, rest) = body.split_at(body.find(char::is_control).unwrap_or(body.len()));
-            return ["\u{7}", "\u{9c}", "\u{1b}\\"]
-                .iter()
-                .find(|end| rest.starts_with(**end))
-                .map_or((intro, ""), |end| {
-                    (intro + string.len() + end.len(), string)
-                });
+            let end = match rest.as_bytes() {
+                [0x07, ..] => 1,
+                // The C1 control that stands for ESC and a backslash, and those two.
+                [0xc2, 0x9c, ..] | [0x1b, b'\\', ..] => 2,
+                _ => return (intro, ""),
+            };
+            return (intro + string.len() + end, string);
         }
     };
     // Intermediate characters, then a final one.
-    let rest = rest.trim_start_matches(|c| matches!(c, ' '..='/'));
+    let rest = skip(rest, b' '..=b'/');
     if rest.starts_with(|c| (first_final..='~').contains(&c)) {
         (text.len() - rest.len() + 1, "")
     } else {
@@ -469,25 +594,42 @@ fn escape_sequence(text: &str) -> (usize, &str) {
     }
 }
 
+/// Where the first escape sequence in `text` begins.
+fn find_escape(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        // ESC, or the first byte of the C1 controls and of some other characters.
+        if matches!(bytes[at], 0x1b | 0xc2) && text[at..].starts_with(begins_escape) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
 /// `text` with each escape sequence made one [`GAP`], and the strings that were in them.
 /// `None` if there are no sequences.
 fn without_escape_sequences(text: &str) -> Option<(String, String)> {
     let mut rest = text;
-    let (mut out, mut strings) = (String::new(), String::new());
-    while let Some(at) = rest.find(begins_escape) {
+    let mut next = Some(find_escape(rest)?);
+    let mut out = String::with_capacity(text.len());
+    let mut strings = String::new();
+    while let Some(at) = next {
         let (before, sequence) = rest.split_at(at);
         let (len, string) = escape_sequence(sequence);
         out.push_str(before);
-        out.push(GAP);
+        // One stands for any number of them.
+        if !out.ends_with(GAP) {
+            out.push(GAP);
+        }
         if !string.is_empty() {
             // No rule matches across a comma between spaces.
             strings.push_str(" , ");
             strings.push_str(string);
         }
         rest = &sequence[len..];
-    }
-    if out.is_empty() {
-        return None;
+        next = find_escape(rest);
     }
     out.push_str(rest);
     Some((out, strings))
@@ -602,38 +744,48 @@ fn is_cyrillic_or_greek(c: char) -> bool {
     matches!(c, '\u{370}'..='\u{52f}' | '\u{1f00}'..='\u{1fff}') && c.is_alphabetic()
 }
 
+/// `ОТР` in Cyrillic, then in Greek letters.
+const BROADCASTER: [&str; 2] = ["\u{41e}\u{422}\u{420}", "\u{39f}\u{3a4}\u{3a1}"];
+
 /// Fold lookalike letters to Latin, without misreading real Russian or Greek.
 ///
 /// Of the words in the rules, only `ОТР`, a Russian broadcaster, is also a real word when
-/// written wholly in lookalikes. So it is left alone if the text has any Cyrillic or Greek
-/// letter that no Latin one looks like, unless what follows looks like a code.
-fn fold_lookalikes(text: String) -> String {
-    if !text.chars().any(|c| latin_lookalike(c).is_some()) {
-        return text;
-    }
-    let really_foreign = text
-        .chars()
-        .any(|c| is_cyrillic_or_greek(c) && latin_lookalike(c).is_none());
+/// written wholly in lookalikes. So it is left alone if the text is `really_foreign`, which
+/// means that it has any Cyrillic or Greek letter that no Latin one looks like, unless what
+/// follows looks like a code.
+fn fold_lookalikes(text: &str, really_foreign: bool) -> String {
+    // Where a code can no longer follow.
+    let digits_end = text.bytes().rposition(|b| b.is_ascii_digit()).unwrap_or(0);
     let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    let mut previous = "";
-    for part in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
-        let word = part.trim_end_matches(|c: char| !c.is_alphanumeric());
-        // In Cyrillic, then in Greek letters.
-        let is_real_word = really_foreign
-            && matches!(word, "\u{41e}\u{422}\u{420}" | "\u{39f}\u{3a4}\u{3a1}")
-            && !code_follows(previous, &rest[word.len()..]);
-        rest = &rest[part.len()..];
-        if !word.is_empty() {
-            previous = word;
-        }
-        if is_real_word {
-            out.push_str(part);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let at = text.len() - rest.len();
+        let ascii = ascii_prefix_len(rest, |byte| byte.is_ascii());
+        let len = if ascii > 0 {
+            out.push_str(&rest[..ascii]);
+            ascii
+        } else if let Some(name) = BROADCASTER
+            .into_iter()
+            .filter(|_| really_foreign)
+            .find(|name| is_word(name, &text[..at], rest))
+            .filter(|name| at > digits_end || !code_follows(&text[..at], &rest[name.len()..]))
+        {
+            out.push_str(name);
+            name.len()
         } else {
-            out.extend(part.chars().map(|c| latin_lookalike(c).unwrap_or(c)));
-        }
+            out.push(latin_lookalike(c).unwrap_or(c));
+            c.len_utf8()
+        };
+        rest = &rest[len..];
     }
     out
+}
+
+/// True if `text` begins with the whole word `word`. `before` is the text before it.
+fn is_word(word: &str, before: &str, text: &str) -> bool {
+    text.strip_prefix(word).is_some_and(|after| {
+        !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+    })
 }
 
 // Words are in lower case. Greek ones are there with and without the accent, which [`view`]
@@ -691,10 +843,23 @@ const PHONE_WORDS: [&str; 7] = [
 /// some of its letters.
 fn is_among(word: &str, words: &[&str]) -> bool {
     let fold = |c| latin_lookalike(c).unwrap_or(c);
+    let small = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
     // The capital of a letter can have a lookalike that the small one does not have.
+    let firsts = [fold(small(first)), small(fold(first))];
+    // The first letter rules out most words, without any allocation.
+    let mut candidates = words
+        .iter()
+        .filter(|known| known.starts_with(|c| firsts.contains(&fold(c))))
+        .peekable();
+    if candidates.peek().is_none() {
+        return false;
+    }
     let lower: String = word.to_lowercase().chars().map(fold).collect();
     let folded = word.chars().map(fold).collect::<String>().to_lowercase();
-    words.iter().any(|known| {
+    candidates.any(|known| {
         let known = || known.chars().map(fold);
         known().eq(lower.chars()) || known().eq(folded.chars())
     })
@@ -709,22 +874,13 @@ fn digit_groups(run: &str) -> (Vec<&str>, Option<char>, &str) {
     let mut joint = None;
     let mut rest = run;
     loop {
-        let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-        groups.push(&rest[..rest.len() - digits.len()]);
-        rest = digits;
-        let next = [
-            (" - ", '-'),
-            ("-", '-'),
-            (" ", ' '),
-            (".", '.'),
-            ("/", '/'),
-            ("_", '_'),
-        ]
-        .into_iter()
-        .find_map(|(joint, kind)| Some((rest.strip_prefix(joint)?, kind)))
-        .filter(|(tail, _)| tail.starts_with(|c: char| c.is_ascii_digit()));
-        let Some((tail, kind)) = next else {
-            break;
+        let (group, tail) = rest.split_at(ascii_prefix_len(rest, |b| b.is_ascii_digit()));
+        groups.push(group);
+        rest = tail;
+        let (len, kind) = match rest.as_bytes() {
+            [b' ', b'-', b' ', b'0'..=b'9', ..] => (3, '-'),
+            [kind @ (b'-' | b' ' | b'.' | b'/' | b'_'), b'0'..=b'9', ..] => (1, char::from(*kind)),
+            _ => break,
         };
         joint = match joint {
             None => Some(kind),
@@ -732,7 +888,7 @@ fn digit_groups(run: &str) -> (Vec<&str>, Option<char>, &str) {
             Some(' ' | '-') if matches!(kind, ' ' | '-') => Some('-'),
             _ => break,
         };
-        rest = tail;
+        rest = &rest[len..];
     }
     (groups, joint, rest)
 }
@@ -741,13 +897,13 @@ fn is_year(group: &str) -> bool {
     group.len() == 4 && (group.starts_with("19") || group.starts_with("20"))
 }
 
-/// True if 10 or more digits are as many as in a phone number, and begin like one: in
-/// Russia, Ukraine or Greece, with or without the country code.
-fn is_phone_shaped(digits: &str) -> bool {
-    match digits.len() {
-        10 => !digits.starts_with(['1', '3', '5', '7']),
-        11 => digits.starts_with(['7', '8']),
-        12 => digits.starts_with('3'),
+/// True if 10 or more digits, of which `first` are the first ones, are as many as in a phone
+/// number, and begin like one: in Russia, Ukraine or Greece, with or without the country code.
+fn is_phone_shaped(first: &str, digits: usize) -> bool {
+    match digits {
+        10 => !first.starts_with(['1', '3', '5', '7']),
+        11 => first.starts_with(['7', '8']),
+        12 => first.starts_with('3'),
         _ => false,
     }
 }
@@ -755,7 +911,7 @@ fn is_phone_shaped(digits: &str) -> bool {
 /// True if `groups` can be a code, and not a date, a time, a price, a list, an IP address or a
 /// phone number.
 fn can_be_a_code(groups: &[&str], joint: Option<char>) -> bool {
-    let digits = groups.concat();
+    let digits: usize = groups.iter().map(|group| group.len()).sum();
     let shortest = groups.iter().map(|group| group.len()).min().unwrap_or(0);
     let equal = groups.iter().all(|group| group.len() == shortest);
     let dotted = matches!(joint, Some('.' | '/'));
@@ -765,12 +921,16 @@ fn can_be_a_code(groups: &[&str], joint: Option<char>) -> bool {
     let grouped_like_one = if groups.len() == 1 {
         true
     } else if equal {
-        !groups.iter().all(|group| is_year(group))
-            && (shortest > 2 || (!dotted && digits.len() <= 8))
+        !groups.iter().all(|group| is_year(group)) && (shortest > 2 || (!dotted && digits <= 8))
     } else {
         groups.len() == 2 && shortest > 1 && !dotted && !groups.iter().any(|group| is_year(group))
     };
-    digits.len() >= 5 && grouped_like_one && !is_ip && !is_phone_shaped(&digits)
+    digits >= 5
+        && grouped_like_one
+        && !is_ip
+        && !groups
+            .first()
+            .is_some_and(|first| is_phone_shaped(first, digits))
 }
 
 fn starts_with_digit(text: &str) -> bool {
@@ -792,33 +952,43 @@ struct Lead {
 }
 
 impl Lead {
-    /// Returns it with the text from the number on. `previous` is the word before `ОТР`,
-    /// and `text` what follows it. `None` without a number after at most three words.
-    fn read<'a>(previous: &str, text: &'a str) -> Option<(Self, &'a str)> {
-        let mut lead = Self {
-            phone: is_among(previous, &PHONE_WORDS),
-            ..Self::default()
-        };
+    /// Returns it with the text from the number on. `before` is the text before `ОТР`, and
+    /// `text` what follows it. `None` without a number after at most three words, or if it has
+    /// too few digits for a code.
+    fn read<'a>(before: &str, text: &'a str) -> Option<(Self, &'a str)> {
+        let mut lead = Self::default();
+        let mut words = [""; 3];
         let mut rest = text;
-        loop {
+        let (between, number) = loop {
             let (between, tail) = rest.split_at(rest.find(char::is_alphanumeric)?);
             lead.new_clause |= between.contains([',', ';', '.', '!', '?']);
             if starts_with_digit(tail) {
-                lead.phone |= between.trim_end_matches([' ', '(', GAP]).ends_with('+');
-                return Some((lead, tail));
+                break (between, tail);
             }
-            if lead.words == 3 {
-                return None;
-            }
-            lead.words += 1;
             let end = tail
                 .find(|c: char| !c.is_alphanumeric())
                 .unwrap_or(tail.len());
             let (word, tail) = tail.split_at(end);
-            lead.phone |= is_among(word, &PHONE_WORDS);
-            lead.note(word);
+            *words.get_mut(lead.words)? = word;
+            lead.words += 1;
             rest = tail;
+        };
+        // Before the words are looked at, because most numbers are short.
+        let digits = number[..number_len(number)].bytes();
+        digits.filter(u8::is_ascii_digit).nth(4)?;
+
+        let previous = before
+            .trim_end_matches(|c: char| !c.is_alphanumeric())
+            .rsplit(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        lead.phone = between.trim_end_matches([' ', '(', GAP]).ends_with('+')
+            || is_among(previous, &PHONE_WORDS)
+            || words.iter().any(|word| is_among(word, &PHONE_WORDS));
+        for word in words {
+            lead.note(word);
         }
+        Some((lead, number))
     }
 
     /// Take in a word before or after the number.
@@ -828,16 +998,26 @@ impl Lead {
     }
 }
 
+/// The length of the digits that `text` begins with, and all that can join groups of them.
+fn number_len(text: &str) -> usize {
+    ascii_prefix_len(text, |byte| {
+        byte.is_ascii_digit()
+            || matches!(byte, b' ' | b'-' | b'.' | b'/' | b'_')
+            || byte == GAP as u8
+    })
+}
+
 /// The groups of `run` if it is a plain number for a code: 5 to 8 digits, whole or in equal
 /// groups joined by single spaces and hyphens. Also says whether all of those are spaces.
 fn plain_groups(run: &str) -> Option<(Vec<&str>, bool)> {
-    let end = run
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, ' ' | '-')))
-        .unwrap_or(run.len());
-    // Up to the first separator that has no digit after it.
+    let end = ascii_prefix_len(run, |byte| {
+        byte.is_ascii_digit() || matches!(byte, b' ' | b'-')
+    });
+    // Up to the first separator that has no digit after it. More than 8 are too many anyway.
     let mut groups: Vec<&str> = run[..end]
         .split([' ', '-'])
         .take_while(|group| !group.is_empty())
+        .take(9)
         .collect();
     let first = groups.first()?.len();
     if first >= 5 {
@@ -877,20 +1057,23 @@ fn is_count_or_range(lead: &Lead, groups: &[&str], joint: Option<char>, counts: 
 
 /// True if `text`, which follows the word `ОТР`, begins with a one-time code: at least 5
 /// digits, whole or in groups, directly or after up to three words. Fewer digits may be a
-/// year or a time. `previous` is the word before `ОТР`.
+/// year or a time. `before` is the text before `ОТР`.
 ///
 /// Unless one of [`CODE_NOUNS`] or [`COPULAS`] is there, a number after other words is held
 /// to more: 6 digits, in the same clause, and not a count, as in `120 500 viewers`.
 ///
 /// [`plain_groups`] after at most two words are the usual case. Everything else is more often
 /// no code, so it is also checked for what else such numbers are in prose.
-fn code_follows(previous: &str, text: &str) -> bool {
-    let Some((mut lead, rest)) = Lead::read(previous, text) else {
+fn code_follows(before: &str, text: &str) -> bool {
+    let Some((mut lead, rest)) = Lead::read(before, text) else {
         return false;
     };
-    let is_part = |c: char| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '/' | '_' | GAP);
-    let (run, after) = rest.split_at(rest.find(|c| !is_part(c)).unwrap_or(rest.len()));
-    let run = run.replace(GAP, "");
+    let (run, after) = rest.split_at(number_len(rest));
+    let run = if run.contains(GAP) {
+        Cow::Owned(run.replace(GAP, ""))
+    } else {
+        Cow::Borrowed(run)
+    };
     let (mut groups, joint, mut tail) = digit_groups(&run);
 
     // The word after the number, if only spaces and hyphens are in between.
@@ -944,6 +1127,9 @@ fn code_follows(previous: &str, text: &str) -> bool {
     digits >= 6 && !lead.new_clause && !round
 }
 
+/// The dashes that are not hyphens.
+const DASHES: [char; 4] = ['\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}'];
+
 /// What the rules are matched against.
 struct Views {
     text: String,
@@ -951,25 +1137,40 @@ struct Views {
     /// token of them. Real hyphens (U+2010, U+2011) are not among these, because tokens do
     /// contain hyphens.
     undashed: Option<String>,
+    /// The [`loosened_rules`] that match `text`. Without it, any rule may match.
+    loosened: Option<SetMatches>,
 }
 
 impl Views {
     fn of(text: &str) -> Self {
-        let is_dash = |c| matches!(c, '\u{2012}'..='\u{2015}');
+        let undashed = DASHES
+            .iter()
+            .any(|&dash| text.contains(dash))
+            .then(|| view(&text.replace(DASHES, " ")));
+        let text = view(text);
+        let loosened = (!NON_ASCII_CASES.iter().any(|&c| text.contains(c)))
+            .then(|| loosened_rules().matches(&text));
         Self {
-            text: view(text),
-            undashed: text
-                .contains(is_dash)
-                .then(|| view(&text.replace(is_dash, " "))),
+            text,
+            undashed,
+            loosened,
         }
     }
 
-    fn matches(&self, rule: &CompiledRule) -> bool {
-        let input = match &self.undashed {
-            Some(undashed) if rule.label == OPAQUE_TOKEN => undashed,
-            _ => &self.text,
-        };
-        rule_matches(rule, input)
+    /// Whether the rules match both alike.
+    fn same_texts(&self, other: &Self) -> bool {
+        self.text == other.text && self.undashed == other.undashed
+    }
+
+    /// Whether `rule` matches, which is at `index` in [`compiled_rules`].
+    fn matches(&self, index: usize, rule: &CompiledRule) -> bool {
+        if rule.label == OPAQUE_TOKEN {
+            return has_opaque_token(rule, self.undashed.as_ref().unwrap_or(&self.text));
+        }
+        self.loosened
+            .as_ref()
+            .is_none_or(|loosened| loosened.matched(index))
+            && rule.regex_for(&self.text).is_match(&self.text)
     }
 }
 
@@ -989,10 +1190,16 @@ pub fn scan(text: &str) -> ScanResult {
     if !text.is_empty() {
         let mut views = vec![Views::of(text)];
         if let Some((shown, strings)) = without_escape_sequences(text) {
-            views.extend([Views::of(&shown), Views::of(&strings)]);
+            let shown = Views::of(&shown);
+            if !shown.same_texts(&views[0]) {
+                views.push(shown);
+            }
+            if !strings.is_empty() {
+                views.push(Views::of(&strings));
+            }
         }
-        for rule in compiled_rules() {
-            if views.iter().any(|view| view.matches(rule)) {
+        for (index, rule) in compiled_rules().iter().enumerate() {
+            if views.iter().any(|view| view.matches(index, rule)) {
                 labels.push(rule.label);
                 severity = severity.max(rule.severity);
             }
@@ -1210,6 +1417,49 @@ mod tests {
                     .expect("rule");
                 assert!(rule.gapped.is_match(&view(&text)), "{label}: {text:?}");
                 assert!(scan(&text).labels.contains(&label), "{label}: {text:?}");
+            }
+        }
+    }
+
+    /// The loosened patterns, and the runs that opaque tokens are looked for in, never miss
+    /// what a rule matches in the whole view, whatever is next to it.
+    #[test]
+    fn no_shortcut_misses_a_match() {
+        let (token, hex) = ("aB3".repeat(14), "42".repeat(32));
+        let secrets = [
+            "otp",
+            "backup code",
+            "\u{17f}eed phra\u{17f}e",
+            "\u{17f}\u{17f}h-rsa AAAAB3NzaC1yc2EAAAADAQAB",
+            "s\u{212a}-abcdefghijkl",
+            "sk-abcdefghijk\u{212a}",
+            "sk-abcdefghijk-",
+            "xoxb-123456789-",
+            "://a:b@",
+            "pin=ж",
+            &token,
+            &format!("+{}=", &token[3..]),
+            &format!("{}\u{1}{}", &token[..20], &token[20..]),
+            &hex,
+        ];
+        let neighbours = [
+            "", " ", "a", "_", "-", "+", ".", "\u{1}", "ж", "ж ", "\u{17f}", "漢", "٣", "ः", "é+",
+            "💡", "‿",
+        ];
+        for secret in secrets {
+            for before in neighbours {
+                for after in neighbours {
+                    let views = Views::of(&format!("{before}{secret}{after}"));
+                    for (index, rule) in compiled_rules().iter().enumerate() {
+                        let expected =
+                            rule.regex_for(&views.text).find_iter(&views.text).any(|m| {
+                                rule.label != OPAQUE_TOKEN
+                                    || !is_benign_hex_identifier(&m.as_str().replace(GAP, ""))
+                            });
+                        let found = views.matches(index, rule);
+                        assert_eq!(found, expected, "{}: {:?}", rule.label, views.text);
+                    }
+                }
             }
         }
     }
@@ -1608,6 +1858,7 @@ mod tests {
             "ж ОТР 123456789",
             "ж ОТР 1234567890",
             "ОТР 1234 5678 9012 ж",
+            "ОТР 1234 5678 9012 3456 7890 ж",
             "ОТР код 123456789 ж",
             // A plain one is found whatever follows.
             "ОТР 123 456.7 ж",
