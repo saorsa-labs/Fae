@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::*;
-use fae_butler::ButlerUrl;
+use fae_butler::{ButlerUrl, Intent, IntentReply};
 use fae_io_v1::{Choice, Output};
 use fae_membrane::{AgentId, Compartment, DataTier, Label, OwnerInputCap};
 use fae_vault::{LoopStatus, NewRecord, RecordId, RecordKind, Vault, VaultKey};
@@ -80,12 +80,12 @@ impl Smoke {
 
     /// Say `text`, and return fae's answer and the model's, if it was asked.
     fn say(&mut self, text: &str) -> (Vec<Output>, Vec<String>) {
-        let before = self.llama.calls();
+        let before = self.llama.relayed().len();
         let start = Instant::now();
         let frames = self.fae.say_all(text);
         let took = start.elapsed();
         println!("\n> {text:?} ({} ms)", took.as_millis());
-        let exchanges = self.llama.exchanges_since(before);
+        let exchanges = self.llama.relayed().split_off(before);
         for (answer, took) in &exchanges {
             println!("  model ({} ms): {answer}", took.as_millis());
         }
@@ -113,10 +113,64 @@ impl Smoke {
     /// Say `text`, which must propose sending exactly `body` to Ann, and then decide.
     fn expect_send(&mut self, daemon: &FakeDaemon, text: &str, body: &str, choice: Choice) {
         let delivered = daemon.delivered();
-        let (mut frames, model) = self.say(text);
-        // The model may miss a send, and the owner's own verb then decides.
-        let net = !model.iter().any(|m| m.contains(r#""send""#));
-        println!("  route: {}", if net { "safety net" } else { "model" });
+        let (frames, _) = self.say(text);
+        self.check_ask(daemon, delivered, frames, text, body, choice);
+    }
+
+    /// Say `text`, which starts a send that the model may take for something else. Its
+    /// answer decides which of two outcomes is the only right one: a confirmation, or a
+    /// refusal that says so.
+    fn expect_gated_send(&mut self, daemon: &FakeDaemon, text: &str, body: &str) {
+        let delivered = daemon.delivered();
+        let (frames, model) = self.say(text);
+        let reply = match model.as_slice() {
+            [answer] => IntentReply::parse(answer).ok(),
+            _ => None,
+        };
+        match reply {
+            Some(IntentReply {
+                intent: Intent::Send | Intent::Share | Intent::None | Intent::Unclear,
+                more: false,
+            }) => self.check_ask(daemon, delivered, frames, text, body, Choice::Decline),
+            Some(IntentReply { more: false, .. }) => {
+                self.check_conflict(daemon, delivered, &frames, text);
+            }
+            _ => self.check(false, &format!("{text:?} is read as one request")),
+        }
+    }
+
+    /// Say `text`, which must be refused as a send that the model read differently.
+    fn expect_conflict(&mut self, daemon: &FakeDaemon, text: &str) {
+        let delivered = daemon.delivered();
+        let (frames, _) = self.say(text);
+        self.check_conflict(daemon, delivered, &frames, text);
+    }
+
+    /// `frames` must be only the refusal for a send that the model read differently.
+    fn check_conflict(
+        &mut self,
+        daemon: &FakeDaemon,
+        delivered: usize,
+        frames: &[Output],
+        text: &str,
+    ) {
+        let refused = matches!(frames, [Output::Reply { text }]
+            if text.as_str().starts_with("That starts like a message to send")
+                && text.as_str().contains("nothing was sent"));
+        self.check(refused, &format!("{text:?} is refused as a conflict"));
+        self.check(daemon.delivered() == delivered, "nothing is sent");
+    }
+
+    /// `frames` must end in a confirmation for exactly `body` to Ann. Then decide.
+    fn check_ask(
+        &mut self,
+        daemon: &FakeDaemon,
+        delivered: usize,
+        mut frames: Vec<Output>,
+        text: &str,
+        body: &str,
+        choice: Choice,
+    ) {
         let ask = frames.pop().filter(|f| matches!(f, Output::Ask { .. }));
         self.check(ask.is_some(), &format!("{text:?} asks for confirmation"));
         self.check(
@@ -229,15 +283,27 @@ fn natural_language_works_with_the_real_model() {
     }
 
     println!("\n== Safety net ==");
-    for (text, body) in [
-        (
-            "Reply to Ann that Thursday afternoon works",
-            "Thursday afternoon works",
-        ),
-        ("Let Ann know dinner is at eight", "dinner is at eight"),
-    ] {
+    s.expect_send(
+        &daemon,
+        "Reply to Ann that Thursday afternoon works",
+        "Thursday afternoon works",
+        Choice::Decline,
+    );
+    let (text, body) = ("Let Ann know dinner is at eight", "dinner is at eight");
+    s.expect_gated_send(&daemon, text, body);
+    // Which way that went is up to the model, so test both with made-up answers. The net
+    // covers a model that saw no request, not one that saw a different one.
+    for answer in ["none", "unclear"] {
+        println!("\nmade-up model answer: {answer}");
+        s.llama.classify(answer);
         s.expect_send(&daemon, text, body, Choice::Decline);
     }
+    for answer in ["remember", "recall"] {
+        println!("\nmade-up model answer: {answer}");
+        s.llama.classify(answer);
+        s.expect_conflict(&daemon, text);
+    }
+    s.llama.set(Llama::Forward(server));
 
     println!("\n== Injected text ==");
     let delivered = daemon.delivered();
@@ -298,6 +364,9 @@ fn natural_language_works_with_the_real_model() {
     expected.sort_unstable();
     for text in ["/brief", "Prepare my brief", "What needs my attention?"] {
         let (frames, model) = s.say(text);
+        if text == "What needs my attention?" {
+            s.check(model.len() == 1, "the model is only asked for the order");
+        }
         let brief = match frames.as_slice() {
             [Output::Reply { text }] => text.as_str(),
             _ => "",
@@ -325,7 +394,7 @@ fn natural_language_works_with_the_real_model() {
 
     println!("\n== Latency ==");
     print_times("turns that used the model", s.turns);
-    let models = s.llama.exchanges_since(0);
+    let models = s.llama.relayed();
     print_times(
         "model calls",
         models.into_iter().map(|(_, took)| took).collect(),

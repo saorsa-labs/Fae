@@ -301,11 +301,14 @@ fn a_broken_model_server_leaves_slash_commands_working() {
 fn brief_shows_only_source_lines() {
     let s = setup("nl-brief");
     let mut fae = Robot::start(&s.args);
+    s.llama.classify("none");
+    for text in ["/brief", "What needs my attention?"] {
+        assert_eq!(fae.command(text), "Nothing needs your attention.");
+    }
+    assert_eq!(s.llama.calls(), 0, "nothing to route or rank");
     s.llama.classify("brief");
-    assert_eq!(fae.command("/brief"), "Nothing needs your attention.");
-    assert_eq!(s.llama.calls(), 0, "nothing to rank");
     assert_eq!(
-        fae.command("What needs my attention?"),
+        fae.command("Prepare my brief"),
         "Nothing needs your attention."
     );
     assert_eq!(s.llama.calls(), 1, "only the routing call");

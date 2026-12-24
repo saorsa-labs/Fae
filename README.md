@@ -75,7 +75,7 @@ Commands starting with `/` are never interpreted by the model. `/brief` is the o
 | `What did I tell you about oolong?` | same as `/recall` |
 | `Text Ann that I'm running late` | a confirmation, then the same path as `/send` |
 | `Was fae-1-0123456789abcdef delivered?` | same as `/receipt`, without asking the model |
-| `What needs my attention?` | same as `/brief` |
+| `What needs my attention?` | same as `/brief`; if you typed it, the model is not asked what it means |
 
 How it stays safe:
 
@@ -84,7 +84,7 @@ How it stays safe:
 - **Quoted, pasted, forwarded, fenced, tagged and JSON text is masked** before the model classifies the rest. The turn is then tainted: a send is marked `[TAINTED]` in its confirmation, and a note is stored as `[untrusted]`.
 - **Sends need a dictated message** ("that…", "saying…", a colon, quotes, or "let Ann know…") and a recipient that is a name from `--pinned-keys` or a 64-hex agent id. Otherwise Fae asks. A message that is only partly quoted, or runs into pasted or other masked text, is refused; put all of it in quotes to send it.
 - **Input that [looks like it contains a credential](#credentials) is not shown to the model.**
-- **If your words start a send but the model reads something else, nothing is sent**, and Fae says so.
+- **If your words start a send but the model reads something else, nothing is sent**, and Fae says so. `Let Ann know dinner is at eight`, for example, can be taken for a note. If the model sees no request at all, your verb decides and you get the usual confirmation.
 - **A failed or malformed model answer does nothing.** Slash commands keep working.
 - **A brief shows Fae's own source lines.** To order them, the model is given your open loops and recent DMs, escaped and with secrets in DMs redacted, but not masked. It can only reorder the lines, and alerts are always shown.
 

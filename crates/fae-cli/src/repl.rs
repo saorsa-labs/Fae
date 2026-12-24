@@ -810,6 +810,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_brief_request_is_left_to_the_model() {
+        let ask = "What needs my attention?";
+        let model = Model::new("none");
+        let (out, _) = typed(&model, &[&format!("<<{ask}>>")]);
+        assert!(out.contains("did not find a request"), "{out}");
+        assert_eq!(model.seen(), [ask]);
+        let (out, _) = typed(&model, &[ask]);
+        assert!(!out.contains("did not find a request"), "{out}");
+        assert_eq!(model.seen().len(), 1);
+    }
+
+    #[test]
     fn a_marked_paste_is_one_text_however_slowly_it_arrives() {
         for arrives in [Together, Late] {
             let model = Model::new("send");

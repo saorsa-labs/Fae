@@ -552,9 +552,9 @@ impl FakeLlama {
         self.state.lock().unwrap().requests.len()
     }
 
-    /// Every relayed answer after the first `calls` calls, with how long it took.
-    pub fn exchanges_since(&self, calls: usize) -> Vec<(String, Duration)> {
-        self.state.lock().unwrap().relayed[calls..].to_vec()
+    /// Every answer relayed from a real server, with how long it took.
+    pub fn relayed(&self) -> Vec<(String, Duration)> {
+        self.state.lock().unwrap().relayed.clone()
     }
 
     /// Everything sent to the model after the first `calls` calls.

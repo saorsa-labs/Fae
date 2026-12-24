@@ -4,6 +4,7 @@
 //!
 //! 1. The pre-masker hides quoted, pasted, forwarded, fenced, tagged and JSON text.
 //! 2. A small local model classifies what is left as `{"intent","more"}`, nothing else.
+//!    Receipt questions and "What needs my attention?" are recognised without it.
 //! 3. The answer is reconciled with the verb at the start of the owner's own words.
 //! 4. Recipients, messages and facts are cut verbatim from the utterance.
 //!
@@ -191,6 +192,16 @@ impl Butler {
 
     /// Decide what one utterance asks for. Has no side effects beyond one model call.
     pub fn turn(&self, owner: &OwnerText, peers: &PeerBook) -> TurnVerdict {
+        self.decide(owner, peers, true)
+    }
+
+    /// Like [`Self::turn`], for text the owner may not have typed. The wording alone never
+    /// makes it a brief request; only the model can.
+    pub fn turn_pasted(&self, owner: &OwnerText, peers: &PeerBook) -> TurnVerdict {
+        self.decide(owner, peers, false)
+    }
+
+    fn decide(&self, owner: &OwnerText, peers: &PeerBook, typed: bool) -> TurnVerdict {
         let u = Utterance::premask(owner);
         if u.view().as_str().is_empty() {
             return TurnVerdict::NoRequest;
@@ -202,6 +213,10 @@ impl Butler {
             if let Some(logical_id) = spans::receipt_id(&u) {
                 return TurnVerdict::Plan(ButlerPlan::Receipt { logical_id });
             }
+        }
+        // The model tends to see no request in these words. A brief only reads.
+        if typed && cues::asks_for_brief(u.visible()) {
+            return TurnVerdict::Plan(ButlerPlan::Brief);
         }
         // Credentials stay out of the model's context. Saving one is local and
         // reversible, so the owner's own verb is enough for that. The scanner undoes
@@ -264,8 +279,9 @@ fn route(u: &Utterance<'_>, peers: &PeerBook, cue: Option<Cue>, reply: IntentRep
                 Err(reason) => TurnVerdict::Clarify(reason),
             }
         }
-        // The words start a send and the model read something else. Say that nothing was
-        // sent, instead of answering for the model's reading.
+        // The words start a send, but the model read a different request. The safety net is
+        // only for a model that saw no request, so refuse, and say that nothing was sent
+        // instead of answering for the model's reading.
         (_, Some(Cue::Send)) => TurnVerdict::Clarify(ClarifyReason::SendConflict),
         (Intent::None | Intent::Unclear, Some(Cue::Remember)) => {
             TurnVerdict::Clarify(ClarifyReason::Remember)

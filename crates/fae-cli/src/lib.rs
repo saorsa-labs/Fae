@@ -425,7 +425,7 @@ impl<T: X0xTransport> Session<T> {
         let Some(butler) = &self.butler else {
             return vec![supported_commands()];
         };
-        match butler.turn(&text, &self.peers.book) {
+        match butler.turn_pasted(&text, &self.peers.book) {
             TurnVerdict::Plan(ButlerPlan::Write(_)) => vec![reply_truncated(PASTED_WRITE)],
             verdict => self.handle_butler_verdict(Via::Typed, verdict),
         }
