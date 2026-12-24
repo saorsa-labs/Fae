@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{sanitize_audit_id, AuditLog, AuditRecord};
 use crate::error::GateError;
+use crate::replay::ReplayVerdict;
 
 /// Hard pre-parse cap for inbound peer envelopes (64 KiB).
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
@@ -160,7 +161,7 @@ fn is_valid_envelope_id(id: &str) -> bool {
 /// 4. `schema_version == 1`.
 /// 5. `envelope.sender_id == *transport_sender`.
 /// 6. Strict Ed25519 signature verification (`verify_strict`) against `PinnedKeys`.
-/// 7. Replay protection over `(sender_id, envelope_id)`.
+/// 7. Replay protection over `(sender_id, envelope_id)`, rejecting on any store error.
 pub fn gate_envelope(
     raw: &[u8],
     transport_sender: &AgentId,
@@ -263,14 +264,19 @@ pub fn gate_envelope(
 
     // Replay check runs strictly AFTER signature verification so unauthenticated
     // forgeries cannot poison the seen-envelope table.
-    let is_fresh = audit.check_and_record_envelope_replay(&sender_hex, &env.envelope_id)?;
-    if !is_fresh {
+    let verdict = audit.check_and_record_envelope_replay(transport_sender, &env.envelope_id);
+    let rejection = match verdict {
+        Ok(ReplayVerdict::Fresh) => None,
+        Ok(ReplayVerdict::Replayed) => Some(("replayed_envelope", GateError::ReplayedEnvelope)),
+        Err(e) => Some(("replay_store_failed", e)),
+    };
+    if let Some((reason, err)) = rejection {
         let _ = audit.record(&AuditRecord::EnvelopeRejected {
             envelope_id: env.envelope_id,
             sender_hex,
-            reason: "replayed_envelope".to_owned(),
+            reason: reason.to_owned(),
         });
-        return Err(GateError::ReplayedEnvelope);
+        return Err(err);
     }
 
     audit.record(&AuditRecord::EnvelopeAccepted {

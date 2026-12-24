@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -52,24 +52,13 @@ impl LoopbackHttp {
         &self,
         req: &WireRequest,
         accept: &str,
-        deadline: Option<Instant>,
-        fallback_read_timeout: Duration,
+        deadline: Instant,
     ) -> Result<(u16, bool, Option<usize>, BufReader<TcpStream>), X0xError> {
         let mut stream = TcpStream::connect_timeout(&self.addr.socket_addr(), CONNECT_TIMEOUT)
             .map_err(|e| X0xError::PreSendIo(e.to_string()))?;
-        let write_timeout = match deadline {
-            Some(dl) => remaining_until(dl)?.min(IO_TIMEOUT),
-            None => IO_TIMEOUT,
-        };
+        let write_timeout = remaining_until(deadline)?.min(IO_TIMEOUT);
         stream
             .set_write_timeout(Some(write_timeout))
-            .map_err(|e| X0xError::PreSendIo(e.to_string()))?;
-        let read_timeout = match deadline {
-            Some(dl) => remaining_until(dl)?.min(fallback_read_timeout),
-            None => fallback_read_timeout,
-        };
-        stream
-            .set_read_timeout(Some(read_timeout))
             .map_err(|e| X0xError::PreSendIo(e.to_string()))?;
 
         let path = req.path_and_query();
@@ -125,10 +114,10 @@ impl X0xTransport for LoopbackHttp {
     fn call(&self, req: &WireRequest) -> Result<WireResponse, X0xError> {
         let deadline = Instant::now() + self.call_deadline;
         let (status, chunked, content_length, mut reader) =
-            self.connect_and_send(req, "application/json", Some(deadline), IO_TIMEOUT)?;
+            self.connect_and_send(req, "application/json", deadline)?;
 
         let body = if chunked {
-            read_chunked_bounded(&mut reader, MAX_HTTP_BODY_BYTES, Some(deadline))?
+            read_chunked_bounded(&mut reader, MAX_HTTP_BODY_BYTES, deadline)?
         } else if let Some(len) = content_length {
             if len > MAX_HTTP_BODY_BYTES {
                 return Err(X0xError::ResponseTooLarge {
@@ -145,12 +134,8 @@ impl X0xTransport for LoopbackHttp {
 
     fn stream(&self, req: &WireRequest) -> Result<Box<dyn BufRead + Send>, X0xError> {
         let head_deadline = Instant::now() + self.call_deadline;
-        let (status, chunked, _content_length, reader) = self.connect_and_send(
-            req,
-            "text/event-stream",
-            Some(head_deadline),
-            self.stream_read_timeout,
-        )?;
+        let (status, chunked, _content_length, reader) =
+            self.connect_and_send(req, "text/event-stream", head_deadline)?;
         if status != 200 {
             return Err(X0xError::HttpStatus { status });
         }
@@ -159,7 +144,10 @@ impl X0xTransport for LoopbackHttp {
             .set_read_timeout(Some(self.stream_read_timeout))
             .map_err(|e| X0xError::Io(e.to_string()))?;
         if chunked {
-            Ok(Box::new(BufReader::new(ChunkedReader::new(reader))))
+            Ok(Box::new(BufReader::new(ChunkedReader::new(
+                reader,
+                self.stream_read_timeout,
+            ))))
         } else {
             Ok(Box::new(reader))
         }
@@ -176,18 +164,24 @@ fn remaining_until(deadline: Instant) -> Result<Duration, X0xError> {
 
 /// Bound the next socket read by the time left until `deadline`. Not capped at
 /// `IO_TIMEOUT`: `x0xd` may stay silent for its full send budget before replying.
-fn apply_deadline(
-    reader: &BufReader<TcpStream>,
-    deadline: Option<Instant>,
-) -> Result<(), X0xError> {
-    if let Some(dl) = deadline {
-        let rem = remaining_until(dl)?;
-        reader
-            .get_ref()
-            .set_read_timeout(Some(rem))
-            .map_err(|e| X0xError::Io(e.to_string()))?;
+fn arm_deadline(reader: &BufReader<TcpStream>, deadline: Instant) -> std::io::Result<()> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "request deadline exceeded",
+        ));
+    }
+    // Buffered data needs no socket read, and configuring a socket the peer has already
+    // closed can fail on macOS.
+    if reader.buffer().is_empty() {
+        reader.get_ref().set_read_timeout(Some(rem))?;
     }
     Ok(())
+}
+
+fn apply_deadline(reader: &BufReader<TcpStream>, deadline: Instant) -> Result<(), X0xError> {
+    arm_deadline(reader, deadline).map_err(|e| X0xError::Io(e.to_string()))
 }
 
 fn read_exact_with_deadline(
@@ -198,7 +192,7 @@ fn read_exact_with_deadline(
     let mut buf = vec![0u8; len];
     let mut offset = 0usize;
     while offset < len {
-        apply_deadline(reader, Some(deadline))?;
+        apply_deadline(reader, deadline)?;
         let n = reader
             .read(&mut buf[offset..])
             .map_err(|e| X0xError::Io(e.to_string()))?;
@@ -218,7 +212,7 @@ fn read_to_end_bounded_with_deadline(
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        apply_deadline(reader, Some(deadline))?;
+        apply_deadline(reader, deadline)?;
         let n = reader
             .read(&mut chunk)
             .map_err(|e| X0xError::Io(e.to_string()))?;
@@ -235,11 +229,10 @@ fn read_to_end_bounded_with_deadline(
 
 fn read_response_head(
     reader: &mut BufReader<TcpStream>,
-    deadline: Option<Instant>,
+    deadline: Instant,
 ) -> Result<(u16, bool, Option<usize>), X0xError> {
-    apply_deadline(reader, deadline)?;
     let mut header_bytes = 0usize;
-    let status_line = read_crlf_line_bounded(reader, MAX_HEADER_BYTES)?;
+    let status_line = read_crlf_line_bounded(reader, MAX_HEADER_BYTES, deadline)?;
     header_bytes += status_line.len();
     let trimmed_status = status_line
         .strip_suffix("\r\n")
@@ -273,8 +266,7 @@ fn read_response_head(
         if header_bytes >= MAX_HEADER_BYTES {
             return Err(X0xError::MalformedHttp("headers too large"));
         }
-        apply_deadline(reader, deadline)?;
-        let line = read_crlf_line_bounded(reader, MAX_HEADER_BYTES - header_bytes)?;
+        let line = read_crlf_line_bounded(reader, MAX_HEADER_BYTES - header_bytes, deadline)?;
         header_bytes += line.len();
         let trimmed = line
             .strip_suffix("\r\n")
@@ -334,13 +326,52 @@ fn read_response_head(
     Ok((status, chunked, content_length))
 }
 
-fn read_crlf_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> Result<String, X0xError> {
+/// Read up to and including `\n`, appending to `out`, stopping once `out` exceeds `max`.
+///
+/// `before_fill` runs ahead of every refill, not just once per line, so a peer that
+/// drips single bytes cannot stretch one line past a deadline. Returns `false` if
+/// `before_fill` asked to stop.
+pub(crate) fn read_line_guarded<R: BufRead + ?Sized>(
+    reader: &mut R,
+    max: usize,
+    out: &mut Vec<u8>,
+    mut before_fill: impl FnMut(&R) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    loop {
+        if !before_fill(reader)? {
+            return Ok(false);
+        }
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(true);
+        }
+        let room = (max.saturating_add(1) - out.len()).min(available.len());
+        let window = &available[..room];
+        let newline = window.iter().position(|&b| b == b'\n');
+        let used = newline.map_or(room, |i| i + 1);
+        out.extend_from_slice(&window[..used]);
+        reader.consume(used);
+        if newline.is_some() || out.len() > max {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_crlf_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max: usize,
+    deadline: Instant,
+) -> Result<String, X0xError> {
     let mut raw = Vec::new();
-    let mut limited = reader.take(max.saturating_add(1) as u64);
-    let n = limited
-        .read_until(b'\n', &mut raw)
-        .map_err(|e| X0xError::Io(e.to_string()))?;
-    if n == 0 {
+    read_line_guarded(reader, max, &mut raw, |r| {
+        arm_deadline(r, deadline).map(|()| true)
+    })
+    .map_err(|e| X0xError::Io(e.to_string()))?;
+    if raw.is_empty() {
         return Err(X0xError::MalformedHttp("unexpected EOF in header"));
     }
     if raw.len() > max {
@@ -362,19 +393,17 @@ fn parse_chunk_size_line(line: &str) -> Result<usize, X0xError> {
     usize::from_str_radix(size_hex, 16).map_err(|_| X0xError::MalformedHttp("invalid chunk size"))
 }
 
-/// Drain trailers up to the final empty line, running `before_line` ahead of each
-/// read so callers with a deadline can enforce it per line.
-fn drain_chunk_trailers<R: BufRead>(
-    reader: &mut R,
-    before_line: impl Fn(&R) -> Result<(), X0xError>,
+/// Drain trailers up to the final empty line.
+fn drain_chunk_trailers(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
 ) -> Result<(), X0xError> {
     let mut trailer_bytes = 0usize;
     loop {
         if trailer_bytes >= MAX_TRAILER_BYTES {
             return Err(X0xError::MalformedHttp("chunk trailers too large"));
         }
-        before_line(reader)?;
-        let line = read_crlf_line_bounded(reader, MAX_TRAILER_BYTES - trailer_bytes)?;
+        let line = read_crlf_line_bounded(reader, MAX_TRAILER_BYTES - trailer_bytes, deadline)?;
         trailer_bytes += line.len();
         let trimmed = line
             .strip_suffix("\r\n")
@@ -388,15 +417,14 @@ fn drain_chunk_trailers<R: BufRead>(
 fn read_chunked_bounded(
     reader: &mut BufReader<TcpStream>,
     max: usize,
-    deadline: Option<Instant>,
+    deadline: Instant,
 ) -> Result<Vec<u8>, X0xError> {
     let mut out = Vec::new();
     loop {
-        apply_deadline(reader, deadline)?;
-        let size_line = read_crlf_line_bounded(reader, 128)?;
+        let size_line = read_crlf_line_bounded(reader, 128, deadline)?;
         let size = parse_chunk_size_line(&size_line)?;
         if size == 0 {
-            drain_chunk_trailers(reader, |r| apply_deadline(r, deadline))?;
+            drain_chunk_trailers(reader, deadline)?;
             break;
         }
         if out.len().saturating_add(size) > max {
@@ -435,79 +463,89 @@ fn read_chunked_bounded(
 }
 
 /// Streaming bounded chunked transfer decoder for SSE endpoints.
-struct ChunkedReader<R> {
-    inner: R,
+///
+/// Each `read` call gets `read_timeout` in total. Framing yields no data to the caller,
+/// so without that bound a peer dripping chunk headers could stall one call forever.
+struct ChunkedReader {
+    inner: BufReader<TcpStream>,
+    read_timeout: Duration,
     remaining_in_chunk: usize,
+    /// The CRLF that ends the current chunk has not been consumed yet.
+    crlf_pending: bool,
+    /// Partial framing line, kept so a timeout does not lose stream position.
+    line: Vec<u8>,
     done: bool,
 }
 
-impl<R> ChunkedReader<R> {
-    fn new(inner: R) -> Self {
+impl ChunkedReader {
+    fn new(inner: BufReader<TcpStream>, read_timeout: Duration) -> Self {
         Self {
             inner,
+            read_timeout,
             remaining_in_chunk: 0,
+            crlf_pending: false,
+            line: Vec::new(),
             done: false,
         }
     }
+
+    /// Read one framing line, resuming any partial one.
+    fn read_framing_line(&mut self, deadline: Instant) -> std::io::Result<String> {
+        const MAX: usize = 128;
+        read_line_guarded(&mut self.inner, MAX, &mut self.line, |r| {
+            arm_deadline(r, deadline).map(|()| true)
+        })?;
+        let raw = std::mem::take(&mut self.line);
+        if raw.last() != Some(&b'\n') {
+            return Err(if raw.len() > MAX {
+                invalid_data("chunk line too long")
+            } else {
+                std::io::Error::new(ErrorKind::UnexpectedEof, "unexpected EOF in chunk header")
+            });
+        }
+        String::from_utf8(raw).map_err(|_| invalid_data("non-utf8 chunk line"))
+    }
 }
 
-fn read_crlf_line_io<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<String> {
-    let mut raw = Vec::new();
-    let mut limited = reader.take(max.saturating_add(1) as u64);
-    let n = limited.read_until(b'\n', &mut raw)?;
-    if n == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "unexpected EOF in chunk header",
-        ));
-    }
-    if raw.len() > max {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "chunk line too long",
-        ));
-    }
-    String::from_utf8(raw)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 chunk line"))
+fn invalid_data(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(ErrorKind::InvalidData, msg.into())
 }
 
-impl<R: BufRead> Read for ChunkedReader<R> {
+impl Read for ChunkedReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.done || buf.is_empty() {
             return Ok(0);
         }
+        let deadline = Instant::now() + self.read_timeout;
         while self.remaining_in_chunk == 0 {
-            let size_line = read_crlf_line_io(&mut self.inner, 128)?;
-            let size = parse_chunk_size_line(&size_line)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            if self.crlf_pending {
+                if self.read_framing_line(deadline)? != "\r\n" {
+                    return Err(invalid_data("missing CRLF after chunk data"));
+                }
+                self.crlf_pending = false;
+            }
+            let size_line = self.read_framing_line(deadline)?;
+            let size =
+                parse_chunk_size_line(&size_line).map_err(|e| invalid_data(e.to_string()))?;
             if size == 0 {
-                drain_chunk_trailers(&mut self.inner, |_| Ok(())).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                })?;
                 self.done = true;
+                drain_chunk_trailers(&mut self.inner, deadline)
+                    .map_err(|e| invalid_data(e.to_string()))?;
                 return Ok(0);
             }
             self.remaining_in_chunk = size;
         }
         let to_read = buf.len().min(self.remaining_in_chunk);
+        arm_deadline(&self.inner, deadline)?;
         let n = self.inner.read(&mut buf[..to_read])?;
         if n == 0 {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
+                ErrorKind::UnexpectedEof,
                 "unexpected EOF inside chunk",
             ));
         }
         self.remaining_in_chunk -= n;
-        if self.remaining_in_chunk == 0 {
-            let mut crlf = [0u8; 2];
-            self.inner.read_exact(&mut crlf)?;
-            if crlf != *b"\r\n" {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "missing CRLF after chunk data",
-                ));
-            }
-        }
+        self.crlf_pending = self.remaining_in_chunk == 0;
         Ok(n)
     }
 }

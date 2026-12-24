@@ -5,6 +5,7 @@ members = [
     "crates/fae-gate",
     "crates/fae-x0x",
     "crates/fae-io-v1",
+    "crates/fae-vault",
     "crates/fae-cli",
 ]
 
@@ -18,9 +19,13 @@ repository = "https://github.com/saorsa-labs/x0x-Fae"
 
 [workspace.dependencies]
 base64 = "0.22"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 getrandom = "0.3"
 proptest = { version = "1.6", default-features = false, features = ["std"] }
+# 2.6 is the newest line that supports the workspace MSRV (3.x and 4.x need 1.89+).
+# Never enable its optional features: `python` pulls in the banned `pyo3`.
+redb = { version = "2.6", default-features = false }
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -34,6 +39,7 @@ fae-membrane = { path = "crates/fae-membrane" }
 fae-gate = { path = "crates/fae-gate" }
 fae-x0x = { path = "crates/fae-x0x" }
 fae-io-v1 = { path = "crates/fae-io-v1" }
+fae-vault = { path = "crates/fae-vault" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

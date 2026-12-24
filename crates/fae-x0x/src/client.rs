@@ -1,4 +1,4 @@
-use std::io::{BufRead, ErrorKind, Read};
+use std::io::{BufRead, ErrorKind};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -9,6 +9,7 @@ use fae_gate::{
 use fae_membrane::{AgentId, UntrustedText};
 use serde::{Deserialize, Serialize};
 
+use crate::http::read_line_guarded;
 use crate::types::{WireRequest, X0xError, X0xTransport, MAX_SSE_LINE_BYTES};
 
 /// Maximum accumulated bytes across multi-line `data:` lines of one SSE event.
@@ -204,8 +205,9 @@ impl DmStream {
         self.collect_bounded(1000, Duration::from_secs(5))
     }
 
-    /// Read lines until a frame completes. `deadline` is checked before every line
-    /// so keepalive comments or never-terminated frames cannot outlast it.
+    /// Read lines until a frame completes. `deadline` is checked before every refill
+    /// so keepalive comments, never-terminated frames, or dripped bytes cannot outlast
+    /// it.
     fn read_next_event(
         &mut self,
         stop_on_live: bool,
@@ -221,7 +223,7 @@ impl DmStream {
                     return Ok(None);
                 }
             }
-            match read_bounded_sse_line(&mut self.reader, MAX_SSE_LINE_BYTES)? {
+            match read_bounded_sse_line(&mut self.reader, MAX_SSE_LINE_BYTES, deadline)? {
                 SseLineRead::Line(line) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
@@ -331,20 +333,24 @@ fn decode_sse_frame(event_name: Option<String>, data: &str, has_data: bool) -> S
     })
 }
 
+/// Read one SSE line. `deadline` is checked before every refill; the wait inside one
+/// refill is bounded by the transport's stream read timeout.
 fn read_bounded_sse_line<R: BufRead + ?Sized>(
     reader: &mut R,
     max_bytes: usize,
+    deadline: Option<Instant>,
 ) -> Result<SseLineRead, X0xError> {
     let mut raw = Vec::new();
-    let mut limited = reader.take(max_bytes.saturating_add(1) as u64);
-    let n = match limited.read_until(b'\n', &mut raw) {
-        Ok(n) => n,
+    let in_time = |_: &R| Ok(deadline.is_none_or(|end| Instant::now() < end));
+    match read_line_guarded(reader, max_bytes, &mut raw, in_time) {
+        Ok(true) => {}
+        Ok(false) => return Ok(SseLineRead::Timeout),
         Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
             return Ok(SseLineRead::Timeout);
         }
         Err(e) => return Err(X0xError::Io(e.to_string())),
-    };
-    if n == 0 {
+    }
+    if raw.is_empty() {
         return Ok(SseLineRead::Eof);
     }
     if raw.len() > max_bytes {
@@ -516,7 +522,7 @@ impl<T: X0xTransport> X0xClient<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufReader;
+    use std::io::{BufReader, Read};
     use std::sync::mpsc;
     use std::thread;
 

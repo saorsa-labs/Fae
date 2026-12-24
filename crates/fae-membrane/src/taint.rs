@@ -107,7 +107,8 @@ fn is_dangerous_display_char(c: char) -> bool {
 /// Intentionally does NOT implement `Deref`, `Display`, `AsRef<str>`,
 /// `Into<String>`, `Serialize`, or any raw `&str` accessor, so untrusted text
 /// cannot silently enter prompt instructions, format strings, or outbound JSON
-/// payloads.
+/// payloads. The one raw accessor, [`Self::as_tainted_bytes_for_encrypted_vault`],
+/// yields bytes for encrypted persistence only.
 ///
 /// ```compile_fail
 /// use fae_membrane::UntrustedText;
@@ -183,6 +184,15 @@ impl UntrustedText {
                 out
             }
         }
+    }
+
+    /// Borrow the raw UTF-8 bytes strictly for authenticated encrypted persistence.
+    ///
+    /// This is the only raw accessor. The caller MUST persist the taint alongside
+    /// the ciphertext and rebuild the text with [`Self::from_external`] on load.
+    /// Never use it for display, prompts, or outbound payloads.
+    pub fn as_tainted_bytes_for_encrypted_vault(&self) -> &[u8] {
+        self.inner.as_bytes()
     }
 
     /// Escape control, ANSI, invisible format, and bidi characters for terminal display.

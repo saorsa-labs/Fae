@@ -569,6 +569,121 @@ mod tests {
         let _ = handle.join();
     }
 
+    /// Serve `head` at once, then `drip` repeated one byte every 20 ms for up to 5 s.
+    fn serve_dripping(
+        head: &'static [u8],
+        drip: &'static [u8],
+    ) -> (LoopbackHttp, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(head);
+                for byte in drip.iter().cycle().take(250) {
+                    if sock.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let http = LoopbackHttp::new(
+            LoopbackAddr::parse(&addr.to_string()).expect("loopback"),
+            None,
+        );
+        (http, handle)
+    }
+
+    #[test]
+    fn call_deadline_is_enforced_within_every_kind_of_dripped_line() {
+        for (what, head, drip) in [
+            ("status line", &b"HTTP/1.1 200 "[..], &b"O"[..]),
+            ("header", b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"),
+            (
+                "chunk size",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;",
+                b"x",
+            ),
+            (
+                "trailer",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ",
+                b"a",
+            ),
+            (
+                "body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n",
+                b"a",
+            ),
+        ] {
+            let (http, handle) = serve_dripping(head, drip);
+            let http = http.with_call_deadline(Duration::from_millis(300));
+            let start = std::time::Instant::now();
+            let res = X0xClient::new(http).health();
+            let elapsed = start.elapsed();
+            assert!(matches!(res, Err(X0xError::Io(_))), "{what}: {res:?}");
+            assert!(elapsed >= Duration::from_millis(250), "{what}: {elapsed:?}");
+            assert!(elapsed < Duration::from_secs(2), "{what}: {elapsed:?}");
+            let _ = handle.join();
+        }
+    }
+
+    #[test]
+    fn sse_drain_deadline_holds_against_dripped_lines_and_chunk_framing() {
+        for (what, head, drip) in [
+            (
+                "plain line",
+                &b"HTTP/1.1 200 OK\r\n\r\ndata: "[..],
+                &b"a"[..],
+            ),
+            (
+                "chunked line",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"1\r\na\r\n",
+            ),
+            (
+                "chunk header",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;",
+                b"x",
+            ),
+        ] {
+            let (http, handle) = serve_dripping(head, drip);
+            let client = X0xClient::new(http.with_stream_read_timeout(Duration::from_millis(300)));
+            let mut stream = client.dm_events().expect("stream");
+            let start = std::time::Instant::now();
+            let msgs = stream
+                .collect_bounded(10, Duration::from_millis(300))
+                .expect("deadline ends the drain cleanly");
+            assert!(msgs.is_empty());
+            let elapsed = start.elapsed();
+            assert!(elapsed < Duration::from_secs(2), "{what}: {elapsed:?}");
+            drop(stream);
+            let _ = handle.join();
+        }
+    }
+
+    #[test]
+    fn chunked_sse_events_split_across_chunks_are_reassembled() {
+        let peer_hex = agent(3).to_hex();
+        let payload = BASE64_STANDARD.encode(b"in pieces");
+        let event = format!(
+            "event: direct_message\ndata: {{\"sender\":\"{peer_hex}\",\"payload\":\"{payload}\",\"verified\":true}}\n\nevent: live\ndata: {{}}\n\n"
+        );
+        let mut resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned();
+        for piece in event.as_bytes().chunks(7) {
+            let piece = std::str::from_utf8(piece).expect("ascii");
+            resp.push_str(&format!("{:x}\r\n{piece}\r\n", piece.len()));
+        }
+        resp.push_str("0\r\n\r\n");
+        let (http, handle) = serve_raw_once(Box::leak(resp.into_boxed_str()).as_bytes());
+        let mut stream = X0xClient::new(http).dm_events().expect("stream");
+        let msgs = stream.collect_all().expect("drain");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body.to_escaped_display(), "in pieces");
+        let _ = handle.join();
+    }
+
     #[test]
     fn sse_bounded_drain_returns_partial_results_on_endless_stream_timeout() {
         let peer = agent(3);

@@ -15,9 +15,11 @@ path = "src/main.rs"
 fae-gate.workspace = true
 fae-io-v1.workspace = true
 fae-membrane.workspace = true
+fae-vault.workspace = true
 fae-x0x.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 serde_json.workspace = true
 
 [lints]
