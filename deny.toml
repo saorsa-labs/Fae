@@ -39,6 +39,7 @@ deny = [
     { crate = "espeak-ng-sys", reason = "text-only PR 1; no TTS native bindings" },
     { crate = "hf-hub", reason = "text-only PR 1; no HuggingFace model downloads" },
     { crate = "pyo3", reason = "pure Rust workspace; no Python runtime" },
+    { crate = "pyo3-build-config", reason = "pure Rust workspace; no Python runtime" },
     { crate = "rquickjs", reason = "pure Rust workspace; no JS runtime" },
     { crate = "webkit2gtk", reason = "UI-free PR 1; no WebView" },
     { crate = "wry", reason = "UI-free PR 1; no WebView" },

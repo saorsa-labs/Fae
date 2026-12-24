@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-use crate::audit::{AuditLog, AuditRecord, MutationReceipt, Outcome, PreImage};
+use crate::audit::{
+    AuditLog, AuditRecord, IntentState, LocalWriteOp, MutationReceipt, Outcome, PreImage,
+};
 use crate::clock::{Clock, ClockReading};
 use crate::error::GateError;
 use crate::matrix::{authorise_matrix, Effect, Origin, Taint, Verdict};
@@ -85,6 +87,12 @@ impl Action {
     fn pre_image(&self) -> PreImage {
         match self {
             Self::SendDm { .. } => PreImage::ExternalNoPriorState,
+        }
+    }
+
+    fn recipient(&self) -> Option<AgentId> {
+        match self {
+            Self::SendDm { to, .. } => Some(*to),
         }
     }
 
@@ -375,6 +383,15 @@ impl AuthorisedAction {
     /// SHA-256 digest of the `ActionCapsule` that authorised this action.
     pub fn capsule_digest(&self) -> [u8; 32] {
         self.capsule_digest
+    }
+
+    /// State of this action's audited intent before settlement.
+    pub fn intent_state(&self) -> IntentState {
+        IntentState {
+            capsule_digest_hex: encode_hex(&self.capsule_digest),
+            recipient: self.action.recipient(),
+            outcome: Outcome::Unknown,
+        }
     }
 
     /// Atomically claim single-use execution authority.
@@ -699,6 +716,7 @@ impl Gate {
             capsule_digest_hex: digest_hex,
             pre_image,
             wall_ms: now.wall_ms,
+            recipient: capsule.action.recipient(),
         })?;
 
         // 7. Mint single-use AuthorisedAction.
@@ -740,5 +758,79 @@ impl Gate {
             intent_wall_ms: action.intent_wall_ms,
             settled_wall_ms: now.wall_ms,
         })
+    }
+
+    /// Refine a send of unknown outcome to `Committed`, given a delivery receipt for
+    /// `logical_id` from `delivered_to`.
+    ///
+    /// The caller must have checked that the receipt itself reports delivery. Returns
+    /// `false`, recording nothing, if the outcome is already terminal or the receipt
+    /// names a different recipient. There is deliberately no way to refine to
+    /// `Failed`: `x0xd` receipts expire, so a missing one proves nothing.
+    pub fn confirm_delivered(
+        &self,
+        logical_id: &str,
+        state: &mut IntentState,
+        delivered_to: &AgentId,
+    ) -> Result<bool, GateError> {
+        // Intents logged before recipients were recorded can only match on
+        // `logical_id`, which is random and used for a single recipient.
+        let recipient_matches = state.recipient.is_none_or(|to| to == *delivered_to);
+        if state.outcome != Outcome::Unknown || !recipient_matches {
+            return Ok(false);
+        }
+        self.audit.record(&AuditRecord::Settlement {
+            logical_id: logical_id.to_owned(),
+            capsule_digest_hex: state.capsule_digest_hex.clone(),
+            outcome: Outcome::Committed,
+            wall_ms: self.clock.now().wall_ms,
+        })?;
+        state.settle(Outcome::Committed);
+        Ok(true)
+    }
+
+    /// Authorise and audit a reversible local write around `write`, which receives
+    /// the current wall-clock time in milliseconds.
+    ///
+    /// Local writes are `Effect::Draft`: peers are denied and no capsule is needed.
+    /// `write` does not run unless the attempt was audited first. The audit holds
+    /// only the operation and `record_id`, never content.
+    pub fn local_write<E>(
+        &self,
+        origin: &Origin,
+        taint: Taint,
+        op: LocalWriteOp,
+        record_id: &str,
+        write: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<Result<(), E>, GateError> {
+        self.authorise_local(origin, Effect::Draft, taint)?;
+        let wall_ms = self.clock.now().wall_ms;
+        self.audit.record(&AuditRecord::LocalWriteStarted {
+            op,
+            record_id: record_id.to_owned(),
+            wall_ms,
+        })?;
+        let result = write(wall_ms);
+        self.audit.record(&AuditRecord::LocalWriteSettled {
+            op,
+            record_id: record_id.to_owned(),
+            ok: result.is_ok(),
+            wall_ms: self.clock.now().wall_ms,
+        })?;
+        Ok(result)
+    }
+
+    /// Check that `origin` may perform `effect` without a capsule.
+    pub fn authorise_local(
+        &self,
+        origin: &Origin,
+        effect: Effect,
+        taint: Taint,
+    ) -> Result<(), GateError> {
+        match authorise_matrix(origin, effect, taint) {
+            Verdict::Allow => Ok(()),
+            Verdict::NeedsCapsule => Err(GateError::CapsuleRequired),
+            Verdict::Deny(reason) => Err(GateError::MatrixDenied(reason)),
+        }
     }
 }

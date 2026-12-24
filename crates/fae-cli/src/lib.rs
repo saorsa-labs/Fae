@@ -8,20 +8,26 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod runtime;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use fae_gate::{Action, Gate, Origin, Outcome, PendingId, Taint};
+use fae_gate::{
+    Action, Effect, Gate, GateError, IntentState, LocalWriteOp, Origin, Outcome, PendingId,
+    Reconciliation, TailRepair, Taint,
+};
 use fae_io_v1::{
     encode_output_line, parse_input_line, read_bounded_line, AskId, BoundedText, Choice, Input,
     Output, Sha256Hex, State, Via, MAX_LINE_BYTES, PROTOCOL_VERSION,
 };
 use fae_membrane::{
-    escape_for_display, AgentId, Compartment, DataTier, Label, OwnerInputCap, Recipient,
-    RecipientSet,
+    escape_for_display, should_block_remote_egress, AgentId, Compartment, DataTier, Label,
+    MembraneError, OwnerInputCap, Recipient, RecipientSet,
 };
+use fae_vault::{LoadedText, NewRecord, Record, RecordId, RecordKind, Vault};
 use fae_x0x::{LoopbackAddr, SendOutcome, X0xClient, X0xTransport};
 
 /// Maximum stored direct messages replayed by one `/inbox` command.
@@ -29,6 +35,25 @@ const INBOX_LIMIT: usize = 100;
 
 /// Wall-clock budget for one `/inbox` drain.
 const INBOX_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Compartment used by `/remember` and `/recall`.
+pub const NOTES_COMPARTMENT: &str = "notes";
+
+/// Most records shown by one `/recall`.
+const RECALL_LIMIT: usize = 10;
+
+/// Most characters shown per recalled record, so one long note cannot crowd out the
+/// rest of a 4096-byte reply.
+const RECALL_PREVIEW_CHARS: usize = 300;
+
+/// Most unresolved sends listed individually at startup.
+const STARTUP_UNKNOWN_LIMIT: usize = 10;
+
+/// Command summary shown to the owner.
+pub const COMMANDS: &str = "/status, /inbox, /send <64-hex-agent-id> <text>, /receipt <logical_id> [<64-hex-agent-id>], /remember <text>, /recall <query>";
+
+const NO_VAULT: &str =
+    "No vault configured. Start fae with --vault PATH and --vault-key-file PATH.";
 
 /// Selected backend transport for `fae`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +70,16 @@ pub struct CliConfig {
     pub api: LoopbackAddr,
     pub token_file: Option<PathBuf>,
     pub audit_path: Option<PathBuf>,
+    pub vault: Option<VaultConfig>,
+}
+
+/// Location of the encrypted vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultConfig {
+    pub path: PathBuf,
+    pub key_file: PathBuf,
+    /// Create the vault, and its key file, if they do not exist yet.
+    pub init: bool,
 }
 
 /// Parse command-line arguments (excluding `argv[0]`).
@@ -55,6 +90,10 @@ pub struct CliConfig {
 ///
 /// The live `x0x` transport also requires `--audit <PATH>`: irreversible sends
 /// must leave a durable Intent/Settlement trail. Only `mock` may audit in memory.
+///
+/// `--vault` and `--vault-key-file` are optional but must be given together. A missing
+/// vault is an error unless `--init-vault` is given, because silently starting a new one
+/// would also discard replay history.
 pub fn parse_args<I, S>(args: I, stdin_is_terminal: bool) -> Result<CliConfig, String>
 where
     I: IntoIterator<Item = S>,
@@ -66,6 +105,9 @@ where
         .map_err(|e| format!("internal default loopback error: {e}"))?;
     let mut token_file = None;
     let mut audit_path = None;
+    let mut vault_path = None;
+    let mut vault_key_file = None;
+    let mut init_vault = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -104,6 +146,19 @@ where
                     .ok_or_else(|| "missing value for --audit".to_owned())?;
                 audit_path = Some(PathBuf::from(val.as_ref()));
             }
+            "--vault" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --vault".to_owned())?;
+                vault_path = Some(PathBuf::from(val.as_ref()));
+            }
+            "--vault-key-file" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --vault-key-file".to_owned())?;
+                vault_key_file = Some(PathBuf::from(val.as_ref()));
+            }
+            "--init-vault" => init_vault = true,
             "--help" | "-h" => {
                 return Err(usage_text().to_owned());
             }
@@ -136,27 +191,47 @@ where
         );
     }
 
+    let vault = match (vault_path, vault_key_file) {
+        (Some(path), Some(key_file)) => Some(VaultConfig {
+            path,
+            key_file,
+            init: init_vault,
+        }),
+        (None, None) if init_vault => {
+            return Err("--init-vault requires --vault and --vault-key-file".to_owned());
+        }
+        (None, None) => None,
+        _ => return Err("--vault and --vault-key-file must be given together".to_owned()),
+    };
+
     Ok(CliConfig {
         jsonl,
         transport,
         api,
         token_file,
         audit_path,
+        vault,
     })
 }
 
 pub fn usage_text() -> &'static str {
-    "Usage: fae [--jsonl] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH]\n\
+    "Usage: fae [--jsonl] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]]\n\
      --audit is required for the live x0x transport (the default on a terminal).\n\
-     --transport is required with --jsonl or when stdin is not a terminal."
+     --transport is required with --jsonl or when stdin is not a terminal.\n\
+     --init-vault creates the vault and its key file if they do not exist yet."
 }
 
-/// Text-only session coordinating `fae-io-v1`, `fae-gate`, `fae-membrane`, and `fae-x0x`.
+/// Text-only session coordinating `fae-io-v1`, `fae-gate`, `fae-membrane`, `fae-vault`,
+/// and `fae-x0x`.
 pub struct Session<T: X0xTransport> {
     gate: Gate,
     client: X0xClient<T>,
     input_cap: OwnerInputCap,
     open_asks: BTreeMap<String, PendingId>,
+    vault: Option<Vault>,
+    /// Authorised sends by `logical_id`, from the audit log and from this session.
+    sends: BTreeMap<String, IntentState>,
+    tail: TailRepair,
     stopped: bool,
 }
 
@@ -169,8 +244,60 @@ impl<T: X0xTransport> Session<T> {
             client,
             input_cap,
             open_asks: BTreeMap::new(),
+            vault: None,
+            sends: BTreeMap::new(),
+            tail: TailRepair::None,
             stopped: false,
         }
+    }
+
+    /// Enable `/remember` and `/recall`.
+    pub fn with_vault(mut self, vault: Option<Vault>) -> Self {
+        self.vault = vault;
+        self
+    }
+
+    /// Carry over the sends of earlier runs, as reconciled from the audit log.
+    pub fn with_reconciliation(mut self, reconciliation: Reconciliation) -> Self {
+        self.sends = reconciliation.intents;
+        self.tail = reconciliation.tail;
+        self
+    }
+
+    /// Notices about earlier runs, to show before the first input.
+    pub fn startup_notices(&self) -> Vec<Output> {
+        let mut out = Vec::new();
+        if let TailRepair::Truncated { discarded_bytes } = self.tail {
+            out.push(reply_truncated(&format!(
+                "Startup: the audit log ended in an interrupted write; removed {discarded_bytes} trailing bytes."
+            )));
+        }
+        let unknown: Vec<_> = self
+            .sends
+            .iter()
+            .filter(|(_, state)| state.outcome() == Outcome::Unknown)
+            .collect();
+        if unknown.is_empty() {
+            return out;
+        }
+        let mut lines = vec![format!(
+            "Startup: {} earlier DM(s) have an unknown outcome and may have been delivered. Check with /receipt <logical_id> before sending again:",
+            unknown.len()
+        )];
+        for (logical_id, state) in unknown.iter().take(STARTUP_UNKNOWN_LIMIT) {
+            let to = state
+                .recipient()
+                .map_or_else(|| "unrecorded recipient".to_owned(), |id| id.to_hex());
+            lines.push(format!("{} to {to}", escape_for_display(logical_id)));
+        }
+        if unknown.len() > STARTUP_UNKNOWN_LIMIT {
+            lines.push(format!(
+                "and {} more",
+                unknown.len() - STARTUP_UNKNOWN_LIMIT
+            ));
+        }
+        out.push(reply_truncated(&lines.join("\n")));
+        out
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -272,16 +399,156 @@ impl<T: X0xTransport> Session<T> {
             out.push(reply_truncated(&msg));
         } else if let Some(rest) = trimmed.strip_prefix("/send ") {
             out.extend(self.handle_send_command(via, rest));
+        } else if let Some(rest) = command_args(trimmed, "/receipt") {
+            out.push(reply_truncated(&self.handle_receipt_command(via, rest)));
+        } else if let Some(rest) = command_args(trimmed, "/remember") {
+            out.push(reply_truncated(&self.handle_remember_command(via, rest)));
+        } else if let Some(rest) = command_args(trimmed, "/recall") {
+            out.push(reply_truncated(&self.handle_recall_command(via, rest)));
         } else {
-            out.push(reply_truncated(
-                "Fae PR 1 (text-only): supported commands are /status, /inbox, /send <64-hex-agent-id> <text>.",
-            ));
+            out.push(reply_truncated(&format!(
+                "Fae (text-only): supported commands are {COMMANDS}."
+            )));
         }
 
         out.push(Output::Status {
             state: State::Ready,
         });
         out
+    }
+
+    /// Store owner text locally. This is a reversible draft, so it needs the matrix but
+    /// no approval capsule.
+    fn handle_remember_command(&self, via: Via, text: &str) -> String {
+        if text.is_empty() {
+            return "Usage: /remember <text>".to_owned();
+        }
+        let Some(vault) = &self.vault else {
+            return NO_VAULT.to_owned();
+        };
+        let secret = should_block_remote_egress(text);
+        let tier = if secret {
+            DataTier::T0Secret
+        } else {
+            DataTier::T2Private
+        };
+        let (id, compartment) = match (RecordId::random(), notes_compartment()) {
+            (Ok(id), Ok(compartment)) => (id, compartment),
+            (Err(e), _) => return format!("Not remembered: {}", escaped(&e)),
+            (_, Err(e)) => return format!("Not remembered: {}", escaped(&e)),
+        };
+        let text = self.input_cap.admit(text.to_owned());
+        let written = self.gate.local_write(
+            &origin_of(via),
+            Taint::Clean,
+            LocalWriteOp::Remember,
+            &id.to_string(),
+            |now_ms| {
+                vault.insert_record(NewRecord {
+                    id,
+                    kind: RecordKind::Memory,
+                    label: Label { tier, compartment },
+                    text: text.into(),
+                    now_ms,
+                })
+            },
+        );
+        match written {
+            Ok(Ok(())) if secret => format!(
+                "Remembered as a secret (id {id}). It looks like a credential, so it is stored encrypted and will not appear in /recall."
+            ),
+            Ok(Ok(())) => format!("Remembered (id {id})."),
+            Ok(Err(e)) => format!("Not remembered: {}", escaped(&e)),
+            Err(e @ GateError::MatrixDenied(_)) => format!("Denied: {}", escaped(&e)),
+            Err(e) => format!(
+                "Audit error, so the note may not have been stored: {}",
+                escaped(&e)
+            ),
+        }
+    }
+
+    fn handle_recall_command(&self, via: Via, query: &str) -> String {
+        if query.is_empty() {
+            return "Usage: /recall <query>".to_owned();
+        }
+        let Some(vault) = &self.vault else {
+            return NO_VAULT.to_owned();
+        };
+        if let Err(e) = self
+            .gate
+            .authorise_local(&origin_of(via), Effect::Read, Taint::Clean)
+        {
+            return format!("Denied: {}", escaped(&e));
+        }
+        let compartment = match notes_compartment() {
+            Ok(c) => c,
+            Err(e) => return format!("Recall error: {}", escaped(&e)),
+        };
+        match vault.search(&compartment, query, RECALL_LIMIT) {
+            Ok(hits) if hits.is_empty() => "Nothing found.".to_owned(),
+            Ok(hits) => hits.iter().map(recall_line).collect::<Vec<_>>().join("\n"),
+            Err(e) => format!("Recall error: {}", escaped(&e)),
+        }
+    }
+
+    /// Look up a delivery receipt, and settle an unknown send if it proves delivery.
+    fn handle_receipt_command(&mut self, via: Via, args: &str) -> String {
+        const USAGE: &str = "Usage: /receipt <logical_id> [<64-hex-agent-id>]";
+        let mut parts = args.split_whitespace();
+        let (Some(logical_id), agent, None) = (parts.next(), parts.next(), parts.next()) else {
+            return USAGE.to_owned();
+        };
+        if let Err(e) = self
+            .gate
+            .authorise_local(&origin_of(via), Effect::Read, Taint::Clean)
+        {
+            return format!("Denied: {}", escaped(&e));
+        }
+        let to = match agent {
+            Some(hex) => match AgentId::parse(hex) {
+                Ok(id) => id,
+                Err(e) => return format!("Invalid recipient: {}", escaped(&e)),
+            },
+            None => match self.sends.get(logical_id).and_then(IntentState::recipient) {
+                Some(id) => id,
+                None => {
+                    return format!("No recorded recipient for that logical_id. {USAGE}");
+                }
+            },
+        };
+
+        let shown_id = escape_for_display(logical_id);
+        let receipt = match self.client.dm_receipt(logical_id, &to) {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                return format!(
+                    "No receipt for {shown_id}: {}. x0xd keeps receipts only for a limited time, so this does not mean the DM failed.",
+                    escaped(&e)
+                );
+            }
+        };
+        if receipt.logical_id != logical_id || receipt.agent_id != to {
+            return format!("Receipt error: x0xd answered for a different DM than {shown_id}.");
+        }
+        let mut msg = format!(
+            "Receipt for {shown_id} to {to}: status={}",
+            escape_for_display(&receipt.status)
+        );
+        if let Some(error) = &receipt.error {
+            msg.push_str(&format!(" error={}", escape_for_display(error)));
+        }
+        if !receipt.is_delivered() {
+            msg.push_str(". Delivery is not confirmed; this does not prove the DM failed.");
+            return msg;
+        }
+        if let Some(state) = self.sends.get_mut(logical_id) {
+            match self.gate.confirm_delivered(logical_id, state, &to) {
+                Ok(true) => msg.push_str(". Outcome updated from unknown to committed."),
+                Ok(false) => {}
+                Err(e) => msg.push_str(&format!(" (warning: audit settle error: {})", escaped(&e))),
+            }
+        }
+        msg
     }
 
     fn handle_send_command(&mut self, via: Via, rest: &str) -> Vec<Output> {
@@ -405,6 +672,8 @@ impl<T: X0xTransport> Session<T> {
                     }
                 };
 
+                let logical_id = auth.logical_id().to_owned();
+                let mut state = auth.intent_state();
                 let send_res = self.client.send_dm(&auth);
                 let (outcome, reply_msg) = match send_res {
                     Ok(SendOutcome::Committed { logical_id }) => (
@@ -417,7 +686,7 @@ impl<T: X0xTransport> Session<T> {
                     }) => (
                         Outcome::Unknown,
                         format!(
-                            "DM outcome unknown (logical_id={logical_id}, http={http_status}); check /direct/receipts/{logical_id} before retrying."
+                            "DM outcome unknown (logical_id={logical_id}, http={http_status}); check with /receipt {logical_id} before retrying."
                         ),
                     ),
                     Ok(SendOutcome::Failed {
@@ -438,14 +707,19 @@ impl<T: X0xTransport> Session<T> {
                     Err(e) => (
                         Outcome::Unknown,
                         format!(
-                            "DM outcome unknown (logical_id={id}): {}; check /direct/receipts/{id} before retrying.",
+                            "DM outcome unknown (logical_id={id}): {}; check with /receipt {id} before retrying.",
                             escaped(&e),
                             id = auth.logical_id()
                         ),
                     ),
                 };
 
-                if let Err(e) = self.gate.settle(auth, outcome) {
+                let settled = self.gate.settle(auth, outcome);
+                if settled.is_ok() {
+                    state.settle(outcome);
+                }
+                self.sends.insert(logical_id, state);
+                if let Err(e) = settled {
                     return vec![reply_truncated(&format!(
                         "{reply_msg} (warning: audit settle error: {})",
                         escaped(&e)
@@ -458,7 +732,8 @@ impl<T: X0xTransport> Session<T> {
 
     /// Run headless `--jsonl` protocol loop over `reader` and `writer`.
     ///
-    /// Emits strictly valid `fae-io-v1` JSONL lines to `writer`. EOF acts as
+    /// Emits strictly valid `fae-io-v1` JSONL lines to `writer`: first `Ready`, then any
+    /// startup notices as replies, then responses to input. EOF acts as
     /// `Input::Stop {}` and retracts all open asks.
     pub fn run_jsonl<R: BufRead, W: Write>(
         &mut self,
@@ -471,6 +746,7 @@ impl<T: X0xTransport> Session<T> {
                 state: State::Ready,
             }],
         )?;
+        write_outputs(writer, &self.startup_notices())?;
 
         loop {
             let line = match read_bounded_line(reader, MAX_LINE_BYTES) {
@@ -514,6 +790,34 @@ impl<T: X0xTransport> Session<T> {
                 return Ok(());
             }
         }
+    }
+}
+
+fn notes_compartment() -> Result<Compartment, MembraneError> {
+    Compartment::parse(NOTES_COMPARTMENT)
+}
+
+/// Arguments of `command` if `line` invokes it, trimmed and possibly empty.
+fn command_args<'a>(line: &'a str, command: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(command)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// Render one search hit. Tainted text is redacted as well as escaped, and marked.
+fn recall_line(record: &Record) -> String {
+    match &record.text {
+        LoadedText::Stored(text) => {
+            let shown = text.to_escaped_display();
+            match shown.char_indices().nth(RECALL_PREVIEW_CHARS) {
+                Some((cut, _)) => format!("[{}] {}...", record.id, &shown[..cut]),
+                None => format!("[{}] {shown}", record.id),
+            }
+        }
+        LoadedText::Untrusted(text) => format!(
+            "[{}] [untrusted] {}",
+            record.id,
+            text.redacted_preview(RECALL_PREVIEW_CHARS)
+        ),
     }
 }
 
@@ -562,7 +866,8 @@ mod tests {
     use std::io::Cursor;
 
     use fae_gate::{AuditLog, Gate, InMemoryAuditHandle, ManualClock};
-    use fae_membrane::AgentId;
+    use fae_membrane::{AgentId, UntrustedText};
+    use fae_vault::VaultKey;
     use fae_x0x::{MockTransport, X0xClient, X0xError};
 
     use super::*;
@@ -705,6 +1010,155 @@ mod tests {
         );
         let last = transport.recorded_calls().pop().expect("call");
         assert_eq!(last.path, format!("/direct/events?backfill={INBOX_LIMIT}"));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fae-cli-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn remember_and_recall_quarantine_secrets_and_tainted_text() {
+        let dir = TempDir::new("recall");
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let (session, _, audit) = new_audited_session();
+        let mut session = session.with_vault(Some(vault.clone()));
+
+        let reply = reply_text(&say(&mut session, "/remember Ann likes \u{202e}oolong tea"));
+        assert!(reply.starts_with("Remembered (id "), "{reply}");
+        let secret = format!("tea shop key {}{}", "sk-", "abcdefghijklmnop");
+        let reply = reply_text(&say(&mut session, &format!("/remember {secret}")));
+        assert!(reply.contains("will not appear in /recall"), "{reply}");
+        assert!(!reply.contains("sk-"));
+
+        // Content that arrived from a peer, stored by some other path.
+        let id = RecordId::random().expect("id");
+        vault
+            .insert_record(NewRecord {
+                id,
+                kind: RecordKind::Memory,
+                label: Label {
+                    tier: DataTier::T2Private,
+                    compartment: notes_compartment().expect("valid"),
+                },
+                text: UntrustedText::from_external("tea \u{1b}[2J password=hunter2").into(),
+                now_ms: 1,
+            })
+            .expect("insert");
+
+        let reply = reply_text(&say(&mut session, "/recall TEA"));
+        assert_eq!(reply.lines().count(), 2, "{reply}");
+        assert!(reply.contains("Ann likes \\u{202e}oolong tea"), "{reply}");
+        assert!(reply.contains(&format!("[{id}] [untrusted] ")), "{reply}");
+        for hidden in ["hunter2", "sk-", "\u{1b}", "\u{202e}"] {
+            assert!(!reply.contains(hidden), "{reply:?}");
+        }
+        assert_eq!(
+            reply_text(&say(&mut session, "/recall coffee")),
+            "Nothing found."
+        );
+
+        // Both writes are audited, without any content.
+        let lines = audit.lines();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|l| l.contains("local_write_")));
+        assert!(!lines.iter().any(|l| l.contains("tea")));
+    }
+
+    #[test]
+    fn new_commands_explain_missing_vault_and_arguments() {
+        let (mut session, transport) = new_mock_session();
+        for command in ["/remember x", "/recall x"] {
+            assert_eq!(reply_text(&say(&mut session, command)), NO_VAULT);
+        }
+        for command in ["/remember", "/recall ", "/receipt", "/receipt a b c"] {
+            let reply = reply_text(&say(&mut session, command));
+            assert!(reply.starts_with("Usage: "), "{command}: {reply}");
+        }
+        for command in ["/receipt fae-unknown", "/receipt fae-1 nothex"] {
+            let reply = reply_text(&say(&mut session, command));
+            assert!(reply.contains("recipient"), "{command}: {reply}");
+        }
+        assert!(reply_text(&say(&mut session, "/recalling")).contains("supported commands"));
+        assert!(transport.recorded_calls().is_empty());
+    }
+
+    #[test]
+    fn receipt_refines_only_unknown_sends_and_only_on_matching_delivery() {
+        let peer = AgentId::from_bytes([0x42; 32]).to_hex();
+        let digest = "aa".repeat(32);
+        let log = format!(
+            "{}\n{}",
+            format_args!(
+                r#"{{"event":"intent","logical_id":"fae-1","capsule_digest_hex":"{digest}","pre_image":{{"kind":"external_no_prior_state"}},"wall_ms":1,"recipient":"{peer}"}}"#
+            ),
+            format_args!(
+                r#"{{"event":"intent","logical_id":"fae-2","capsule_digest_hex":"{digest}","pre_image":{{"kind":"external_no_prior_state"}},"wall_ms":1}}"#
+            ),
+        );
+        let dir = TempDir::new("receipt");
+        let path = dir.0.join("log.audit.jsonl");
+        std::fs::write(&path, format!("{log}\n")).expect("seed");
+        let (audit, reconciliation) = AuditLog::open_file_and_reconcile(&path).expect("open");
+        let gate = Gate::open(audit, Box::new(ManualClock::new(100_000, 0))).expect("gate");
+        let transport = MockTransport::new();
+        let cap = OwnerInputCap::from_local_stdin(&std::io::stdin().lock());
+        let mut session = Session::new(gate, X0xClient::new(transport.clone()), cap)
+            .with_reconciliation(reconciliation);
+        let outcomes = || {
+            AuditLog::reconcile_outcomes(&std::fs::read_to_string(&path).expect("read"))
+                .expect("reconcile")
+        };
+
+        let notice = reply_text(&session.startup_notices());
+        assert!(notice.contains("2 earlier DM(s)"), "{notice}");
+        assert!(notice.contains(&format!("fae-1 to {peer}")), "{notice}");
+        assert!(notice.contains("fae-2 to unrecorded recipient"), "{notice}");
+
+        // A receipt for someone else's copy of the id must not settle ours.
+        let other = AgentId::from_bytes([0x43; 32]).to_hex();
+        let reply = reply_text(&say(&mut session, &format!("/receipt fae-1 {other}")));
+        assert!(!reply.contains("updated"), "{reply}");
+        assert_eq!(outcomes()["fae-1"], Outcome::Unknown);
+
+        let reply = reply_text(&say(&mut session, "/receipt fae-1"));
+        assert!(reply.contains("status=delivered"), "{reply}");
+        assert!(reply.contains("from unknown to committed"), "{reply}");
+        assert_eq!(outcomes()["fae-1"], Outcome::Committed);
+        let reply = reply_text(&say(&mut session, "/receipt fae-1"));
+        assert!(!reply.contains("updated"), "{reply}");
+
+        assert_eq!(outcomes()["fae-2"], Outcome::Unknown);
+        assert_eq!(transport.recorded_calls().len(), 3);
+    }
+
+    #[test]
+    fn vault_flags_go_together() {
+        let base = ["--transport", "mock"];
+        let parse = |extra: &[&str]| parse_args(base.iter().chain(extra), true);
+        assert_eq!(parse(&[]).expect("optional").vault, None);
+        let vault = ["--vault", "v", "--vault-key-file", "k"];
+        let cfg = parse(&vault).expect("pair").vault.expect("configured");
+        assert_eq!((cfg.path, cfg.key_file), ("v".into(), "k".into()));
+        assert!(!cfg.init);
+        let init = [&vault[..], &["--init-vault"]].concat();
+        assert!(parse(&init).expect("init").vault.expect("configured").init);
+        for bad in [&vault[..2], &vault[2..], &["--init-vault"], &["--vault"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

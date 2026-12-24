@@ -15,10 +15,11 @@ mod clock;
 mod envelope;
 mod error;
 mod matrix;
+mod replay;
 
 pub use audit::{
     AuditLog, AuditRecord, AuditSink, FileAuditSink, InMemoryAuditHandle, InMemoryAuditSink,
-    MutationReceipt, Outcome, PreImage,
+    IntentState, LocalWriteOp, MutationReceipt, Outcome, PreImage, Reconciliation, TailRepair,
 };
 pub use capsule::{
     compute_shown_sha256, Action, ActionCapsule, AuthorisedAction, CapsuleVerifier,
@@ -32,6 +33,7 @@ pub use envelope::{
 };
 pub use error::GateError;
 pub use matrix::{authorise_matrix, Effect, MatrixDenyReason, Origin, Taint, Verdict};
+pub use replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict};
 
 #[cfg(test)]
 mod tests {
@@ -314,6 +316,7 @@ mod tests {
             capsule_digest_hex: "aa".repeat(32),
             pre_image: PreImage::ExternalNoPriorState,
             wall_ms: 100,
+            recipient: None,
         })
         .expect("json");
         let bad_settle = serde_json::to_string(&AuditRecord::Settlement {
@@ -599,6 +602,116 @@ mod tests {
         assert!(gate_envelope(&raw2, &sender, &keys, &audit).is_ok());
     }
 
+    #[test]
+    fn replay_store_errors_reject_and_audit_and_forgeries_never_reach_the_store() {
+        struct FailingStore(Arc<std::sync::atomic::AtomicUsize>);
+        impl ReplayStore for FailingStore {
+            fn check_and_insert(&self, _: &AgentId, _: &str) -> Result<ReplayVerdict, GateError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(GateError::ReplayStoreFull)
+            }
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (audit, handle) = AuditLog::in_memory();
+        let audit = audit.with_replay_store(Box::new(FailingStore(Arc::clone(&calls))));
+        let sender = agent(5);
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let mut keys = PinnedKeys::new();
+        keys.insert(sender, key.verifying_key());
+        let envelope = |signer: &SigningKey| {
+            let env = PeerEnvelope::sign(
+                signer,
+                "env-1".to_owned(),
+                sender,
+                EnvelopeKind::DirectMessage,
+                "hi".to_owned(),
+            );
+            serde_json::to_vec(&env).expect("json")
+        };
+
+        let forged = envelope(&SigningKey::from_bytes(&[6; 32]));
+        assert!(matches!(
+            gate_envelope(&forged, &sender, &keys, &audit),
+            Err(GateError::InvalidSignature)
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        assert!(matches!(
+            gate_envelope(&envelope(&key), &sender, &keys, &audit),
+            Err(GateError::ReplayStoreFull)
+        ));
+        let lines = handle.lines();
+        assert!(lines[1].contains("replay_store_failed"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("envelope_accepted")));
+    }
+
+    #[test]
+    fn confirm_delivered_refines_only_unknown_sends_to_the_recorded_recipient() {
+        let (audit, handle) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        let pending = gate
+            .propose(Origin::OwnerTyped, Taint::Clean, dm_action(agent(1), "hi"))
+            .expect("propose");
+        let capsule = gate
+            .approve(pending.id(), Origin::OwnerTyped, pending.shown_sha256())
+            .expect("approve");
+        let auth = gate.authorise(capsule).expect("authorise");
+        let id = auth.logical_id().to_owned();
+        let mut state = auth.intent_state();
+        assert_eq!(state.recipient(), Some(agent(1)));
+        let _ = gate.settle(auth, Outcome::Unknown).expect("settle");
+
+        assert_eq!(
+            gate.confirm_delivered(&id, &mut state, &agent(2)),
+            Ok(false)
+        );
+        assert_eq!(state.outcome(), Outcome::Unknown);
+        assert_eq!(gate.confirm_delivered(&id, &mut state, &agent(1)), Ok(true));
+        assert_eq!(
+            gate.confirm_delivered(&id, &mut state, &agent(1)),
+            Ok(false)
+        );
+        let outcomes = AuditLog::reconcile_outcomes(&handle.lines().join("\n")).expect("valid");
+        assert_eq!(outcomes[&id], Outcome::Committed);
+    }
+
+    #[test]
+    fn local_write_denies_peers_and_is_audited_before_it_runs() {
+        let (audit, handle) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        let denied = gate.local_write(
+            &Origin::Peer(agent(1)),
+            Taint::Clean,
+            LocalWriteOp::Remember,
+            "id",
+            |_| -> Result<(), ()> { panic!("must not run") },
+        );
+        assert!(matches!(denied, Err(GateError::MatrixDenied(_))));
+        assert!(handle.lines().is_empty());
+
+        let done = gate.local_write(
+            &Origin::OwnerTyped,
+            Taint::Clean,
+            LocalWriteOp::Remember,
+            "id",
+            |now| {
+                assert_eq!(now, 10_000);
+                assert!(handle.lines()[0].contains("local_write_started"));
+                Err("disk full")
+            },
+        );
+        assert_eq!(done, Ok(Err("disk full")));
+        assert!(handle.lines()[1].contains(r#""ok":false"#));
+        assert!(matches!(
+            gate.authorise_local(
+                &Origin::OwnerTyped,
+                Effect::IrreversibleCommit,
+                Taint::Clean
+            ),
+            Err(GateError::CapsuleRequired)
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn file_audit_sink_enforces_0600_rejects_symlinks_repairs_newline_and_poisons_on_error() {
@@ -612,7 +725,7 @@ mod tests {
         let _ = std::fs::remove_file(&link);
 
         // Seed a torn file without trailing newline and overly permissive mode.
-        std::fs::write(&path, r#"{"event":"torn"}"#).expect("seed");
+        std::fs::write(&path, "{\"event\":\"envelope_acc").expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
 
         // Symlink to the audit file must be rejected without modifying target permissions.
@@ -654,7 +767,7 @@ mod tests {
         let content = std::fs::read_to_string(&path).expect("read");
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], r#"{"event":"torn"}"#);
+        assert!(lines[0].contains("torn_tail_recovered"));
         assert!(lines[1].contains("pending_declined"));
 
         // Verify poisoning after a write error (read-only File fails write_all).

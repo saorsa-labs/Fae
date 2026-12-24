@@ -5,3 +5,5 @@
 *.swo
 *~
 *.audit.jsonl
+*.vault
+*.vault.key

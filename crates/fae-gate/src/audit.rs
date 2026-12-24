@@ -1,16 +1,20 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use fae_membrane::AgentId;
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{Clock, SystemClock};
 use crate::error::GateError;
+use crate::replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict};
 
-/// Maximum number of `(sender_hex, envelope_id)` pairs retained in the in-memory
-/// FIFO replay-protection cache.
-const MAX_SEEN_ENVELOPES: usize = 16_384;
+/// Longest audit line accepted when reading a log back. Real records stay far below
+/// this; the cap only bounds memory on a damaged file.
+const MAX_AUDIT_LINE_BYTES: usize = 1024 * 1024;
 
 #[cfg(any(
     target_os = "macos",
@@ -72,6 +76,66 @@ const UNIX_O_NOFOLLOW: Option<i32> = Some(0o100_000);
 ))]
 const UNIX_O_NOFOLLOW: Option<i32> = None;
 
+/// `O_NONBLOCK`, so opening a FIFO swapped in after the `lstat` check cannot hang.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(0x0004);
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc64",
+        target_arch = "powerpc"
+    )
+))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(0o4000);
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc64",
+                target_arch = "powerpc"
+            )
+        )
+    ))
+))]
+const UNIX_O_NONBLOCK: Option<i32> = None;
+
+/// Flags added to every Unix open: never follow a symlink, never block on a FIFO.
+#[cfg(unix)]
+fn unix_open_flags() -> i32 {
+    UNIX_O_NOFOLLOW.unwrap_or(0) | UNIX_O_NONBLOCK.unwrap_or(0)
+}
+
 /// Settlement outcome for an authorised mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +174,10 @@ pub enum AuditRecord {
         capsule_digest_hex: String,
         pre_image: PreImage,
         wall_ms: u64,
+        /// DM recipient, needed to query receipts after a restart. Absent in logs
+        /// written before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<AgentId>,
     },
     Settlement {
         logical_id: String,
@@ -134,6 +202,87 @@ pub enum AuditRecord {
         sender_hex: String,
         reason: String,
     },
+    /// A local vault write is about to be attempted.
+    LocalWriteStarted {
+        op: LocalWriteOp,
+        record_id: String,
+        wall_ms: u64,
+    },
+    /// The matching local vault write finished.
+    LocalWriteSettled {
+        op: LocalWriteOp,
+        record_id: String,
+        ok: bool,
+        wall_ms: u64,
+    },
+    /// An interrupted final line was removed when the log was reopened.
+    TornTailRecovered {
+        discarded_bytes: u64,
+        wall_ms: u64,
+    },
+}
+
+/// Kind of audited, reversible, local-only write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalWriteOp {
+    Remember,
+}
+
+/// What reopening an audit log did to an unterminated final line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailRepair {
+    /// The log ended cleanly.
+    None,
+    /// The final record was complete and only lacked its newline.
+    NewlineAppended,
+    /// The final line was not a valid record and was removed.
+    Truncated { discarded_bytes: u64 },
+}
+
+/// Reconciled state of one authorised send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentState {
+    pub(crate) capsule_digest_hex: String,
+    pub(crate) recipient: Option<AgentId>,
+    pub(crate) outcome: Outcome,
+}
+
+impl IntentState {
+    /// Recorded recipient, or `None` for an intent logged before recipients were.
+    pub fn recipient(&self) -> Option<AgentId> {
+        self.recipient
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// Mirror a settlement that was recorded in the audit log. As in the log, a
+    /// terminal outcome is never overwritten.
+    pub fn settle(&mut self, outcome: Outcome) {
+        if self.outcome == Outcome::Unknown {
+            self.outcome = outcome;
+        }
+    }
+}
+
+/// Result of [`AuditLog::open_file_and_reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciliation {
+    /// Every logged intent by `logical_id`.
+    pub intents: BTreeMap<String, IntentState>,
+    pub tail: TailRepair,
+}
+
+impl Reconciliation {
+    /// Intents whose outcome is still unknown.
+    pub fn unknown(&self) -> impl Iterator<Item = (&str, &IntentState)> {
+        self.intents
+            .iter()
+            .filter(|(_, state)| state.outcome == Outcome::Unknown)
+            .map(|(id, state)| (id.as_str(), state))
+    }
 }
 
 /// Truncate and sanitize untrusted/attacker-supplied IDs before writing to audit logs.
@@ -165,9 +314,22 @@ pub struct FileAuditSink {
 
 impl FileAuditSink {
     /// Open or create the audit log with `0600` permissions on Unix, rejecting
-    /// symlinks and non-regular files in a single open, repairing any missing
-    /// trailing newline left by an interrupted prior write.
+    /// symlinks, FIFOs, and other non-regular files in a single open, and repairing
+    /// an unterminated final line left by an interrupted write.
+    ///
+    /// Earlier lines are not validated here; use
+    /// [`AuditLog::open_file_and_reconcile`] for that.
     pub fn open(path: &Path) -> Result<Self, GateError> {
+        Self::open_scanned(path, |_| Ok(())).map(|(sink, _)| sink)
+    }
+
+    /// Open the log and pass every complete line to `on_line`, plus the final
+    /// unterminated line if it is a valid record. The file is modified only after
+    /// every call succeeds.
+    fn open_scanned(
+        path: &Path,
+        mut on_line: impl FnMut(&[u8]) -> Result<(), GateError>,
+    ) -> Result<(Self, TailRepair), GateError> {
         let existed_before = match std::fs::symlink_metadata(path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -175,49 +337,16 @@ impl FileAuditSink {
                         "refusing to open symlink as audit log".to_owned(),
                     ));
                 }
-                // Checked before `open()`, which could block on a FIFO or device.
                 if !meta.file_type().is_file() {
-                    return Err(GateError::AuditIo(
-                        "audit log path is not a regular file".to_owned(),
-                    ));
+                    return Err(not_regular());
                 }
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(GateError::AuditIo(e.to_string())),
+            Err(e) => return Err(audit_io(&e)),
         };
 
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            if let Some(flags) = UNIX_O_NOFOLLOW {
-                opts.custom_flags(flags);
-            }
-        }
-
-        let mut file = opts
-            .open(path)
-            .map_err(|e| GateError::AuditIo(e.to_string()))?;
-
-        let meta = file
-            .metadata()
-            .map_err(|e| GateError::AuditIo(e.to_string()))?;
-        if !meta.is_file() {
-            return Err(GateError::AuditIo(
-                "audit log path is not a regular file".to_owned(),
-            ));
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| GateError::AuditIo(e.to_string()))?;
-        }
-
+        let file = open_regular(path)?;
         if !existed_before {
             let parent = match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
@@ -228,25 +357,39 @@ impl FileAuditSink {
             }
         }
 
-        if meta.len() > 0 {
-            file.seek(SeekFrom::End(-1))
-                .map_err(|e| GateError::AuditIo(e.to_string()))?;
-            let mut last = [0u8; 1];
-            file.read_exact(&mut last)
-                .map_err(|e| GateError::AuditIo(e.to_string()))?;
-            if last[0] != b'\n' {
-                // Handle was opened with O_APPEND so writes land atomically at EOF.
-                file.write_all(b"\n")
-                    .map_err(|e| GateError::AuditIo(e.to_string()))?;
-                file.sync_data()
-                    .map_err(|e| GateError::AuditIo(e.to_string()))?;
-            }
-        }
-
-        Ok(Self {
+        let (complete_len, fragment) = scan_lines(&file, &mut on_line)?;
+        let mut sink = Self {
             file,
             poisoned: false,
-        })
+        };
+        let tail = if fragment.is_empty() {
+            TailRepair::None
+        } else if serde_json::from_slice::<AuditRecord>(&fragment).is_ok() {
+            on_line(&fragment)?;
+            // Opened with O_APPEND, so this lands at EOF.
+            sink.file
+                .write_all(b"\n")
+                .and_then(|()| sink.file.sync_data())
+                .map_err(|e| audit_io(&e))?;
+            TailRepair::NewlineAppended
+        } else {
+            // `append_line` never reported success for this line, so nothing was
+            // done on the strength of it. It must be removed rather than closed with
+            // a newline: later appends would leave it mid-file, where it is corruption.
+            let discarded_bytes = fragment.len() as u64;
+            sink.file
+                .set_len(complete_len)
+                .and_then(|()| sink.file.sync_data())
+                .map_err(|e| audit_io(&e))?;
+            let note = AuditRecord::TornTailRecovered {
+                discarded_bytes,
+                wall_ms: SystemClock::new().now().wall_ms,
+            };
+            let line = serde_json::to_vec(&note).map_err(|e| GateError::from_serde_json(&e))?;
+            sink.append_line(&line)?;
+            TailRepair::Truncated { discarded_bytes }
+        };
+        Ok((sink, tail))
     }
 
     #[cfg(test)]
@@ -260,6 +403,65 @@ impl FileAuditSink {
             file,
             poisoned: false,
         }
+    }
+}
+
+fn audit_io(err: &std::io::Error) -> GateError {
+    GateError::AuditIo(err.to_string())
+}
+
+fn not_regular() -> GateError {
+    GateError::AuditIo("audit log path is not a regular file".to_owned())
+}
+
+/// Open and validate through one descriptor. Safe even if `path` was swapped for a
+/// symlink or FIFO after an earlier check.
+fn open_regular(path: &Path) -> Result<File, GateError> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(unix_open_flags());
+    }
+    let file = opts.open(path).map_err(|e| audit_io(&e))?;
+    let meta = file.metadata().map_err(|e| audit_io(&e))?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| audit_io(&e))?;
+    }
+    Ok(file)
+}
+
+/// Read `file` from the start, passing each newline-terminated line to `on_line`.
+/// Returns the byte length of those lines and any unterminated remainder.
+fn scan_lines(
+    file: &File,
+    on_line: &mut impl FnMut(&[u8]) -> Result<(), GateError>,
+) -> Result<(u64, Vec<u8>), GateError> {
+    let mut reader = BufReader::new(file);
+    let mut complete_len = 0u64;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take(MAX_AUDIT_LINE_BYTES as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| audit_io(&e))?;
+        if line.last() != Some(&b'\n') {
+            if read == MAX_AUDIT_LINE_BYTES {
+                return Err(GateError::AuditCorrupt("audit line too long"));
+            }
+            return Ok((complete_len, line));
+        }
+        on_line(&line)?;
+        complete_len += read as u64;
     }
 }
 
@@ -323,45 +525,47 @@ impl AuditSink for InMemoryAuditSink {
     }
 }
 
-#[derive(Default)]
-struct SeenEnvelopes {
-    set: HashSet<(String, String)>,
-    order: VecDeque<(String, String)>,
-}
-
-impl SeenEnvelopes {
-    fn check_and_insert(&mut self, sender_hex: &str, envelope_id: &str) -> bool {
-        let key = (sender_hex.to_owned(), envelope_id.to_owned());
-        if self.set.contains(&key) {
-            return false;
-        }
-        if self.order.len() >= MAX_SEEN_ENVELOPES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            }
-        }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
-        true
-    }
-}
-
 /// Thread-safe fail-closed JSONL audit log.
 pub struct AuditLog {
     sink: Mutex<Box<dyn AuditSink>>,
-    seen_envelopes: Mutex<SeenEnvelopes>,
+    replay: Box<dyn ReplayStore>,
 }
 
 impl AuditLog {
+    /// Audit to `sink`, with envelope replay protection held in memory only.
     pub fn new(sink: Box<dyn AuditSink>) -> Self {
         Self {
             sink: Mutex::new(sink),
-            seen_envelopes: Mutex::new(SeenEnvelopes::default()),
+            replay: Box::new(InMemoryReplayStore::default()),
         }
+    }
+
+    /// Replace the replay store, typically with a durable one.
+    pub fn with_replay_store(mut self, replay: Box<dyn ReplayStore>) -> Self {
+        self.replay = replay;
+        self
     }
 
     pub fn open_file(path: &Path) -> Result<Self, GateError> {
         Ok(Self::new(Box::new(FileAuditSink::open(path)?)))
+    }
+
+    /// Open the audit log and reconcile it through a single descriptor.
+    ///
+    /// Every newline-terminated line must parse and reconcile, or this fails without
+    /// modifying the file. Only an unterminated final line is repaired: a valid
+    /// record gets its newline, anything else is truncated and noted with
+    /// [`AuditRecord::TornTailRecovered`].
+    ///
+    /// The log is not locked, so only one process may use it at a time.
+    pub fn open_file_and_reconcile(path: &Path) -> Result<(Self, Reconciliation), GateError> {
+        let mut reconciler = Reconciler::default();
+        let (sink, tail) = FileAuditSink::open_scanned(path, |line| reconciler.feed_line(line))?;
+        let reconciliation = Reconciliation {
+            intents: reconciler.intents,
+            tail,
+        };
+        Ok((Self::new(Box::new(sink)), reconciliation))
     }
 
     pub fn in_memory() -> (Self, InMemoryAuditHandle) {
@@ -377,14 +581,10 @@ impl AuditLog {
 
     pub(crate) fn check_and_record_envelope_replay(
         &self,
-        sender_hex: &str,
+        sender: &AgentId,
         envelope_id: &str,
-    ) -> Result<bool, GateError> {
-        let mut guard = self
-            .seen_envelopes
-            .lock()
-            .map_err(|_| GateError::LockPoisoned)?;
-        Ok(guard.check_and_insert(sender_hex, envelope_id))
+    ) -> Result<ReplayVerdict, GateError> {
+        self.replay.check_and_insert(sender, envelope_id)
     }
 
     /// Reconcile a JSONL audit log into per-`logical_id` outcomes (fail-closed).
@@ -397,67 +597,234 @@ impl AuditLog {
     /// - Terminal `Committed` (or `Failed`) outcomes are never overwritten by later
     ///   settlements; only `Outcome::Unknown` may be refined to a terminal outcome.
     pub fn reconcile_outcomes(jsonl: &str) -> Result<BTreeMap<String, Outcome>, GateError> {
-        let mut intents: BTreeMap<String, String> = BTreeMap::new();
-        let mut out: BTreeMap<String, Outcome> = BTreeMap::new();
-
+        let mut reconciler = Reconciler::default();
         for line in jsonl.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let rec: AuditRecord =
-                serde_json::from_str(trimmed).map_err(|e| GateError::from_serde_json(&e))?;
-            match rec {
-                AuditRecord::Intent {
-                    logical_id,
-                    capsule_digest_hex,
-                    ..
-                } => {
-                    if let Some(existing_digest) = intents.get(&logical_id) {
-                        if existing_digest != &capsule_digest_hex {
-                            return Err(GateError::AuditCorrupt(
-                                "conflicting capsule_digest_hex for intent",
-                            ));
-                        }
-                    } else {
-                        intents.insert(logical_id.clone(), capsule_digest_hex);
-                    }
-                    out.entry(logical_id).or_insert(Outcome::Unknown);
-                }
-                AuditRecord::Settlement {
-                    logical_id,
-                    capsule_digest_hex,
-                    outcome,
-                    ..
-                } => {
-                    let Some(expected_digest) = intents.get(&logical_id) else {
-                        return Err(GateError::AuditCorrupt(
-                            "settlement without preceding intent",
-                        ));
-                    };
-                    if expected_digest != &capsule_digest_hex {
-                        return Err(GateError::AuditCorrupt(
-                            "settlement capsule_digest_hex does not match intent",
-                        ));
-                    }
-                    match out.get(&logical_id) {
-                        Some(Outcome::Committed) => {
-                            // Never overwrite terminal Committed.
-                        }
-                        Some(Outcome::Failed) => {
-                            // Preserve first recorded terminal Failed outcome.
-                        }
-                        Some(Outcome::Unknown) | None => {
-                            out.insert(logical_id, outcome);
-                        }
-                    }
-                }
-                AuditRecord::PendingDeclined { .. }
-                | AuditRecord::CapsuleRejected { .. }
-                | AuditRecord::EnvelopeAccepted { .. }
-                | AuditRecord::EnvelopeRejected { .. } => {}
-            }
+            reconciler.feed_line(line.as_bytes())?;
         }
-        Ok(out)
+        Ok(reconciler
+            .intents
+            .into_iter()
+            .map(|(id, state)| (id, state.outcome))
+            .collect())
+    }
+}
+
+/// Folds audit lines into per-`logical_id` state. Rules are documented on
+/// [`AuditLog::reconcile_outcomes`].
+#[derive(Default)]
+struct Reconciler {
+    intents: BTreeMap<String, IntentState>,
+}
+
+impl Reconciler {
+    fn feed_line(&mut self, line: &[u8]) -> Result<(), GateError> {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let record = serde_json::from_slice(trimmed).map_err(|e| GateError::from_serde_json(&e))?;
+        self.feed(record)
+    }
+
+    fn feed(&mut self, record: AuditRecord) -> Result<(), GateError> {
+        match record {
+            AuditRecord::Intent {
+                logical_id,
+                capsule_digest_hex,
+                recipient,
+                ..
+            } => match self.intents.entry(logical_id) {
+                Entry::Occupied(existing) => {
+                    let existing = existing.get();
+                    if existing.capsule_digest_hex != capsule_digest_hex {
+                        return Err(GateError::AuditCorrupt(
+                            "conflicting capsule_digest_hex for intent",
+                        ));
+                    }
+                    if existing.recipient != recipient {
+                        return Err(GateError::AuditCorrupt("conflicting recipient for intent"));
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(IntentState {
+                        capsule_digest_hex,
+                        recipient,
+                        outcome: Outcome::Unknown,
+                    });
+                }
+            },
+            AuditRecord::Settlement {
+                logical_id,
+                capsule_digest_hex,
+                outcome,
+                ..
+            } => {
+                let Some(state) = self.intents.get_mut(&logical_id) else {
+                    return Err(GateError::AuditCorrupt(
+                        "settlement without preceding intent",
+                    ));
+                };
+                if state.capsule_digest_hex != capsule_digest_hex {
+                    return Err(GateError::AuditCorrupt(
+                        "settlement capsule_digest_hex does not match intent",
+                    ));
+                }
+                state.settle(outcome);
+            }
+            AuditRecord::PendingDeclined { .. }
+            | AuditRecord::CapsuleRejected { .. }
+            | AuditRecord::EnvelopeAccepted { .. }
+            | AuditRecord::EnvelopeRejected { .. }
+            | AuditRecord::LocalWriteStarted { .. }
+            | AuditRecord::LocalWriteSettled { .. }
+            | AuditRecord::TornTailRecovered { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempLog(std::path::PathBuf);
+
+    impl TempLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "fae-gate-{name}-{}.audit.jsonl",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+
+        fn read(&self) -> String {
+            std::fs::read_to_string(&self.0).expect("read log")
+        }
+
+        fn append(&self, bytes: &[u8]) {
+            let mut content = std::fs::read(&self.0).unwrap_or_default();
+            content.extend_from_slice(bytes);
+            std::fs::write(&self.0, content).expect("append");
+        }
+    }
+
+    impl Drop for TempLog {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn intent(id: &str) -> AuditRecord {
+        AuditRecord::Intent {
+            logical_id: id.to_owned(),
+            capsule_digest_hex: "aa".repeat(32),
+            pre_image: PreImage::ExternalNoPriorState,
+            wall_ms: 1,
+            recipient: Some(AgentId::from_bytes([7; 32])),
+        }
+    }
+
+    fn line(record: &AuditRecord) -> String {
+        serde_json::to_string(record).expect("json")
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_once_and_later_restarts_stay_valid() {
+        let log = TempLog::new("torn");
+        let (audit, first) = AuditLog::open_file_and_reconcile(&log.0).expect("create");
+        assert_eq!(first.tail, TailRepair::None);
+        audit.record(&intent("fae-1")).expect("record");
+        drop(audit);
+        // An invalid UTF-8 byte proves the fragment is handled as bytes.
+        let fragment = b"{\"event\":\"settlement\",\"logical_id\":\"fae-1\xff";
+        log.append(fragment);
+
+        let (audit, second) = AuditLog::open_file_and_reconcile(&log.0).expect("repair");
+        assert_eq!(
+            second.tail,
+            TailRepair::Truncated {
+                discarded_bytes: fragment.len() as u64
+            }
+        );
+        assert_eq!(second.unknown().count(), 1);
+        audit.record(&intent("fae-2")).expect("record");
+        drop(audit);
+        let after_repair = log.read();
+        assert!(after_repair.contains("torn_tail_recovered"));
+
+        for _ in 0..2 {
+            let (_, again) = AuditLog::open_file_and_reconcile(&log.0).expect("reopen");
+            assert_eq!(again.tail, TailRepair::None);
+            assert_eq!(again.unknown().count(), 2);
+        }
+        assert_eq!(log.read(), after_repair);
+    }
+
+    #[test]
+    fn complete_final_record_without_newline_is_kept() {
+        let log = TempLog::new("no-newline");
+        log.append(line(&intent("fae-1")).as_bytes());
+        let (_, rec) = AuditLog::open_file_and_reconcile(&log.0).expect("open");
+        assert_eq!(rec.tail, TailRepair::NewlineAppended);
+        let state = &rec.intents["fae-1"];
+        assert_eq!(state.outcome(), Outcome::Unknown);
+        assert_eq!(state.recipient(), Some(AgentId::from_bytes([7; 32])));
+        assert_eq!(log.read(), format!("{}\n", line(&intent("fae-1"))));
+    }
+
+    #[test]
+    fn terminated_corruption_fails_closed_and_leaves_the_file_untouched() {
+        let good = line(&intent("fae-1"));
+        let stray = line(&AuditRecord::Settlement {
+            logical_id: "fae-9".to_owned(),
+            capsule_digest_hex: "aa".repeat(32),
+            outcome: Outcome::Committed,
+            wall_ms: 2,
+        });
+        for content in [
+            format!("{good}\nnot-json\n"),
+            // The torn tail must not be repaired when an earlier line is bad.
+            format!("not-json\n{good}\n{{\"event\":"),
+            format!("{good}\n{{\"event\":\"from_the_future\"}}\n"),
+            format!("{stray}\n"),
+            // A valid but unreconcilable final record is corruption, not a torn write.
+            stray.clone(),
+        ] {
+            let log = TempLog::new("corrupt");
+            log.append(content.as_bytes());
+            assert!(AuditLog::open_file_and_reconcile(&log.0).is_err());
+            assert_eq!(log.read(), content);
+        }
+    }
+
+    #[test]
+    fn intents_without_a_recipient_still_parse() {
+        let old = format!(
+            r#"{{"event":"intent","logical_id":"fae-1","capsule_digest_hex":"{}","pre_image":{{"kind":"external_no_prior_state"}},"wall_ms":1}}"#,
+            "aa".repeat(32)
+        );
+        let outcomes = AuditLog::reconcile_outcomes(&old).expect("old log");
+        assert_eq!(outcomes["fae-1"], Outcome::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_swapped_in_after_the_lstat_check_is_rejected_without_blocking() {
+        let log = TempLog::new("fifo-swap");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&log.0)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = log.0.clone();
+        // Off-thread so a blocking open fails the test instead of hanging it.
+        std::thread::spawn(move || tx.send(open_regular(&target).map(|_| ())));
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open must not block on a FIFO");
+        assert!(matches!(res, Err(GateError::AuditIo(_))));
     }
 }

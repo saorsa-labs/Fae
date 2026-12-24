@@ -13,6 +13,8 @@ pub enum GateError {
     RngFailure,
     #[error("authorization matrix denied action: {0:?}")]
     MatrixDenied(MatrixDenyReason),
+    #[error("action requires an approved capsule")]
+    CapsuleRequired,
     #[error("egress membrane denied action: {0:?}")]
     EgressDenied(DenyReason),
     #[error("approval prompt exceeds maximum size ({len} > {max} bytes)")]
@@ -59,6 +61,10 @@ pub enum GateError {
     InvalidEnvelopeId,
     #[error("replayed envelope_id detected")]
     ReplayedEnvelope,
+    #[error("replay store is full; refusing new envelopes")]
+    ReplayStoreFull,
+    #[error("replay store failed: {0}")]
+    ReplayStoreFailed(String),
     #[error("unsupported envelope schema version: {0}")]
     UnsupportedSchemaVersion(u16),
     #[error("envelope sender does not match transport sender")]

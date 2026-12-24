@@ -82,6 +82,66 @@ const UNIX_O_NOFOLLOW: Option<i32> = Some(0o100_000);
 ))]
 const UNIX_O_NOFOLLOW: Option<i32> = None;
 
+/// `O_NONBLOCK`, so opening a FIFO swapped in after the `lstat` check cannot hang.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(0x0004);
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc64",
+        target_arch = "powerpc"
+    )
+))]
+const UNIX_O_NONBLOCK: Option<i32> = Some(0o4000);
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc64",
+                target_arch = "powerpc"
+            )
+        )
+    ))
+))]
+const UNIX_O_NONBLOCK: Option<i32> = None;
+
+/// Flags added to every Unix open: never follow a symlink, never block on a FIFO.
+#[cfg(unix)]
+fn unix_open_flags() -> i32 {
+    UNIX_O_NOFOLLOW.unwrap_or(0) | UNIX_O_NONBLOCK.unwrap_or(0)
+}
+
 /// Closed allowlist of routes that `fae-x0x` can ever construct.
 ///
 /// Snapshot-tested to ensure `/exec/*`, `/acl/*`, `/shutdown`, and `/rider/*`
@@ -230,7 +290,7 @@ impl ApiToken {
     }
 
     /// Load an API token from disk in a single open: rejects symlinks (`O_NOFOLLOW`),
-    /// non-regular files, oversized files, and group/world-readable Unix modes,
+    /// FIFOs (`O_NONBLOCK`) and other non-regular files, oversized files, and group/world-readable Unix modes,
     /// reading directly into a zeroized buffer.
     pub fn load_from_file(path: &Path) -> Result<Self, X0xError> {
         match std::fs::symlink_metadata(path) {
@@ -242,15 +302,18 @@ impl ApiToken {
             }
             Err(e) => return Err(X0xError::PreSendIo(e.to_string())),
         }
+        Self::open_and_read(path)
+    }
 
+    /// Open and validate through one descriptor. Safe even if `path` was swapped
+    /// for a symlink or FIFO after the check in [`Self::load_from_file`].
+    fn open_and_read(path: &Path) -> Result<Self, X0xError> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            if let Some(flags) = UNIX_O_NOFOLLOW {
-                opts.custom_flags(flags);
-            }
+            opts.custom_flags(unix_open_flags());
         }
         let file = opts
             .open(path)
@@ -420,4 +483,29 @@ pub struct WireResponse {
 pub trait X0xTransport: Send + Sync {
     fn call(&self, req: &WireRequest) -> Result<WireResponse, X0xError>;
     fn stream(&self, req: &WireRequest) -> Result<Box<dyn BufRead + Send>, X0xError>;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_swapped_in_after_the_lstat_check_is_rejected_without_blocking() {
+        let path = std::env::temp_dir().join(format!("fae-token-swap-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = path.clone();
+        // Off-thread so a blocking open fails the test instead of hanging it.
+        std::thread::spawn(move || tx.send(ApiToken::open_and_read(&target)));
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open must not block on a FIFO");
+        assert!(matches!(res, Err(X0xError::InvalidApiToken)));
+        let _ = std::fs::remove_file(&path);
+    }
 }

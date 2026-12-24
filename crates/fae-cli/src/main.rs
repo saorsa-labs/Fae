@@ -10,8 +10,8 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use fae_cli::{parse_args, Session, TransportKind};
-use fae_gate::{AuditLog, Gate, SystemClock};
+use fae_cli::runtime::{self, Runtime};
+use fae_cli::{parse_args, Session, TransportKind, COMMANDS};
 use fae_io_v1::{read_bounded_line, BoundedText, Choice, Input, Output, Via, MAX_LINE_BYTES};
 use fae_membrane::{escape_for_display, OwnerInputCap};
 use fae_x0x::{ApiToken, LoopbackHttp, MockTransport, X0xClient, X0xTransport};
@@ -28,18 +28,12 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let config = parse_args(std::env::args().skip(1), io::stdin().is_terminal())?;
-    let audit = match &config.audit_path {
-        Some(path) => AuditLog::open_file(path).map_err(|e| format!("open audit log: {e}"))?,
-        // `parse_args` guarantees this arm is reached only for the mock transport.
-        None => AuditLog::in_memory().0,
-    };
-    let gate = Gate::open(audit, Box::new(SystemClock::new()))
-        .map_err(|e| format!("initialize gate: {e}"))?;
+    let runtime = runtime::open(&config)?;
 
     match config.transport {
         TransportKind::Mock => {
             let client = X0xClient::new(MockTransport::new());
-            drive_session(gate, client, config.jsonl)
+            drive_session(runtime, client, config.jsonl)
         }
         TransportKind::X0x => {
             let token = match &config.token_file {
@@ -49,13 +43,13 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let client = X0xClient::new(LoopbackHttp::new(config.api, token));
-            drive_session(gate, client, config.jsonl)
+            drive_session(runtime, client, config.jsonl)
         }
     }
 }
 
 fn drive_session<T: X0xTransport>(
-    gate: Gate,
+    runtime: Runtime,
     client: X0xClient<T>,
     jsonl: bool,
 ) -> Result<(), String> {
@@ -63,7 +57,10 @@ fn drive_session<T: X0xTransport>(
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mut session = Session::new(gate, client, OwnerInputCap::from_local_stdin(&reader));
+    let input_cap = OwnerInputCap::from_local_stdin(&reader);
+    let mut session = Session::new(runtime.gate, client, input_cap)
+        .with_vault(runtime.vault)
+        .with_reconciliation(runtime.reconciliation);
 
     if jsonl {
         return session.run_jsonl(&mut reader, &mut writer);
@@ -77,11 +74,12 @@ fn run_interactive<T: X0xTransport, R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), String> {
-    writeln!(
-        writer,
-        "Fae PR 1 (text-only). Commands: /status, /inbox, /send <64-hex-agent-id> <text>, /quit"
-    )
-    .map_err(|e| e.to_string())?;
+    writeln!(writer, "Fae (text-only). Commands: {COMMANDS}, /quit").map_err(|e| e.to_string())?;
+    for notice in session.startup_notices() {
+        if let Output::Reply { text } = notice {
+            writeln!(writer, "{text}").map_err(|e| e.to_string())?;
+        }
+    }
 
     let mut pending_ask: Option<(fae_io_v1::AskId, fae_io_v1::Sha256Hex)> = None;
 
@@ -174,7 +172,7 @@ fn run_interactive<T: X0xTransport, R: BufRead, W: Write>(
 mod tests {
     use std::io::Cursor;
 
-    use fae_gate::ManualClock;
+    use fae_gate::{AuditLog, Gate, ManualClock};
     use fae_membrane::AgentId;
 
     use super::*;
@@ -205,6 +203,24 @@ mod tests {
         assert!(res.is_ok());
         assert!(out.contains("Declined."), "{out}");
         assert!(transport.recorded_calls().is_empty());
+    }
+
+    #[test]
+    fn interactive_shows_startup_notices_before_the_first_prompt() {
+        let path =
+            std::env::temp_dir().join(format!("fae-notice-{}.audit.jsonl", std::process::id()));
+        std::fs::write(&path, "{\"event\":").expect("seed torn log");
+        let (audit, reconciliation) = AuditLog::open_file_and_reconcile(&path).expect("open");
+        let gate = Gate::open(audit, Box::new(ManualClock::new(1, 0))).expect("gate");
+        let cap = OwnerInputCap::from_local_stdin(&io::stdin().lock());
+        let mut session = Session::new(gate, X0xClient::new(MockTransport::new()), cap)
+            .with_reconciliation(reconciliation);
+        let mut out = Vec::new();
+        run_interactive(&mut session, &mut Cursor::new(b"/quit\n"), &mut out).expect("run");
+        let out = String::from_utf8(out).expect("utf8");
+        let notice = out.find("removed 9 trailing bytes").expect("notice shown");
+        assert!(notice < out.find("fae> ").expect("prompt"), "{out}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
