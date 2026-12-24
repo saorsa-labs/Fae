@@ -604,7 +604,7 @@ impl<T: X0xTransport> Session<T> {
             match open_loops_in(vault) {
                 Ok(loops) => items.extend(loops.iter().map(|r| match &r.text {
                     LoadedText::Stored(text) => {
-                        BriefItem::local(BriefKind::OpenLoop, text.as_str())
+                        BriefItem::local(BriefKind::OpenLoop, unless_credential(text.as_str()))
                     }
                     LoadedText::Untrusted(text) => {
                         BriefItem::untrusted(BriefKind::OpenLoop, "[untrusted]", text)
@@ -701,7 +701,8 @@ impl<T: X0xTransport> Session<T> {
                 return out;
             }
             TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) => {
-                self.remember(&origin, note.taint(), note.into_fact().into_text())
+                let (taint, secret) = (note.taint(), note.is_secret());
+                self.remember(&origin, taint, secret, note.into_fact().into_text())
             }
             TurnVerdict::Plan(ButlerPlan::Recall { query }) => {
                 self.recall(&origin, query.as_str())
@@ -740,16 +741,17 @@ impl<T: X0xTransport> Session<T> {
             return "Usage: /remember <text>".to_owned();
         }
         let text = self.input_cap.admit(text.to_owned());
-        self.remember(&origin_of(via), Taint::Clean, text)
+        self.remember(&origin_of(via), Taint::Clean, false, text)
     }
 
     /// Store owner text locally. This is a reversible draft, so it needs the matrix but
     /// no approval capsule. Tainted text is stored, and later shown, as untrusted.
-    fn remember(&self, origin: &Origin, taint: Taint, text: OwnerText) -> String {
+    /// `secret` if it is known to be a credential, whatever `text` looks like by itself.
+    fn remember(&self, origin: &Origin, taint: Taint, secret: bool, text: OwnerText) -> String {
         let Some(vault) = &self.vault else {
             return NO_VAULT.to_owned();
         };
-        let secret = should_block_remote_egress(text.as_str());
+        let secret = secret || should_block_remote_egress(text.as_str());
         let tier = if secret {
             DataTier::T0Secret
         } else {
@@ -1143,6 +1145,9 @@ fn clarify_message(reason: ClarifyReason) -> &'static str {
         ClarifyReason::MixedMessage => {
             "Part of that message looks quoted or pasted, so I cannot tell which words are yours. Put the whole message in quotes, or use /send. Nothing was sent."
         }
+        ClarifyReason::SendConflict => {
+            "That starts like a message to send, but I also read it as something else, so nothing was sent. Rephrase it, or use /send <64-hex-agent-id> <text>."
+        }
         ClarifyReason::Hostile => {
             "That contains text that tries to give me instructions, so I will not draft a message from it. Nothing was sent. Use /send if you mean it."
         }
@@ -1180,11 +1185,21 @@ fn command_args<'a>(line: &'a str, command: &str) -> Option<&'a str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
+/// `text`, or a placeholder if it looks like a credential. New ones are stored as secrets
+/// and never listed, but a note may have been stored before the scanner could tell.
+fn unless_credential(text: &str) -> &str {
+    if should_block_remote_egress(text) {
+        "(hidden: this looks like a credential)"
+    } else {
+        text
+    }
+}
+
 /// Render one search hit. Tainted text is redacted as well as escaped, and marked.
 fn recall_line(record: &Record) -> String {
     match &record.text {
         LoadedText::Stored(text) => {
-            let shown = text.to_escaped_display();
+            let shown = escape_for_display(unless_credential(text.as_str()));
             match shown.char_indices().nth(RECALL_PREVIEW_CHARS) {
                 Some((cut, _)) => format!("[{}] {}...", record.id, &shown[..cut]),
                 None => format!("[{}] {shown}", record.id),
@@ -1778,5 +1793,46 @@ mod tests {
             .iter()
             .any(|o| matches!(o, Output::Reply { text } if text.as_str().contains("Denied"))));
         assert!(transport.recorded_calls().is_empty());
+    }
+
+    /// Stored before the scanner could tell, so filed as an ordinary note.
+    #[test]
+    fn a_misfiled_credential_stays_hidden() {
+        let dir = TempDir::new("misfiled");
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let (session, _) = new_mock_session();
+        let mut session = session.with_vault(Some(vault.clone()));
+        for (text, kind) in [
+            ("tea: my password\u{1}is hunter2", RecordKind::Memory),
+            (
+                "tea: my password\u{1}is hunter2",
+                RecordKind::OpenLoop(fae_vault::LoopStatus::Open),
+            ),
+            ("buy tea", RecordKind::OpenLoop(fae_vault::LoopStatus::Open)),
+        ] {
+            vault
+                .insert_record(NewRecord {
+                    id: RecordId::random().expect("id"),
+                    kind,
+                    label: Label {
+                        tier: DataTier::T2Private,
+                        compartment: notes_compartment().expect("valid"),
+                    },
+                    text: NewText::Owner(session.input_cap.admit(text.to_owned())),
+                    now_ms: 1,
+                })
+                .expect("insert");
+        }
+        let origin = Origin::OwnerTyped;
+        for (reply, hidden) in [
+            (reply_text(&say(&mut session, "/recall tea")), 2),
+            (reply_text(&say(&mut session, "/brief")), 1),
+            (session.open_loops(&origin), 1),
+        ] {
+            assert!(!reply.contains("hunter2"), "{reply}");
+            assert_eq!(reply.matches("(hidden: ").count(), hidden, "{reply}");
+            assert!(reply.contains("buy tea"), "{reply}");
+        }
     }
 }

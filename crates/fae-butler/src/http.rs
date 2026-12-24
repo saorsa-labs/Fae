@@ -214,7 +214,7 @@ impl Response {
                 if available == 0 {
                     break;
                 }
-                self.check_size(out.len() + available)?;
+                self.check_size(out.len().saturating_add(available))?;
                 self.exact(available, &mut out)?;
             },
             Framing::Chunked => loop {

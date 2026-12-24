@@ -1,6 +1,7 @@
 //! Deterministic pre-masker. Hides quoted, pasted, forwarded, fenced, tagged and JSON
 //! text before the Tier-1 model sees an utterance, and records that it was there.
 
+use std::fmt;
 use std::ops::Range;
 
 use fae_gate::Taint;
@@ -78,7 +79,7 @@ struct Mask {
 /// Rules run on a folded copy: invisible characters removed, fullwidth ASCII narrowed,
 /// line separators unified. Every folded byte maps back to the original text, so spans
 /// are always cut from the original.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Utterance<'a> {
     owner: &'a OwnerText,
     folded: String,
@@ -89,6 +90,17 @@ pub struct Utterance<'a> {
     masks: Vec<Mask>,
     view: MaskedView,
     taint: Taint,
+}
+
+/// Leaves out the text, which may hold credentials.
+impl fmt::Debug for Utterance<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Utterance")
+            .field("owner", self.owner)
+            .field("masks", &self.masks)
+            .field("taint", &self.taint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Utterance<'a> {

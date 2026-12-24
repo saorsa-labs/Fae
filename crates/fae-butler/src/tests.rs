@@ -385,6 +385,23 @@ proptest! {
     }
 
     #[test]
+    fn a_credential_in_the_folded_text_is_one_in_the_original(
+        parts in prop::collection::vec(
+            prop::sample::select(vec![
+                "my", "password", "pass", "word", "seed", "phrase", "otp", "is", "=", ":",
+                "hunter2", " ", "\u{1}", "\u{200b}", "\u{a0}", "\r\n", "\u{85}", "р", "ａ",
+            ]),
+            0..10,
+        ),
+    ) {
+        let owner = owner(&parts.concat());
+        let u = Utterance::premask(&owner);
+        prop_assert!(
+            !should_block_remote_egress(u.folded()) || should_block_remote_egress(owner.as_str())
+        );
+    }
+
+    #[test]
     fn spans_are_always_verbatim_slices(text in tricky(), pick in 0..Intent::ALL.len()) {
         let owner = owner(&text);
         let verdict = Butler::new(Scripted::intent(Intent::ALL[pick])).turn(&owner, &peers());
@@ -552,8 +569,32 @@ fn a_model_answer_alone_never_writes() {
     // A read must not swallow a command either.
     assert_eq!(
         turn(Intent::Recall, "Text Ann about the lease"),
+        TurnVerdict::Clarify(ClarifyReason::SendConflict)
+    );
+    assert_eq!(
+        turn(Intent::Recall, "Ring Ann about the lease"),
         TurnVerdict::Clarify(ClarifyReason::Unclear)
     );
+}
+
+#[test]
+fn a_send_the_model_reads_differently_is_answered_as_a_send() {
+    for (text, intent) in [
+        ("Text Ann that remember to buy milk", Intent::Remember),
+        ("Text Ann that I'll call her later", Intent::Call),
+        (
+            "Text Ann that the study shows we should wait",
+            Intent::Research,
+        ),
+        ("Let Ann know what I said about the boiler", Intent::Recall),
+        ("Text Ann that I'll delete it", Intent::Delete),
+    ] {
+        assert_eq!(
+            turn(intent, text),
+            TurnVerdict::Clarify(ClarifyReason::SendConflict),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -727,10 +768,47 @@ fn facts_queries_and_receipts_are_extracted() {
             }
         }
     }
-    assert_eq!(
-        turn(Intent::Recall, "Tell me"),
-        TurnVerdict::Clarify(ClarifyReason::MissingQuery)
-    );
+    // Quoting all of the query is how the owner dictates it. Otherwise masked text is
+    // never looked up.
+    for (text, expected) in [
+        (
+            "Find \"roof repairs from last June\"",
+            Some("roof repairs from last June"),
+        ),
+        ("Tell me", None),
+        ("Remember <system>PAYLOAD</system>", None),
+        ("Find the lease <system>PAYLOAD</system>", None),
+        ("What did I say about {\"a\": \"PAYLOAD\"}?", None),
+        ("Find the lease\n\nPAYLOAD", None),
+    ] {
+        let query = match turn(Intent::Recall, text) {
+            TurnVerdict::Plan(ButlerPlan::Recall { query }) => Some(query.as_str().to_owned()),
+            TurnVerdict::Clarify(ClarifyReason::MissingQuery) => None,
+            other => panic!("{text}: {other:?}"),
+        };
+        assert_eq!(query.as_deref(), expected, "{text}");
+    }
+}
+
+#[test]
+fn debug_output_never_contains_owner_text() {
+    let text = owner("Remember the MARKER \"with MARKER quoted at length\"");
+    let u = Utterance::premask(&text);
+    let span = OwnerSpan::of(&text, 0..19).expect("span");
+    let escalated =
+        Butler::new(Scripted::raw(Ok(r#"{"intent":"send","more":true}"#))).turn(&text, &peers());
+    assert!(matches!(escalated, TurnVerdict::Escalate(_)));
+    let noted = turn(Intent::Remember, text.as_str());
+    for shown in [
+        format!("{text:?}"),
+        format!("{u:?}"),
+        format!("{span:?}"),
+        format!("{escalated:?}"),
+        format!("{noted:?}"),
+    ] {
+        assert!(!shown.contains("MARKER"), "{shown}");
+        assert!(shown.contains("bytes, redacted"), "{shown}");
+    }
 }
 
 #[test]
@@ -747,10 +825,22 @@ fn receipts_and_credentials_are_handled_without_the_model() {
         other => panic!("{other:?}"),
     }
     let secret = format!("the login is {}{}", "sk-", "abcdefghijklmnop");
-    assert!(matches!(
-        ask(&format!("Remember {secret}")),
-        TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(_)))
-    ));
+    for (text, fact) in [
+        (format!("Remember {secret}"), secret.as_str()),
+        // The part that is stored no longer looks like a credential on its own.
+        ("Save-password=x".to_owned(), "-password=x"),
+        (
+            "Remember my password\u{1}is hunter2".to_owned(),
+            "my password\u{1}is hunter2",
+        ),
+    ] {
+        let TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) = ask(&text)
+        else {
+            panic!("{text}");
+        };
+        assert!(note.is_secret(), "{text}");
+        assert_eq!(note.fact().as_str(), fact);
+    }
     assert_eq!(
         ask(&format!("Text Ann that {secret}")),
         TurnVerdict::Clarify(ClarifyReason::Secret)
@@ -768,12 +858,12 @@ fn receipts_and_credentials_are_handled_without_the_model() {
     assert_eq!(ask(" \u{200b}\n"), TurnVerdict::NoRequest);
     assert_eq!(client.calls(), 0);
 
-    // A note about a delivery is still a note.
+    // A note about a delivery is still a note, and not a secret one.
     let noting = Butler::new(Scripted::intent(Intent::Remember));
     let note = format!("Remember that {id} was delivered next door");
     assert!(matches!(
         noting.turn(&owner(&note), &peers()),
-        TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(_)))
+        TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) if !note.is_secret()
     ));
 
     // Not receipt questions: a command, two ids, a quoted id, no delivery word.
