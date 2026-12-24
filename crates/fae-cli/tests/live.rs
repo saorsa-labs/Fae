@@ -232,7 +232,11 @@ fn print_times(what: &str, mut times: Vec<Duration>) {
 #[ignore = "needs a llama-server at FAE_LLAMA_URL"]
 fn natural_language_works_with_the_real_model() {
     let Ok(url) = std::env::var("FAE_LLAMA_URL") else {
-        println!("skipped: FAE_LLAMA_URL is not set");
+        // Not with `println!`, which is hidden for a test that passes.
+        let _ = writeln!(
+            std::io::stderr(),
+            "\nSKIPPED, nothing was tested: FAE_LLAMA_URL is not set"
+        );
         return;
     };
     let server = ButlerUrl::parse(&url).expect("FAE_LLAMA_URL").socket_addr();

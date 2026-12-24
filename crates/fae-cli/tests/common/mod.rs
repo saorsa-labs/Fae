@@ -520,8 +520,13 @@ impl FakeLlama {
                     Llama::Raw(raw) => raw,
                     Llama::Forward(server) => {
                         let start = Instant::now();
-                        let response =
-                            relay(server, &body).unwrap_or_else(|e| format!("relay failed: {e}"));
+                        let response = relay(server, &body).unwrap_or_else(|e| {
+                            let problem = format!("relay failed: {e}");
+                            format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{problem}",
+                                problem.len()
+                            )
+                        });
                         let answer = (completion_text(&response), start.elapsed());
                         shared.lock().unwrap().relayed.push(answer);
                         response

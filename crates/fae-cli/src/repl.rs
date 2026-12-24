@@ -13,7 +13,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,13 @@ const PASTE_GAP: Duration = Duration::from_millis(100);
 ///
 /// Tests queue lines before they are read, and say themselves which ones follow.
 const PASTE_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 200 });
+
+/// How long a marked paste may stall before the owner is told what Fae is waiting for.
+const PASTE_HINT_AFTER: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+
+const PASTE_HINT: &str = "(Reading a paste. Press Enter to finish it.)";
+
+const PASTE_NOT_ENDED: &str = "The end of that paste was not marked, so everything you enter still counts as pasted. When the paste is over, type \"end\" and the code in the prompt.";
 
 /// Lines read ahead of the session.
 const QUEUED_LINES: usize = 64;
@@ -135,7 +142,8 @@ impl Pending {
     }
 }
 
-fn approval_code() -> Result<String, getrandom::Error> {
+/// A code that text written before it was shown cannot contain.
+fn random_code() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 3];
     getrandom::fill(&mut bytes)?;
     let mut code = String::with_capacity(6);
@@ -143,6 +151,14 @@ fn approval_code() -> Result<String, getrandom::Error> {
         let _ = write!(code, "{b:02x}");
     }
     Ok(code)
+}
+
+/// A code for the next prompt. Without one the session cannot go on.
+fn code_or_stop<T: X0xTransport>(session: &mut Session<T>) -> Result<String, String> {
+    random_code().map_err(|e| {
+        let _ = session.retract_all_and_stop();
+        format!("cannot make a code for the prompt: {e}")
+    })
 }
 
 /// Everything entered at one prompt.
@@ -155,27 +171,46 @@ struct Entry {
     marked: bool,
     /// See [`is_typed_command`].
     typed_command: bool,
-    /// The paste in it was ended by an empty line and not by its marker.
-    unfinished: bool,
+    /// A paste is still open after it: an empty line came where the end marker should be.
+    paste_open: bool,
 }
 
 /// Read the rest of what `first` begins. Returns it with the first line that is not part
 /// of it, if that has already arrived.
 ///
 /// Every line that follows directly belongs to it. If `markers` count, so does every line
-/// up to the end of a paste, however long that takes. The owner may have erased the end
-/// marker, so an empty line that arrives by itself ends a paste too.
+/// up to the end of a paste, however long that takes; `writer` gets a hint if it stalls.
+/// The owner may have erased the end marker, so an empty line that arrives by itself ends
+/// the entry too, but not the paste.
+///
+/// `paste_open` says that an earlier entry ended like that. It is not waited for again,
+/// because the owner may be typing by now.
 ///
 /// Stops collecting once the text is over [`MAX_PASTE_BYTES`], and leaves it over.
-fn read_entry(input: &Receiver<Line>, first: String, markers: bool) -> (Entry, Option<Line>) {
+fn read_entry<W: Write>(
+    input: &Receiver<Line>,
+    first: String,
+    markers: bool,
+    mut paste_open: bool,
+    writer: &mut W,
+) -> io::Result<(Entry, Option<Line>)> {
     let mut raw = first;
+    // A paste that began in this entry, and has to end in it.
     let mut open = markers && is_paste_open_after(&raw, false);
-    let (mut several, mut unfinished, mut held) = (false, false, None);
+    paste_open = markers && is_paste_open_after(&raw, paste_open);
+    let (mut several, mut hinted, mut held) = (false, false, None);
     loop {
-        let next = if open {
-            input.recv().ok()
-        } else {
-            input.recv_timeout(PASTE_SETTLE).ok()
+        let wait = if open { PASTE_HINT_AFTER } else { PASTE_SETTLE };
+        let next = match input.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) if open => {
+                if !hinted {
+                    writeln!(writer, "{PASTE_HINT}")?;
+                    writer.flush()?;
+                    hinted = true;
+                }
+                continue;
+            }
+            other => other.ok(),
         };
         match next {
             Some(Line {
@@ -183,10 +218,10 @@ fn read_entry(input: &Receiver<Line>, first: String, markers: bool) -> (Entry, O
                 follows,
             }) if follows || open => {
                 if !follows && more.trim().is_empty() {
-                    unfinished = true;
                     break;
                 }
                 open = markers && is_paste_open_after(&more, open);
+                paste_open = markers && is_paste_open_after(&more, paste_open);
                 several |= !without_markers(&more).trim().is_empty();
                 if raw.len() <= MAX_PASTE_BYTES {
                     raw.push_str(&more);
@@ -207,10 +242,10 @@ fn read_entry(input: &Receiver<Line>, first: String, markers: bool) -> (Entry, O
         several,
         // Any escape sequence: cut-off or nested markers must not pass as typed text.
         marked: markers && raw.contains('\u{1b}'),
-        typed_command: !several && !open && is_typed_command(&raw),
-        unfinished,
+        typed_command: !several && !paste_open && is_typed_command(&raw),
+        paste_open,
     };
-    (entry, held)
+    Ok((entry, held))
 }
 
 fn is_paste_open_after(line: &str, open: bool) -> bool {
@@ -242,6 +277,9 @@ fn is_typed_command(raw: &str) -> bool {
 /// ends: a paste rarely ends with a newline, so its last line waits until the owner presses
 /// Enter. The one exception is a typed slash command with pasted arguments.
 ///
+/// If a marked paste has no end marker, everything after it counts as pasted until the
+/// marker arrives or the owner types the code in the prompt, which no paste can contain.
+///
 /// If stdin is not a terminal, all plain language counts as pasted. Slash commands and
 /// answers are explicit there and are taken line by line, except that a slash command after
 /// plain text is part of that text.
@@ -257,11 +295,15 @@ pub fn run<T: X0xTransport, W: Write>(
     let mut pending: Option<Pending> = None;
     let mut held: Option<Line> = None;
     let mut after_paste = false;
+    // While a paste has not ended, the code that ends it.
+    let mut open_paste: Option<String> = None;
 
     loop {
-        match &pending {
-            Some(ask) => write!(writer, "confirm [approve {} / decline]> ", ask.code),
-            None => write!(writer, "fae> "),
+        // An answer would count as pasted while a paste is open, so that has to end first.
+        match (&open_paste, &pending) {
+            (Some(code), _) => write!(writer, "still pasting [end {code}]> "),
+            (None, Some(ask)) => write!(writer, "confirm [approve {} / decline]> ", ask.code),
+            (None, None) => write!(writer, "fae> "),
         }
         .and_then(|()| writer.flush())
         .map_err(|e| e.to_string())?;
@@ -287,18 +329,34 @@ pub fn run<T: X0xTransport, W: Write>(
         if text.trim().is_empty() {
             continue;
         }
+        if let Some(code) = &open_paste {
+            if text.split_whitespace().eq(["end", code.as_str()]) {
+                open_paste = None;
+                after_paste = false;
+                continue;
+            }
+        }
 
         let mut pasted = false;
         if stdin_is_terminal {
-            let (entry, next) = read_entry(input, text, true);
+            let was_open = open_paste.is_some();
+            let (entry, next) =
+                read_entry(input, text, true, was_open, writer).map_err(|e| e.to_string())?;
             held = next;
             let grouped = follows || entry.several;
-            pasted = grouped || after_paste || (entry.marked && !entry.typed_command);
+            pasted = was_open || grouped || after_paste || (entry.marked && !entry.typed_command);
             // Whether the next line counts as pasted too.
-            after_paste = entry.unfinished || (grouped && !entry.marked);
+            after_paste = grouped && !entry.marked;
+            if !entry.paste_open {
+                open_paste = None;
+            } else if !was_open {
+                open_paste = Some(code_or_stop(session)?);
+                writeln!(writer, "{PASTE_NOT_ENDED}").map_err(|e| e.to_string())?;
+            }
             text = entry.text;
         } else if pending.is_none() && !text.trim_start().starts_with('/') {
-            let (entry, next) = read_entry(input, text, false);
+            let (entry, next) =
+                read_entry(input, text, false, false, writer).map_err(|e| e.to_string())?;
             held = next;
             pasted = true;
             text = entry.text;
@@ -352,19 +410,11 @@ pub fn run<T: X0xTransport, W: Write>(
         writer.flush().map_err(|e| e.to_string())?;
         show(session.confirm_shown(), writer)?;
         if let Some((ask_id, shown_sha256)) = ask {
-            match approval_code() {
-                Ok(code) => {
-                    pending = Some(Pending {
-                        ask_id,
-                        shown_sha256,
-                        code,
-                    });
-                }
-                Err(e) => {
-                    let _ = session.retract_all_and_stop();
-                    return Err(format!("cannot make an approval code: {e}"));
-                }
-            }
+            pending = Some(Pending {
+                ask_id,
+                shown_sha256,
+                code: code_or_stop(session)?,
+            });
         }
         if session.is_stopped() {
             return Ok(());
@@ -519,8 +569,8 @@ mod tests {
     }
     use Arrives::{Late, Together, Typed};
 
-    /// An owner at a terminal. `{code}` stands for the code in the prompt, and `<<` and
-    /// `>>` for the paste markers.
+    /// An owner at a terminal, who also reacts to [`PASTE_HINT`]. `{code}` stands for the
+    /// code in the prompt, and `<<` and `>>` for the paste markers.
     struct Owner {
         out: Vec<u8>,
         script: std::vec::IntoIter<(String, Arrives)>,
@@ -534,12 +584,16 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             let out = String::from_utf8(self.out.clone()).expect("utf8");
-            let Some(prompt) = out.lines().last().filter(|_| out.ends_with("> ")) else {
+            let waiting = out.ends_with("> ") || out.ends_with(&format!("{PASTE_HINT}\n"));
+            let Some(prompt) = out.lines().last().filter(|_| waiting) else {
                 return Ok(());
             };
-            let code = prompt
-                .strip_prefix("confirm [approve ")
-                .map_or("", |rest| &rest[..6]);
+            // What the owner types is not echoed here, so a line can hold several prompts.
+            let code = ["confirm [approve ", "still pasting [end "]
+                .iter()
+                .filter_map(|start| Some(prompt.rfind(start)? + start.len()))
+                .max()
+                .map_or("", |at| &prompt[at..at + 6]);
             while let Some((text, arrives)) = self.script.next() {
                 let text = text
                     .replace("{code}", code)
@@ -854,14 +908,95 @@ mod tests {
             ("<<Hello", Typed),
             ("Text Ann that PAYLOAD", Late),
             ("", Late),
-            // Could still be a slow paste.
+            // Could still be a slow paste, for as long as it likes.
             ("Text Ann that PAYLOAD", Typed),
+            ("", Typed),
+            ("/remember PAYLOAD", Typed),
+            ("Text Ann that PAYLOAD", Typed),
+            ("end", Typed),
+            ("end 000000", Typed),
+            // Only the code in the prompt shows that the owner is back.
+            (" end  {code}", Typed),
             ("Text Ann that hi", Typed),
         ];
         let (out, _) = at_terminal(&model, script);
         assert_eq!(out.matches("CONFIRM").count(), 1, "{out}");
+        assert_eq!(out.matches(PASTE_NOT_ENDED).count(), 1, "{out}");
+        assert_eq!(out.matches(PASTED_COMMAND).count(), 1, "{out}");
         assert!(!out.contains("PAYLOAD"), "{out}");
-        assert_eq!(model.seen().len(), 3);
+        assert_eq!(model.seen().len(), 6);
+    }
+
+    #[test]
+    fn a_paste_stays_open_after_an_empty_line_until_its_end_marker() {
+        for last in ["Text Ann that PAYLOAD>>", ">>"] {
+            let script = vec![
+                ("<<Hello", Typed),
+                ("", Late),
+                ("Text Ann that PAYLOAD", Typed),
+                ("Text Ann that PAYLOAD", Typed),
+                (last, Typed),
+                ("Text Ann that hi", Typed),
+                ("approve {code}", Typed),
+            ];
+            let (out, transport) = at_terminal(&Model::new("send"), script);
+            assert_eq!(out.matches("CONFIRM").count(), 1, "{out}");
+            assert!(!out.contains("PAYLOAD"), "{out}");
+            assert_eq!(sends(&transport), 1, "{out}");
+        }
+        // Another paste that is marked properly shows it too, but does not act itself.
+        let script = vec![
+            ("<<Hello", Typed),
+            ("", Late),
+            ("/send <<PAYLOAD>>", Typed),
+            ("/status", Typed),
+        ];
+        let (out, _) = at_terminal(&Model::new("send"), script);
+        assert!(out.contains(PASTED_COMMAND), "{out}");
+        assert!(out.contains("x0xd health="), "{out}");
+    }
+
+    #[test]
+    fn an_answer_with_an_unended_paste_declines_and_leaves_the_paste_open() {
+        let script = vec![
+            (SEND, Typed),
+            ("<<approve {code}", Typed),
+            ("", Late),
+            (SEND, Typed),
+            ("end {code}", Typed),
+            (SEND, Typed),
+        ];
+        let (out, transport) = at_terminal(&Model::new("none"), script);
+        assert!(out.contains("Declined."), "{out}");
+        assert_eq!(out.matches("CONFIRM").count(), 2, "{out}");
+        assert_eq!(sends(&transport), 0);
+
+        // A paste without any text is no answer. The confirmation waits until it is over.
+        let script = vec![
+            (SEND, Typed),
+            ("<<", Typed),
+            ("", Late),
+            ("end {code}", Typed),
+            ("approve {code}", Typed),
+        ];
+        let (out, transport) = at_terminal(&Model::new("none"), script);
+        assert_eq!(out.matches("still pasting [end ").count(), 1, "{out}");
+        assert_eq!(sends(&transport), 1, "{out}");
+    }
+
+    #[test]
+    fn a_stalled_paste_says_what_it_is_waiting_for() {
+        // The last line of a paste waits in the terminal until the owner presses Enter.
+        let script = vec![("<<Hello", Typed), ("there>>", Typed), ("/status", Typed)];
+        let model = Model::new("none");
+        let (out, _) = at_terminal(&model, script);
+        assert_eq!(out.matches(PASTE_HINT).count(), 1, "{out}");
+        assert_eq!(model.seen().len(), 1);
+        assert!(out.contains("x0xd health="), "{out}");
+        // Nothing to say if it all arrives at once.
+        let script = vec![("<<Hello", Typed), ("there>>", Together)];
+        let (out, _) = at_terminal(&model, script);
+        assert!(!out.contains(PASTE_HINT), "{out}");
     }
 
     #[test]

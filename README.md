@@ -95,6 +95,7 @@ At a terminal, the REPL turns on [bracketed paste](https://en.wikipedia.org/wiki
 - **A pasted slash command is not run, and pasted plain language cannot send or save anything**, on one line or several. Type the command yourself; pasting its arguments is fine, as in `/send ` followed by a pasted agent id.
 - **Every confirmation, also for `/send`, needs a random code** that appears only in its prompt, typed and not pasted: `approve 3fa91c`. A plain `yes`, a wrong code, a pasted answer or any other line declines.
 - **Several lines that arrive together are read as one pasted text**, so masking sees all of it. Without paste marks, the line right after them counts as pasted too.
+- **A marked paste lasts until its end mark.** If it stalls, Fae says that it is waiting; press Enter to finish it. If you erased the end mark, an empty line gets you a prompt back, but what you enter still counts as pasted until you type the code in that prompt: `end 3fa91c`.
 
 Some terminals do not mark pastes, and with `TERM=dumb` or redirected output Fae does not ask them to. Lines that arrive together are still recognised there, but a single line pasted on its own looks typed. If it reads `Text Bob that…`, the confirmation is the only check, so read it before you type the code. If it reads `Remember…`, the note is saved without a confirmation.
 
@@ -121,7 +122,15 @@ It fails at once if the server has another model file or context size.
 
 ## Credentials
 
-Text is scanned for API keys, private keys, seed phrases, passwords and the like before it is stored, sent, or shown to the model. The scan also sees through the usual disguises: control, zero-width and bidirectional characters inside a word, unusual spaces, fullwidth letters, and Cyrillic or Greek letters that look like Latin ones.
+Text is scanned for API keys, private keys, seed phrases, passwords and the like before it is stored, sent, or shown to the model. The scan also sees through the usual disguises:
+
+- control, zero-width, bidirectional, private-use and other characters that show nothing or a blank, whether they split a word or stand for a space
+- unusual spaces and fullwidth letters
+- the Cyrillic and Greek letters that look most like Latin ones, dotless `ı`, and single-letter Roman numerals such as `ⅰ`
+
+Other lookalikes, such as mathematical or circled letters and letters with added accents, are not recognised. In text with real Russian or Greek in it, `ОТР` written wholly in lookalikes counts as a one-time code only directly before a number of 6 to 8 digits, because it is also the name of a broadcaster.
+
+What Fae does with such text:
 
 - `/send` refuses such text, and `/remember` stores it as a secret.
 - In text from peers a plain credential is replaced by a marker. If it was disguised, the whole text is withheld, because cutting out only the visible part could leave the rest.
@@ -144,7 +153,7 @@ The file must be a regular file with no group or other permissions, at most 256 
 A DM whose payload is `fae-envelope/1`, a newline, and `PeerEnvelope` JSON is a signed envelope. `/inbox` opens it only if the sender verified by `x0xd` matches the envelope, the signature matches that sender's pinned key, and its id was never accepted before, including in earlier runs.
 
 - An accepted envelope is shown once, in full except for redacted secrets, and marked untrusted. `/inbox` re-reads the last 100 DMs, so later it appears as already received.
-- It counts as received only after it was written out. If Fae is stopped before that, the next `/inbox` shows it again, and the audit log then has two `envelope_accepted` records for it.
+- It counts as received only after it was written out. If Fae is stopped before that is recorded, the next `/inbox` shows it again, and the audit log then has two `envelope_accepted` records for it, but no `replayed_envelope`.
 - Opening an envelope is recorded in the audit log before anything is shown. If that fails, it is not shown and can be opened later.
 - An envelope that arrives again in a new DM is recorded as `replayed_envelope`. Reading the same DM again is not.
 - A rejected envelope is reported without its content, and never shown as a plain DM. Without `--pinned-keys` every envelope is rejected.
@@ -154,7 +163,7 @@ A DM whose payload is `fae-envelope/1`, a newline, and `PeerEnvelope` JSON is a 
 
 `/inbox` always lists the last 100 DMs. What it has written out counts as read, and `/brief` leaves it out from then on. Reading a brief marks nothing as read.
 
-With a vault this survives restarts, for the latest 1,024 DMs; without one it lasts as long as the process. It relies on the `msg_id` that `x0xd` gives each DM. From an `x0xd` that sends none, every DM stays unread, and rereading an envelope is recorded as a replay each time.
+With a vault this survives restarts, for the latest 1,024 DMs; without one, for as many until Fae exits. It relies on the `msg_id` that `x0xd` gives each DM. From an `x0xd` that sends none, every DM stays unread, and rereading an envelope is recorded as a replay each time.
 
 ## Vault
 
@@ -163,7 +172,7 @@ With a vault this survives restarts, for the latest 1,024 DMs; without one it la
 - **Back up the key file.** Without it the vault cannot be read, and there is no key rotation yet.
 - A missing vault is an error without `--init-vault`: starting a new one would discard replay history.
 - The vault file reveals row counts and sizes, and roughly how many DMs were read, but no content, compartment, tier, recipient, envelope id, or DM id. Restoring an older copy of the file is not detectable.
-- Replay entries are never evicted. New envelopes are refused beyond 16,384 per sender or 262,144 in total.
+- Replay entries are never evicted. New envelopes are refused beyond 16,384 per sender or 262,144 in total, counting those that are accepted but not recorded yet.
 
 ## Startup reconciliation
 
