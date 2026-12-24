@@ -1,8 +1,10 @@
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <Metal/Metal.h>
 #include <errno.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
+#import <objc/runtime.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -144,14 +146,50 @@ uint32_t fae_ui_probe_glyph_changed(void) {
     return changed ? 1 : 0;
 }
 
+static NSPasteboard *g_clipboard;
+
+static NSPasteboard *own_clipboard(id self, SEL sel) {
+    (void)self; (void)sel;
+    return g_clipboard;
+}
+
+static void release_clipboard(void) { [g_clipboard releaseGlobally]; }
+
+uint32_t fae_ui_probe_clipboard(const uint8_t *text, size_t n) {
+    @autoreleasepool {
+        if (!g_clipboard) {
+            Method general = class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard));
+            g_clipboard = [NSPasteboard pasteboardWithUniqueName];
+            if (!general || !g_clipboard) return 0;
+            atexit(release_clipboard);
+            method_setImplementation(general, (IMP)own_clipboard);
+        }
+        NSString *string = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding];
+        [g_clipboard clearContents];
+        return NSPasteboard.generalPasteboard == g_clipboard && [g_clipboard setString:string forType:NSPasteboardTypeString];
+    }
+}
+
+uint32_t fae_ui_probe_take_hotkey(void) {
+    EventHotKeyRef ref = NULL;
+    EventHotKeyID name = {.signature = 'prob', .id = 1};
+    return RegisterEventHotKey(kVK_ANSI_F, cmdKey | optionKey | controlKey, name, GetApplicationEventTarget(),
+                               kEventHotKeyExclusive, &ref) == noErr;
+}
+
+void fae_ui_probe_terminate(void) { [NSApp terminate:nil]; }
+
 void fae_ui_probe_command_key(uint64_t host, uint8_t key) {
     NSString *text = [NSString stringWithFormat:@"%c", key];
+    unsigned short code = kVK_ANSI_H;
+    if (key == 'q') code = kVK_ANSI_Q;
+    else if (key == 'v') code = kVK_ANSI_V;
     NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
                                  modifierFlags:NSEventModifierFlagCommand
                                      timestamp:NSProcessInfo.processInfo.systemUptime
                                   windowNumber:panel_of(host).windowNumber context:nil
                                     characters:text charactersIgnoringModifiers:text isARepeat:NO
-                                       keyCode:key == 'q' ? 12 : 4];
+                                       keyCode:code];
     [NSApp postEvent:event atStart:NO];
 }
 

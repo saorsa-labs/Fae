@@ -64,7 +64,7 @@ pub fn step_roundtrip(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_u
         }
         10 => {
             run.expect("the parked message is sent", a.m.decided == 3 && alerted(a, "Sent DM"))
-            fae_ui.send(mut r, mut a, .BarEdited { text: "é".repeat(2_049) })
+            fae_ui.send(mut r, mut a, .BarEdited { text: "é".repeat(2_049), how: .Typed { inserted: 4_098 } })
             fae_ui.send(mut r, mut a, .BarEnter)
             wait_ms(mut a, 200)
         }
@@ -363,19 +363,22 @@ pub fn step_faults(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.A
         2 => {
             run.expect("the glyph is busy until the turn ends, though a reply has come", glyph_says("Fae, busy") && a.m.replies.len() == 1)
             let _ = Probe.glyph_changed()
-            fae_ui.send(mut r, mut a, .BarEdited { text: "another" })
+            // It is not reading now, so most of this has to wait in fae-ui.
+            run.expect("more than the pipe holds is accepted", write_backlog())
+            fae_ui.send(mut r, mut a, .BarEdited { text: "another", how: .Typed { inserted: 7 } })
             fae_ui.send(mut r, mut a, .BarEnter)
-            wait_ms(mut a, 700)
+            wait_ms(mut a, 1_500)
         }
         3 => {
             run.expect("a second request has to wait, and is not lost", a.m.draft == "another" && !a.m.notice.is_empty())
             run.expect("the turn ended with both replies", a.m.outstanding.is_empty() && a.m.replies.len() == 2)
             run.expect("calm and busy have different pictures", glyph_says("Fae, calm") && Probe.glyph_changed() == 1)
-            fae_ui.send(mut r, mut a, .BarEdited { text: "" })
+            fae_ui.send(mut r, mut a, .BarEdited { text: "", how: .Typed { inserted: 0 } })
             type_line(mut r, "many")
             wait_ms(mut a, 1_000)
         }
         4 => {
+            run.expect("fae read all that waited, in order", !a.m.down && a.m.alerts.is_empty())
             run.expect("all 40 long replies of one turn are kept", a.m.replies.len() == 40 && a.m.replies[0].len() == 4_096 && a.m.outstanding.is_empty())
             type_line(mut r, "forge")
             wait_ms(mut a, 400)
@@ -469,10 +472,138 @@ pub fn step_sending(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.
         }
         3 => {
             run.expect("the approval is with fae", a.m.approving() && glyph_says("Fae, busy"))
+            run.expect("more than the pipe holds is accepted", write_backlog())
             run.expect("the menu quits", menu("Quit Fae"))
             run.quitting = true
             wait_ms(mut a, 1_000)
         }
         _ => run.expect("the menu quits", false)
+    }
+}
+
+/// Notes and pastes, against real `fae` with a new vault.
+pub fn step_notes(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 200) }
+        1 => {
+            run.expect("fae has started, and the Bar has the keyboard", a.m.outstanding.is_empty() && a.m.focused)
+            type_line(mut r, "/remember typed tea")
+            wait_ms(mut a, 900)
+        }
+        2 => {
+            run.expect("the Stage has the keyboard and arms", a.m.face is .Stage && a.m.focused && a.m.is_armed())
+            run.expect("a note is shown on the Stage first", a.m.cards.len() == 1 && a.m.cards[0].shown == "Save this note? typed tea")
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 400)
+        }
+        3 => {
+            run.expect("Return saved it", a.m.decided == 1 && a.m.face is .Bar && alerted(a, "Remembered (id "))
+            run.expect("this check has its own clipboard", paste(mut r, "/remember pasted\ntea"))
+            wait_ms(mut a, 200)
+        }
+        4 => {
+            run.expect("Cmd+V fills the field and counts as a paste", a.m.draft == "/remember pasted tea" && a.m.draft_is_pasted())
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 400)
+        }
+        5 => {
+            run.expect("a pasted command is not run", a.m.face is .Bar && a.m.cards.is_empty() && a.m.outstanding.is_empty() && replied(a, "Pasted commands are not run"))
+            type_text(mut r, "/remember ")
+            let _ = paste(mut r, "bag of tea")
+            wait_ms(mut a, 200)
+        }
+        6 => {
+            run.expect("a typed command may have pasted arguments", a.m.draft == "/remember bag of tea" && !a.m.draft_is_pasted())
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 400)
+        }
+        7 => {
+            run.expect("that note is shown first too", a.m.face is .Stage && a.m.cards.len() == 1 && a.m.cards[0].shown == "Save this note? bag of tea")
+            run.expect("Decline accepts a press", press(r.window_handle(.Panel), "Decline") == 1)
+            wait_ms(mut a, 400)
+        }
+        8 => {
+            run.expect("it was not saved", alerted(a, "Not saved."))
+            type_line(mut r, "/recall tea")
+            wait_ms(mut a, 400)
+        }
+        _ => {
+            run.expect("only the approved note is in the vault", replied(a, "typed tea") && !replied(a, "pasted tea") && !replied(a, "bag of tea"))
+            run.done = true
+        }
+    }
+}
+
+/// An approval that does not fit the Stage, from `scripts/fake-fae.py`.
+pub fn step_long(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    let host = r.window_handle(.Panel)
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 200) }
+        1 => { type_line(mut r, "long"); wait_ms(mut a, 900) }
+        2 => {
+            run.expect("the dwell is over, but the end has not been seen", a.m.is_armed() && !a.m.seen_end())
+            run.expect("Approve is disabled", ax_has(dump_ax(host), ["\"label\":\"Approve\"", "\"enabled\":false"]))
+            run.expect("nothing says that Approve is ready", a.unlocks_said == 0)
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 100)
+        }
+        3 => {
+            run.expect("Return is refused", a.m.decided == 0 && a.m.blocked == 1)
+            post_key(mut r, PAGE_DOWN, false)
+            wait_ms(mut a, 400)
+        }
+        4 => {
+            run.expect("one Page Down is not enough", !a.m.can_approve())
+            for _ in 0..12 { post_key(mut r, PAGE_DOWN, false) }
+            wait_ms(mut a, 600)
+        }
+        5 => {
+            run.expect("the end unlocks Approve", a.m.can_approve() && ax_has(dump_ax(host), ["\"label\":\"Approve\"", "\"enabled\":true"]))
+            run.expect("that was announced once", a.unlocks_said == 1)
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 200)
+        }
+        _ => {
+            run.expect("Return approves", a.m.decided == 1 && a.m.approving())
+            run.done = true
+        }
+    }
+}
+
+/// Something that could not be set up. `main` has taken the shortcut before fae-ui asks for it.
+pub fn step_startup(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => {
+            run.expect("the Glyph asks for attention, though fae is fine", glyph_says("Fae, new reply") && a.m.glyph() is .Attention && !a.m.down)
+            run.expect("the menu opens the Bar", menu("Open Bar"))
+            wait_ms(mut a, 400)
+        }
+        _ => {
+            run.expect("the Bar says that the shortcut is taken", a.m.alerts.len() == 1 && ax_has(dump_ax(r.window_handle(.Panel)), ["Ctrl+Opt+Cmd+F is not available"]))
+            run.expect("having been read, it no longer asks for attention", glyph_says("Fae, calm"))
+            run.done = true
+        }
+    }
+}
+
+/// Logs out while `fae` is sending an approved message and its stdin is full. The driver looks for the file
+/// that `scripts/fake-fae.py` writes once it is through, which is after this process has ended.
+pub fn step_logout(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    match run.step {
+        0 => { fae_ui.send(mut r, mut a, .Hotkey); wait_ms(mut a, 200) }
+        1 => { type_line(mut r, "ask"); wait_ms(mut a, 800) }
+        2 => {
+            run.expect("the ask arms", a.m.is_armed())
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 200)
+        }
+        _ => {
+            run.expect("the approval is with fae", a.m.approving())
+            run.expect("more than the pipe holds is accepted", write_backlog())
+            run.expect("fae is still running", Probe.pid_alive(run.child) == 1)
+            // It would end this process with status 0, whatever failed before.
+            if run.failures == 0 { Probe.terminate() }
+            run.done = true
+        }
     }
 }

@@ -268,6 +268,13 @@ pub enum Input {
         via: Via,
         text: BoundedText<4096>,
     },
+    /// Text that the client's user pasted, or may have. It is never run as a command, and
+    /// cannot send or save anything.
+    ///
+    /// A kind of its own and not a [`Via`], so that a `Decide` cannot carry it.
+    Pasted {
+        text: BoundedText<4096>,
+    },
     Decide {
         ask_id: AskId,
         via: Via,
@@ -364,6 +371,9 @@ mod tests {
                 via: Via::Speech,
                 text: BoundedText::new("hello").expect("fits"),
             },
+            Input::Pasted {
+                text: BoundedText::new("two\nlines").expect("fits"),
+            },
             Input::Decide {
                 ask_id: AskId::new("ask-1").expect("fits"),
                 via: Via::Typed,
@@ -444,6 +454,35 @@ mod tests {
         assert!(serde_json::from_str::<Four>(r#""ab\ncd""#).is_err());
         assert!(serde_json::from_reader::<_, Four>(Cursor::new(br#""abcde""#)).is_err());
         assert!(serde_json::from_str::<Four>("\"\u{e9}\u{e9}\u{e9}\"").is_err());
+    }
+
+    #[test]
+    fn pasted_text_is_bounded_and_can_never_be_a_decision() {
+        let pasted =
+            |text: &str| parse_input_line(&format!(r#"{{"type":"pasted","text":"{text}"}}"#));
+        assert_eq!(
+            pasted("hi").expect("valid"),
+            Input::Pasted {
+                text: BoundedText::new("hi").expect("fits")
+            }
+        );
+        assert!(pasted(&"a".repeat(4096)).is_ok());
+        assert!(pasted(&"a".repeat(4097)).is_err());
+
+        let digest = shown_sha256("x");
+        for bad in [
+            r#"{"type":"pasted"}"#.to_owned(),
+            r#"{"type":"pasted","text":"hi","via":"typed"}"#.to_owned(),
+            r#"{"type":"say","via":"pasted","text":"hi"}"#.to_owned(),
+            format!(
+                r#"{{"type":"decide","ask_id":"a","via":"pasted","choice":"approve","shown_sha256":"{digest}"}}"#
+            ),
+            format!(
+                r#"{{"type":"pasted","text":"hi","ask_id":"a","choice":"approve","shown_sha256":"{digest}"}}"#
+            ),
+        ] {
+            assert!(parse_input_line(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

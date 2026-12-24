@@ -82,6 +82,9 @@ const NO_VAULT: &str =
 
 const PASTED_WRITE: &str = "Pasted or piped text, including the line right after a paste, cannot send or save anything. Type the request again, or use a slash command. Nothing was done.";
 
+const PASTED_COMMAND: &str =
+    "Pasted commands are not run. Type the command; you can paste its arguments. Nothing was done.";
+
 /// Selected backend transport for `fae`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -93,6 +96,8 @@ pub enum TransportKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliConfig {
     pub jsonl: bool,
+    /// Ask before storing a note in `--jsonl` mode, see [`Session::set_confirm_notes`].
+    pub confirm_notes: bool,
     pub transport: TransportKind,
     pub api: LoopbackAddr,
     pub token_file: Option<PathBuf>,
@@ -122,6 +127,9 @@ pub struct VaultConfig {
 /// The live `x0x` transport also requires `--audit <PATH>`: irreversible sends
 /// must leave a durable Intent/Settlement trail. Only `mock` may audit in memory.
 ///
+/// `--confirm-notes` needs `--jsonl`: a terminal always asks, and piped plain text has no
+/// way to answer.
+///
 /// `--vault` and `--vault-key-file` are optional but must be given together. A missing
 /// vault is an error unless `--init-vault` is given, because silently starting a new one
 /// would also discard replay history.
@@ -131,6 +139,7 @@ where
     S: AsRef<str>,
 {
     let mut jsonl = false;
+    let mut confirm_notes = false;
     let mut transport: Option<TransportKind> = None;
     let mut api = LoopbackAddr::parse("127.0.0.1:12700")
         .map_err(|e| format!("internal default loopback error: {e}"))?;
@@ -146,6 +155,7 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_ref() {
             "--jsonl" => jsonl = true,
+            "--confirm-notes" => confirm_notes = true,
             "--transport" => {
                 let val = iter.next().ok_or_else(|| {
                     "missing value for --transport (expected mock|x0x)".to_owned()
@@ -216,6 +226,12 @@ where
         }
     }
 
+    if confirm_notes && !jsonl {
+        return Err(
+            "--confirm-notes requires --jsonl (at a terminal, Fae always asks before saving)"
+                .to_owned(),
+        );
+    }
     let transport = match (jsonl, transport) {
         (true, None) => {
             return Err(
@@ -258,6 +274,7 @@ where
 
     Ok(CliConfig {
         jsonl,
+        confirm_notes,
         transport,
         api,
         token_file,
@@ -269,9 +286,10 @@ where
 }
 
 pub fn usage_text() -> &'static str {
-    "Usage: fae [--jsonl] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]] [--pinned-keys PATH] [--butler-url http://127.0.0.1:PORT]\n\
+    "Usage: fae [--jsonl [--confirm-notes]] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]] [--pinned-keys PATH] [--butler-url http://127.0.0.1:PORT]\n\
      --audit is required for the live x0x transport (the default on a terminal).\n\
      --transport is required with --jsonl or when stdin is not a terminal.\n\
+     --confirm-notes asks before saving a note, as a terminal does; for programs with a person at them.\n\
      --init-vault creates the vault and its key file if they do not exist yet.\n\
      --pinned-keys lists known peers; envelope keys in it need --vault on the live transport.\n\
      --butler-url sends plain-language input to a llama-server you started on this machine."
@@ -379,9 +397,9 @@ impl<T: X0xTransport> Session<T> {
     /// Whether the owner has to confirm each note before it is stored. Off by default.
     ///
     /// A note is a reversible draft that needs no capsule from the gate, so this proves only
-    /// that the owner is there. It is for a terminal, where a pasted `/remember` can look
-    /// typed. If on, a note is dropped if
-    /// anything else is said before it is approved.
+    /// that the owner is there. It is for a terminal or a desktop client, where a pasted
+    /// `/remember` can look typed. If on, a note is dropped if anything else is said before
+    /// it is approved.
     pub fn set_confirm_notes(&mut self, confirm: bool) {
         self.confirm_notes = confirm;
     }
@@ -473,6 +491,17 @@ impl<T: X0xTransport> Session<T> {
                 }
             }
             Input::Say { via, text } => self.handle_say(via, text),
+            Input::Pasted { text } => {
+                // Framed like `Say`, so that a client can tell when the turn has ended.
+                let mut out = vec![Output::Status {
+                    state: State::Thinking,
+                }];
+                out.extend(self.handle_pasted(text));
+                out.push(Output::Status {
+                    state: State::Ready,
+                });
+                out
+            }
             Input::Decide {
                 ask_id,
                 via,
@@ -483,7 +512,7 @@ impl<T: X0xTransport> Session<T> {
         }
     }
 
-    /// Handle text that the owner may not have written, such as a multi-line paste. It is
+    /// Handle text that the owner may not have written, such as a paste. It is
     /// never run as a command, and natural language in it can neither send nor save.
     pub fn handle_pasted(&mut self, text: BoundedText<4096>) -> Vec<Output> {
         if self.stopped {
@@ -492,6 +521,10 @@ impl<T: X0xTransport> Session<T> {
             }];
         }
         let mut out = self.drop_held_notes();
+        if text.as_str().trim_start().starts_with('/') {
+            out.push(reply_truncated(PASTED_COMMAND));
+            return out;
+        }
         let text = self.input_cap.admit(text.into_inner());
         let Some(butler) = &self.butler else {
             out.push(supported_commands());
@@ -1951,7 +1984,7 @@ mod tests {
         let mut no_vault = session.with_vault(None);
         assert_eq!(reply_text(&say(&mut no_vault, "/remember tea")), NO_VAULT);
 
-        // `--jsonl` does not ask: approving is the client's business there.
+        // `--jsonl` does not ask unless told to: a program there may have nobody to ask.
         let (session, _) = new_mock_session();
         let mut session = session.with_vault(Some(vault.clone()));
         let input = r#"{"type":"say","via":"typed","text":"/remember tea"}"#;
@@ -1963,6 +1996,55 @@ mod tests {
         assert!(out.contains("Remembered (id "), "{out}");
         assert!(!out.contains("Save this note?"), "{out}");
         assert_eq!(saved(&vault), 1);
+    }
+
+    fn pasted(session: &mut Session<MockTransport>, text: &str) -> Vec<Output> {
+        session.handle_input(Input::Pasted {
+            text: BoundedText::new(text).expect("fits"),
+        })
+    }
+
+    #[test]
+    fn pasted_input_is_a_framed_turn_that_runs_no_command() {
+        let dir = TempDir::new("pasted");
+        let (mut session, audit, vault) = asking_session(&dir);
+        let framed = |outs: &[Output]| {
+            let status = |state| Output::Status { state };
+            outs.first() == Some(&status(State::Thinking))
+                && outs.last() == Some(&status(State::Ready))
+        };
+        let peer = AgentId::from_bytes([0x42; 32]);
+        for command in [
+            "/remember tea",
+            "  /remember tea",
+            "\n/remember tea",
+            "/recall tea",
+            &format!("/send {peer} hello"),
+        ] {
+            let outs = pasted(&mut session, command);
+            assert!(framed(&outs), "{outs:?}");
+            assert_eq!(reply_text(&outs), PASTED_COMMAND);
+            assert!(session.open_asks.is_empty());
+        }
+        // Without a butler, plain language has nobody to read it.
+        let outs = pasted(&mut session, "tea");
+        assert!(framed(&outs), "{outs:?}");
+        assert_eq!(reply_text(&outs), reply_text(&[supported_commands()]));
+        assert_eq!((saved(&vault), audit.lines().len()), (0, 0));
+
+        // Like anything else that is said, a paste drops a note that waits.
+        let (ask_id, ..) = asked(&say(&mut session, "/remember tea"));
+        let outs = pasted(&mut session, "/remember tea");
+        assert!(framed(&outs), "{outs:?}");
+        assert!(outs.contains(&Output::Retract { ask_id }), "{outs:?}");
+
+        session.handle_input(Input::Stop {});
+        assert_eq!(
+            pasted(&mut session, "tea"),
+            [Output::Status {
+                state: State::Stopped
+            }]
+        );
     }
 
     /// Stored before the scanner could tell, so filed as an ordinary note.
@@ -2536,7 +2618,12 @@ mod tests {
         assert!(parse_args(["--jsonl"], true).is_err());
         let cfg = parse_args(["--jsonl", "--transport", "mock"], false).expect("valid");
         assert!(cfg.jsonl);
+        assert!(!cfg.confirm_notes);
         assert_eq!(cfg.transport, TransportKind::Mock);
+        let asking = ["--jsonl", "--confirm-notes", "--transport", "mock"];
+        assert!(parse_args(asking, false).expect("valid").confirm_notes);
+        let err = parse_args(&asking[1..], true).unwrap_err();
+        assert!(err.contains("requires --jsonl"), "{err}");
     }
 
     #[test]

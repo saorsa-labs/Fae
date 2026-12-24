@@ -22,6 +22,7 @@ uint32_t fae_ui_preflight(void);
 // If fae_ui_startup_ok has not been called after `ms`, says so on stderr and exits with `code`.
 void     fae_ui_startup_deadline(uint64_t ms, uint32_t code);
 void     fae_ui_startup_ok(void);
+// One instance per user, whatever TMPDIR says. FAE_UI_LOCK_DIR moves the lock file, for tests only.
 // 1 locked, 0 another instance has it, 2 the lock file cannot be used. Held until the process ends.
 uint32_t fae_ui_lock(void);
 
@@ -58,12 +59,13 @@ int32_t  fae_ui_child_fd(uint32_t which);
 // Bytes read; 0 at end of file, which also closes the descriptor; -1 when drained.
 // What comes from stderr is also copied to this process's stderr.
 int64_t  fae_ui_child_read(uint32_t which, uint8_t *buf, size_t n);
-// 1 if all of it was written. Never blocks: a fae that cannot take a line is killed, and end of file on
-// its stdout follows.
+// Never blocks: what the pipe has no room for is written later, in order. 0 if fae's stdin is closed. Then
+// it is killed, unless an approval is with it, and end of file on its stdout follows.
 uint32_t fae_ui_child_write(const uint8_t *line, size_t n);
 // An approval is with fae: killing it now could leave a send with an unknown outcome.
 void     fae_ui_child_deciding(uint32_t on);
-// Sends `stop`, closes stdin and waits up to `ms` for the process to end, then kills its group.
+// Sends `stop`, closes stdin and waits up to `ms` for the process to end, then kills its group. A logout
+// does the same, but leaves a fae that has an approval to finish by itself.
 // Returns its wait status (see waitpid), or -1 if there was no child.
 int32_t  fae_ui_child_stop(uint64_t ms);
 void     fae_ui_error_text(int32_t code, uint8_t *buf, size_t cap);

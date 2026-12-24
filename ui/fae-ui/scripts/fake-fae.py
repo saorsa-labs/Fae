@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Stands in for `fae --jsonl` in `fae-ui-check faults` and `sending`: does on cue what real fae rarely does.
+"""Stands in for `fae --jsonl` in some runs of `fae-ui-check`: does on cue what real fae rarely does.
 
-Each `say` text is a cue. Everything else follows fae-io-v1.
+Each `say` text is a cue. Everything else follows fae-io-v1. If FAKE_FAE_SENT names a file, it is created
+once an approved message has been sent.
 """
 import hashlib
 import json
+import os
+import pathlib
 import signal
 import sys
 import time
@@ -47,7 +50,7 @@ def say(cue):
 
 
 def main():
-    if sys.argv[1:] != ["--jsonl", "--transport", "mock"]:
+    if sys.argv[1:] != ["--jsonl", "--confirm-notes", "--transport", "mock"]:
         sys.exit(f"fake-fae: unexpected arguments {sys.argv[1:]}")
     send(type="status", state="ready")
     for line in sys.stdin:
@@ -60,6 +63,8 @@ def main():
         elif kind == "decide":
             if frame["choice"] == "approve":
                 time.sleep(4)
+                if marker := os.environ.get("FAKE_FAE_SENT"):
+                    pathlib.Path(marker).touch()
                 print("fake-fae: sent", file=sys.stderr)
                 send(type="reply", text="Sent DM.")
                 continue

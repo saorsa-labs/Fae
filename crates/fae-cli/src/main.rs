@@ -36,10 +36,18 @@ fn run() -> Result<(), String> {
         .butler_url
         .map(|url| Butler::new(LlamaClient::new(url)));
 
+    let mode = if config.jsonl {
+        Mode::Jsonl {
+            confirm_notes: config.confirm_notes,
+        }
+    } else {
+        Mode::Repl
+    };
+
     match config.transport {
         TransportKind::Mock => {
             let client = X0xClient::new(MockTransport::new());
-            drive_session(runtime, client, butler, config.jsonl)
+            drive_session(runtime, client, butler, mode)
         }
         TransportKind::X0x => {
             let token = match &config.token_file {
@@ -49,16 +57,22 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let client = X0xClient::new(LoopbackHttp::new(config.api, token));
-            drive_session(runtime, client, butler, config.jsonl)
+            drive_session(runtime, client, butler, mode)
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Repl,
+    Jsonl { confirm_notes: bool },
 }
 
 fn drive_session<T: X0xTransport>(
     runtime: Runtime,
     client: X0xClient<T>,
     butler: Option<Butler>,
-    jsonl: bool,
+    mode: Mode,
 ) -> Result<(), String> {
     let stdin = io::stdin();
     let mut writer = io::stdout().lock();
@@ -69,7 +83,8 @@ fn drive_session<T: X0xTransport>(
         .with_butler(butler)
         .with_reconciliation(runtime.reconciliation);
 
-    if jsonl {
+    if let Mode::Jsonl { confirm_notes } = mode {
+        session.set_confirm_notes(confirm_notes);
         return session.run_jsonl(&mut stdin.lock(), &mut writer);
     }
 

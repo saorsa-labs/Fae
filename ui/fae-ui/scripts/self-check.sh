@@ -3,6 +3,7 @@
 #
 #   FAE=PATH/TO/fae scripts/self-check.sh
 #
+# With HIDDEN_ONLY=1 it stops before the first check that shows a window or takes the keyboard.
 # IDLE_MS sets how long the idle count lasts, 20000 by default. Every fae started here uses
 # `--transport mock`. Only processes this script started are ever signalled.
 set -uo pipefail
@@ -17,12 +18,12 @@ fae=$(cd "$(dirname "$fae")" && pwd)/$(basename "$fae")
 out=$(mktemp -d "${TMPDIR:-/tmp}/fae-ui-check.XXXXXX") || exit 2
 
 # run NAME WANTED_STATUS SECONDS CMD...: runs CMD, kills it (and only it) after SECONDS. Each run has a
-# TMPDIR, and so a single-instance lock, of its own.
+# single-instance lock of its own.
 run() {
     local name=$1 want=$2 limit=$3 pid timer got
     shift 3
     mkdir -p "$out/$name.tmp"
-    TMPDIR=$out/$name.tmp "$@" >"$out/$name.jsonl" 2>"$out/$name.err" &
+    FAE_UI_LOCK_DIR=$out/$name.tmp "$@" >"$out/$name.jsonl" 2>"$out/$name.err" &
     pid=$!
     ( sleep "$limit" & s=$!; trap 'kill $s; exit' TERM; wait $s; kill -9 "$pid" ) >/dev/null 2>&1 &
     timer=$!
@@ -67,7 +68,7 @@ lifecycle() {
     local name=life-$1 want=$2 log=$out/life-$1.jsonl ui child got
     shift 2
     mkdir -p "$out/$name.tmp"
-    TMPDIR=$out/$name.tmp build/fae-ui --fae "$fae" --start-hidden --log "$log" -- --transport mock 2>"$out/$name.err" &
+    FAE_UI_LOCK_DIR=$out/$name.tmp build/fae-ui --fae "$fae" --start-hidden --log "$log" -- --transport mock 2>"$out/$name.err" &
     ui=$!
     if ! until_true 50 has_fae "$log"; then
         kill -9 "$ui" 2>/dev/null
@@ -77,7 +78,7 @@ lifecycle() {
     child=$(fae_pid "$log")
     # Two instances would fight over the hotkey and share an audit log.
     if [ "$name" = life-TERM ]; then
-        TMPDIR=$out/$name.tmp build/fae-ui --fae "$fae" -- --transport mock 2>"$out/second.err"
+        FAE_UI_LOCK_DIR=$out/$name.tmp build/fae-ui --fae "$fae" -- --transport mock 2>"$out/second.err"
         verdict second-instance "status $?" grep -q "already running" "$out/second.err"
     fi
     "$@" "$ui"
@@ -88,6 +89,42 @@ lifecycle() {
     verdict "$name" "exit $got, wanted $want" test "$got" -eq "$want"
     verdict "$name-orphan" "fae $child is still running" gone "$child"
 }
+
+# As lifecycle, but started without standard streams, as launchd or a careless parent may do.
+closed_stdio() {
+    local log=$out/closed-stdio.jsonl ui child
+    mkdir -p "$out/closed-stdio.tmp"
+    FAE_UI_LOCK_DIR=$out/closed-stdio.tmp build/fae-ui --fae "$fae" --start-hidden --log "$log" -- --transport mock <&- >&- 2>&- &
+    ui=$!
+    # The second `ready` answers a `hello`, so fae has both its stdin and its stdout.
+    until_true 50 heard_twice "$log"
+    verdict closed-stdio "fae did not answer" heard_twice "$log"
+    child=$(fae_pid "$log")
+    kill -TERM "$ui"
+    until_true 50 gone "$ui" || kill -9 "$ui" 2>/dev/null
+    wait "$ui" 2>/dev/null
+    until_true 30 gone "${child:-0}"
+    verdict closed-stdio-orphan "fae $child is still running" gone "${child:-0}"
+}
+heard_twice() { [ "$(cat "$1" 2>/dev/null | grep -c '"event":"from_fae","kind":"status"')" -ge 2 ]; }
+
+# The real lock, so both starts share it with any fae-ui already in use. Then neither gets it, which proves
+# the same.
+one_per_user() {
+    local log=$out/per-user.jsonl first
+    mkdir -p "$out/tmp-a" "$out/tmp-b"
+    TMPDIR=$out/tmp-a build/fae-ui --fae "$fae" --start-hidden --log "$log" -- --transport mock 2>"$out/per-user.err" &
+    first=$!
+    until_true 50 has_fae_or_gone "$log" "$first"
+    TMPDIR=$out/tmp-b build/fae-ui --fae "$fae" --start-hidden -- --transport mock 2>"$out/per-user-second.err" &
+    local second=$!
+    until_true 30 gone "$second" || kill -TERM "$second"
+    wait "$second"
+    verdict per-user-lock "a second fae-ui started" grep -q "already running" "$out/per-user-second.err"
+    kill -TERM "$first" 2>/dev/null
+    wait "$first" 2>/dev/null
+}
+has_fae_or_gone() { has_fae "$1" || gone "$2"; }
 
 # None of these shows a window.
 run no-transport 2 5 build/fae-ui
@@ -100,13 +137,26 @@ lifecycle INT 130 kill -INT &
 lifecycle HUP 129 kill -HUP &
 lifecycle KILL 137 kill -KILL &
 lifecycle quit-event 0 quit_event &
+closed_stdio &
+one_per_user &
 wait
+
+finish() {
+    echo
+    grep -h '"event":"focus"\|"event":"front_lost"\|"event":"idle"\|"ok":false' "$out"/*.jsonl
+    echo "logs: $out"
+    [ ! -e "$out/failed" ]
+    exit
+}
+[ -z "${HIDDEN_ONLY:-}" ] || finish
 
 # Shows the Bar for its first second, then counts while the others run.
 run idle 0 $((idle_ms / 1000 + 20)) build/fae-ui-check idle --fae "$fae" --idle-ms "$idle_ms" &
 sleep 3
 # Most of it is a wait after the panel is gone.
 run sending 0 20 build/fae-ui-check sending --fae "$PWD/scripts/fake-fae.py" &
+sleep 3
+FAKE_FAE_SENT=$out/logout.sent run logout 0 20 build/fae-ui-check logout --fae "$PWD/scripts/fake-fae.py" &
 sleep 3
 if scripts/seed-audit.py "$fae" "$out/audit.jsonl"; then
     run roundtrip 0 30 build/fae-ui-check roundtrip --fae "$fae" --audit "$out/audit.jsonl"
@@ -117,12 +167,12 @@ run dwell 0 30 build/fae-ui-check dwell --fae "$fae"
 run a11y 0 30 build/fae-ui-check a11y --fae "$fae"
 run a11y-voiceover 0 30 build/fae-ui-check a11y --fae "$fae" --voiceover-mode
 run faults 0 30 build/fae-ui-check faults --fae "$PWD/scripts/fake-fae.py"
+run notes 0 30 build/fae-ui-check notes --fae "$fae" --new-vault "$out/vault"
+run long 0 30 build/fae-ui-check long --fae "$PWD/scripts/fake-fae.py"
+run startup 0 30 build/fae-ui-check startup --fae "$fae"
 run focus-100 0 30 build/fae-ui-check focus --fae "$fae" --gap-ms 100
 run focus-200 0 30 build/fae-ui-check focus --fae "$fae" --gap-ms 200
 wait
 verdict sending-finished "fae was killed while sending" grep -q "fake-fae: sent" "$out/sending.err"
-
-echo
-grep -h '"event":"focus"\|"event":"front_lost"\|"event":"idle"\|"ok":false' "$out"/*.jsonl
-echo "logs: $out"
-[ ! -e "$out/failed" ]
+verdict logout-finished "fae was killed while sending" until_true 50 test -e "$out/logout.sent"
+finish

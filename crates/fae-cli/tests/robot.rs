@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use ed25519_dalek::SigningKey;
 use fae_gate::{AuditLog, EnvelopeKind, Outcome, PeerEnvelope};
+use fae_io_v1::{Choice, Input, Output, Via};
 use fae_membrane::AgentId;
 use fae_x0x::ENVELOPE_DM_PREFIX;
 
@@ -84,6 +85,64 @@ fn memory_sends_and_receipts_survive_a_crash_and_restarts() {
         assert!(!audit.contains(text));
         assert!(!vault.windows(text.len()).any(|w| w == text.as_bytes()));
     }
+}
+
+#[test]
+fn confirm_notes_asks_before_saving_and_a_paste_saves_nothing() {
+    let dir = TempDir::new("confirm-notes");
+    let daemon = FakeDaemon::start();
+    let mut args = with_init(&args(&dir, &daemon.addr));
+    args.push("--confirm-notes".to_owned());
+    let peer = AgentId::from_bytes([0x42; 32]).to_hex();
+    let mut fae = Robot::start(&args);
+
+    for text in ["/remember pasted tea", &format!("/send {peer} pasted tea")] {
+        let frames = fae.paste(text);
+        let [Output::Reply { text: reply }] = frames.as_slice() else {
+            panic!("expected one reply, got {frames:?}");
+        };
+        assert!(reply.as_str().contains("not run"), "{reply}");
+    }
+
+    // Declined, approved with the digest of something else, and dropped by the next request.
+    let ask = fae.say("/remember declined tea");
+    assert_eq!(
+        fae.decide(ask, Choice::Decline),
+        "Save this note? declined tea"
+    );
+    assert!(matches!(fae.next(), Output::Retract { .. }));
+    assert_eq!(fae.next_reply(), "Not saved.");
+
+    let Output::Ask { ask_id, .. } = fae.say("/remember forged tea") else {
+        panic!("expected an ask");
+    };
+    fae.write(&Input::Decide {
+        ask_id,
+        via: Via::Typed,
+        choice: Choice::Approve,
+        shown_sha256: fae_io_v1::shown_sha256("Save this note? other tea"),
+    });
+    assert!(matches!(fae.next(), Output::Retract { .. }));
+    assert!(fae.next_reply().starts_with("Not saved: "));
+
+    let Output::Ask { ask_id: old, .. } = fae.say("/remember dropped tea") else {
+        panic!("expected an ask");
+    };
+    let frames = fae.say_all("/recall tea");
+    assert_eq!(frames[0], Output::Retract { ask_id: old });
+    assert!(
+        matches!(&frames[1..], [Output::Reply { text }] if text.as_str() == "Nothing found."),
+        "{frames:?}"
+    );
+
+    let ask = fae.say("/remember approved tea");
+    fae.decide(ask, Choice::Approve);
+    assert!(fae.next_reply().starts_with("Remembered (id "));
+    let recalled = fae.command("/recall tea");
+    assert!(recalled.ends_with("approved tea"), "{recalled}");
+    assert_eq!(recalled.lines().count(), 1, "{recalled}");
+    assert_eq!(daemon.delivered(), 0);
+    fae.stop();
 }
 
 const SENDER: AgentId = AgentId::from_bytes([8; 32]);

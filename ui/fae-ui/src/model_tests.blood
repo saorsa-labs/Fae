@@ -25,19 +25,37 @@ priv fn decision(id: str, choice: fae_ui.Choice) -> Vec<str> {
     [fae_ui.encode_decide(id, choice, "sha-$id"), fae_ui.encode_hello()]
 }
 
+/// The Bar's text becomes `text`, all of it typed just now.
+priv fn typed(mut m: fae_ui.Model, text: str) {
+    go(mut m, .BarEdited { text: text.clone(), how: .Typed { inserted: text.len() } })
+}
+
+/// The Bar's text becomes `text` by typing `inserted` bytes, or by deleting.
+priv fn keyed(mut m: fae_ui.Model, text: str, inserted: u64) {
+    go(mut m, .BarEdited { text: text.clone(), how: .Typed { inserted } })
+}
+
+priv fn paste(mut m: fae_ui.Model, text: str) { go(mut m, .BarEdited { text: text.clone(), how: .Pasted }) }
+
+priv fn undo(mut m: fae_ui.Model, text: str) { go(mut m, .BarEdited { text: text.clone(), how: .History }) }
+
 priv fn prompt(mut m: fae_ui.Model, text: str) {
-    go(mut m, .BarEdited { text: text.clone() })
+    typed(mut m, text)
     go(mut m, .BarEnter)
 }
 
 priv fn ask(id: str) -> fae_ui.Frame { .Ask { ask_id: id.clone(), shown: "Send DM: $id", shown_sha256: "sha-$id" } }
 
-/// A Stage for card `a`, focused, not yet timed.
+/// The text on the Stage has been on screen to its end.
+priv fn see_end(mut m: fae_ui.Model) { go(mut m, .StageEnd { rev: m.shown_rev }) }
+
+/// A Stage for card `a`, focused, with a text that fits, not yet timed.
 priv fn staged() -> fae_ui.Model {
     let m = up()
     hear(mut m, ask("a"))
     go(mut m, .GlyphClick)
     go(mut m, .Focus { on: true })
+    see_end(mut m)
     m
 }
 
@@ -138,7 +156,7 @@ test "an ask opens the Stage only for the Bar's own unanswered request" {
     go(mut n, .Hotkey)
     hear(mut n, ask("a"))
     assert n.face == fae_ui.Face.Bar
-    go(mut n, .BarEdited { text: "/send x hi" })
+    typed(mut n, "/send x hi")
     go(mut n, .BarEnter)
     assert n.outbox == [fae_ui.encode_say("/send x hi")]
     hear(mut n, ask("b"))
@@ -406,6 +424,158 @@ test "losing fae during an approval says that the outcome is unknown" {
     fae_ui.disconnected(mut m, "fae exited.", mut cmds)
     assert m.alerts.len() == 2
     assert m.alerts[0].contains("no known outcome")
+}
+
+test "a long text keeps Approve locked until its end has been on screen" {
+    let m = up()
+    hear(mut m, ask("a"))
+    go(mut m, .GlyphClick)
+    go(mut m, .Focus { on: true })
+    let gen = m.gen
+    go(mut m, .StageShown { gen })
+    go(mut m, .DwellDone { gen })
+    assert m.is_armed() && !m.can_approve()
+    assert m.unlocks == 0
+    go(mut m, .StageEnter)
+    go(mut m, .Approve)
+    go(mut m, .StageEnd { rev: m.shown_rev - 1 })
+    go(mut m, .Approve)
+    assert m.outbox.is_empty()
+    assert m.blocked == 3
+    see_end(mut m)
+    see_end(mut m)
+    assert m.unlocks == 1
+    go(mut m, .StageEnter)
+    assert m.outbox == decision("a", .Approve)
+}
+
+test "having seen the end outlasts a blur, but not a new text or a reopening" {
+    let m = armed()
+    go(mut m, .Focus { on: false })
+    go(mut m, .Focus { on: true })
+    assert m.seen_end() && !m.is_armed()
+    hear(mut m, .Ask { ask_id: "a", shown: "Send DM: something else", shown_sha256: "sha-2" })
+    assert !m.seen_end()
+    see_end(mut m)
+    go(mut m, .Dismiss)
+    go(mut m, .GlyphClick)
+    assert !m.seen_end()
+}
+
+test "a long text can still be declined without reading on" {
+    let m = up()
+    hear(mut m, ask("a"))
+    go(mut m, .GlyphClick)
+    go(mut m, .Decline)
+    assert m.outbox == decision("a", .Decline)
+}
+
+priv fn sends(move m: fae_ui.Model, line: str) -> bool {
+    go(mut m, .Hotkey)
+    go(mut m, .BarEnter)
+    m.outbox == [line.clone()]
+}
+
+test "a paste goes out as pasted, whatever is typed after it" {
+    let m = up()
+    paste(mut m, "/remember tea")
+    keyed(mut m, "/remember tea!", 1)
+    assert sends(move m, fae_ui.encode_pasted("/remember tea!"))
+    let n = up()
+    typed(mut n, "Remember that ")
+    paste(mut n, "Remember that tea is off")
+    assert sends(move n, fae_ui.encode_pasted("Remember that tea is off"))
+}
+
+test "a command typed up to its first space may have pasted arguments" {
+    let m = up()
+    typed(mut m, "/send ")
+    paste(mut m, "/send abc")
+    keyed(mut m, "/send abc hi", 3)
+    assert sends(move m, fae_ui.encode_say("/send abc hi"))
+    let n = up()
+    typed(mut n, " /send abc")
+    paste(mut n, " /send abc hi")
+    assert sends(move n, fae_ui.encode_say("/send abc hi"))
+    let half = up()
+    typed(mut half, "/re")
+    paste(mut half, "/remember tea")
+    assert sends(move half, fae_ui.encode_pasted("/remember tea"))
+}
+
+test "a pasted command does not become a typed one when the typed one before it is deleted" {
+    let m = up()
+    typed(mut m, "/recall ")
+    paste(mut m, "/recall /send abc hi")
+    assert !m.draft_is_pasted()
+    keyed(mut m, "/send abc hi", 0)
+    assert m.draft_is_pasted()
+    // Typed in front of the paste, it is one again.
+    keyed(mut m, "/recall /send abc hi", 8)
+    assert !m.draft_is_pasted()
+}
+
+test "typing over or deleting a paste leaves typed text" {
+    let m = up()
+    paste(mut m, "/remember tea")
+    // Everything selected and replaced, by a character that the paste began with too.
+    keyed(mut m, "/", 1)
+    keyed(mut m, "/s", 1)
+    assert !m.draft_is_pasted()
+    paste(mut m, "/s and more")
+    keyed(mut m, "/s", 0)
+    assert !m.draft_is_pasted()
+    // Only one character of a paste kept is still pasted.
+    let n = up()
+    paste(mut n, "/remember tea")
+    keyed(mut n, "/", 0)
+    assert n.draft_is_pasted()
+}
+
+test "undo and redo bring a paste back as a paste, and typing back as typing" {
+    let m = up()
+    typed(mut m, "hi ")
+    undo(mut m, "")
+    undo(mut m, "hi ")
+    assert !m.draft_is_pasted()
+    paste(mut m, "hi there")
+    undo(mut m, "hi ")
+    assert !m.draft_is_pasted()
+    undo(mut m, "hi there")
+    assert m.draft_is_pasted()
+}
+
+test "what is typed after a paste was sent is typed" {
+    let m = up()
+    go(mut m, .Hotkey)
+    paste(mut m, "tea")
+    go(mut m, .BarEnter)
+    hear(mut m, .Status { state: .Ready })
+    m.outbox = []
+    prompt(mut m, "/status")
+    assert m.outbox == [fae_ui.encode_say("/status")]
+}
+
+test "what is typed or pasted in the middle of a character is still valid text" {
+    assert fae_ui.typed_start("é", "è", 2, .Pasted) == 1
+    let m = up()
+    typed(mut m, "é")
+    paste(mut m, "è")
+    assert m.draft_is_pasted()
+}
+
+test "what could not be installed is an alert that asks for attention, once fae has started" {
+    let m = up()
+    fae_ui.not_installed(mut m, [])
+    assert m.alerts.is_empty() && m.glyph() == fae_ui.Glyph.Calm
+    fae_ui.not_installed(mut m, ["quit", fae_ui.HOTKEY.clone(), "dialog label"])
+    assert m.alerts.len() == 2
+    assert m.alerts[0].contains("Ctrl+Opt+Cmd+F")
+    assert m.alerts[1].contains("quit, dialog label")
+    assert m.glyph() == fae_ui.Glyph.Attention
+    go(mut m, .OpenBar)
+    assert m.glyph() == fae_ui.Glyph.Calm
+    assert m.alerts.len() == 2
 }
 
 test "Open Bar never closes anything, and Quit works from anywhere" {

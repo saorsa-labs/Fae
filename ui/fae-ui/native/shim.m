@@ -63,14 +63,24 @@ void fae_ui_startup_deadline(uint64_t ms, uint32_t code) {
     });
 }
 
-uint32_t fae_ui_lock(void) {
-    char dir[PATH_MAX], path[PATH_MAX];
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || tmp[0] != '/') {
-        if (confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir) == 0) return 2;
-        tmp = dir;
+// Whatever is opened next takes a closed standard descriptor's number, and would then receive what is
+// written to stderr. Runs before `main`, so before anything here opens a file.
+__attribute__((constructor)) static void fill_standard_fds(void) {
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) (void)open("/dev/null", O_RDWR);
     }
-    int len = snprintf(path, sizeof path, "%s/fae-ui.lock", tmp);
+}
+
+uint32_t fae_ui_lock(void) {
+    char user[PATH_MAX], path[PATH_MAX];
+    // Not TMPDIR: it can differ between two starts by the same user.
+    const char *dir = getenv("FAE_UI_LOCK_DIR");
+    if (!dir) {
+        size_t size = confstr(_CS_DARWIN_USER_TEMP_DIR, user, sizeof user);
+        if (size == 0 || size > sizeof user) return 2;
+        dir = user;
+    }
+    int len = snprintf(path, sizeof path, "%s/fae-ui.lock", dir);
     if (len < 0 || (size_t)len >= sizeof path) return 2;
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return 2;
@@ -265,6 +275,9 @@ static _Atomic pid_t g_child;
 static int g_child_in = -1;
 static int g_child_out[2] = {-1, -1};
 static bool g_child_deciding;
+// What the pipe had no room for yet, in order.
+static NSMutableData *g_child_unsent;
+static bool g_child_flush_due;
 
 static void child_kill(void) {
     pid_t pid = atomic_load(&g_child);
@@ -286,6 +299,20 @@ uint64_t fae_ui_fae_beside(uint8_t *path, size_t cap) {
     int len = snprintf((char *)path, cap, "%s/fae", real);
     if (len <= 0 || (size_t)len >= cap || access((char *)path, X_OK) != 0) return 0;
     return (uint64_t)len;
+}
+
+// A pipe whose ends are above the standard descriptors. `dup2` of a descriptor onto itself would leave it
+// close-on-exec, and fae without that stream.
+static int pipe_above_stdio(int ends[2]) {
+    int raw[2], error = 0;
+    if (pipe(raw) != 0) return errno;
+    for (int i = 0; i < 2; i++) {
+        ends[i] = fcntl(raw[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (ends[i] < 0 && !error) error = errno;
+    }
+    close(raw[0]);
+    close(raw[1]);
+    return error;
 }
 
 static int spawn_child(char *const argv[], int in, int out, int err) {
@@ -331,12 +358,9 @@ int32_t fae_ui_child_start(const uint8_t *args, size_t n) {
     int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     int error = 0;
     for (int i = 0; i < 3 && !error; i++) {
-        if (pipe(pipes[i]) != 0) { error = errno; break; }
+        error = pipe_above_stdio(pipes[i]);
         // Ours: the write end of stdin, the read ends of the others.
-        int ours = pipes[i][i == 0 ? 1 : 0];
-        fcntl(ours, F_SETFL, O_NONBLOCK);
-        fcntl(pipes[i][0], F_SETFD, FD_CLOEXEC);
-        fcntl(pipes[i][1], F_SETFD, FD_CLOEXEC);
+        if (!error) fcntl(pipes[i][i == 0 ? 1 : 0], F_SETFL, O_NONBLOCK);
     }
     if (!error) error = spawn_child(argv, pipes[0][0], pipes[1][1], pipes[2][1]);
     close_fd(&pipes[0][0]);
@@ -352,6 +376,7 @@ int32_t fae_ui_child_start(const uint8_t *args, size_t n) {
     g_child_out[0] = pipes[1][0];
     g_child_out[1] = pipes[2][0];
     g_child_deciding = false;
+    g_child_unsent = [NSMutableData data];
     return 0;
 }
 
@@ -374,18 +399,40 @@ int64_t fae_ui_child_read(uint32_t which, uint8_t *buf, size_t n) {
     }
 }
 
-uint32_t fae_ui_child_write(const uint8_t *line, size_t n) {
-    // fae reads one bounded line at a time and has at most a few waiting, far less than a pipe holds.
-    while (n > 0) {
-        ssize_t put = write(g_child_in, line, n);
+// Writes what is waiting, as far as the pipe has room. False if fae can never be written to again.
+static bool child_flush(void) {
+    if (g_child_in < 0) return false;
+    while (g_child_unsent.length > 0) {
+        ssize_t put = write(g_child_in, g_child_unsent.bytes, g_child_unsent.length);
         if (put < 0 && errno == EINTR) continue;
+        // Full. fae does not read while it sends a message, which can take 20 s.
+        if (put < 0 && errno == EAGAIN) return true;
         if (put <= 0) {
-            child_kill();
-            return 0;
+            close_fd(&g_child_in);
+            if (!g_child_deciding) child_kill();
+            return false;
         }
-        line += put;
-        n -= (size_t)put;
+        [g_child_unsent replaceBytesInRange:NSMakeRange(0, (size_t)put) withBytes:NULL length:0];
     }
+    return true;
+}
+
+// Nothing reports room in the pipe, so ask again, but only for as long as something waits.
+static void child_flush_later(void) {
+    if (g_child_flush_due || g_child_in < 0 || g_child_unsent.length == 0) return;
+    g_child_flush_due = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        g_child_flush_due = false;
+        if (child_flush()) child_flush_later();
+    });
+}
+
+uint32_t fae_ui_child_write(const uint8_t *line, size_t n) {
+    if (g_child_in < 0) return 0;
+    // Stays small: the UI has one request open at a time.
+    [g_child_unsent appendBytes:line length:n];
+    if (!child_flush()) return 0;
+    child_flush_later();
     return 1;
 }
 
@@ -405,24 +452,27 @@ static int32_t child_stop(uint64_t ms, bool leave_running) {
     static const char stop[] = "{\"type\":\"stop\"}\n";
     pid_t pid = atomic_load(&g_child);
     if (pid <= 0) return -1;
-    fae_ui_child_write((const uint8_t *)stop, sizeof stop - 1);
-    close_fd(&g_child_in);
+    if (g_child_in >= 0) [g_child_unsent appendBytes:stop length:sizeof stop - 1];
     uint64_t end = fae_ui_now_ns() + ms * NSEC_PER_MSEC;
     int status = 0;
     pid_t got = 0;
     for (;;) {
+        if (child_flush() && g_child_unsent.length == 0) close_fd(&g_child_in);
         got = waitpid(pid, &status, WNOHANG);
         if (got != 0 && !(got < 0 && errno == EINTR)) break;
         if (fae_ui_now_ns() >= end) {
-            // Its stdin is at end of file, so it stops by itself once the send is settled.
-            if (leave_running && g_child_deciding) return -1;
+            // Left to itself, it stops once the send is settled: closing its stdin below is the end of its
+            // input. A line cut off there is no valid frame, so it can approve nothing.
+            if (leave_running && g_child_deciding) break;
             child_kill();
             while ((got = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
             break;
         }
         drain_child();
     }
+    // From here on nothing in this process can signal it.
     atomic_store(&g_child, 0);
+    close_fd(&g_child_in);
     drain_child();
     close_fd(&g_child_out[0]);
     close_fd(&g_child_out[1]);

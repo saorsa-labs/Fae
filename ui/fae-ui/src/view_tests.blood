@@ -6,9 +6,14 @@ priv fn button_id(key: str) -> ui.Id { ui.key("stage").child("choices").child(ke
 priv struct Bench {
     w: ui.Scene<fae_ui.Msg>
     m: fae_ui.Model
+    edit: fae_ui.Edit = .Typed { inserted: 0 }
 }
 
-priv fn draw(m: fae_ui.Model, mut v: ui.View<fae_ui.Msg>) { fae_ui.draw_panel(m, mut v) }
+/// For what is not input to a field, so that `edit` does not matter.
+priv fn draw(m: fae_ui.Model, mut v: ui.View<fae_ui.Msg>) {
+    let edit: fae_ui.Edit = .Typed { inserted: 0 }
+    fae_ui.draw_panel(m, mut edit, mut v)
+}
 
 priv fn on(mut m: fae_ui.Model, move msg: fae_ui.Msg, move cmds: ui.Cmds<fae_ui.Msg>) -> ui.Cmds<fae_ui.Msg> {
     fae_ui.update(mut m, move msg, mut cmds)
@@ -20,8 +25,10 @@ priv fn step(mut b: Bench) {
     let _ = b.w.step_with(b.m, mut shell, ui.OutlineText {}, draw)
 }
 
-priv fn open(move m: fae_ui.Model) -> Bench {
-    let w = ui.Scene.open<fae_ui.Msg>(64, fae_ui.BAR_W, fae_ui.STAGE_H)
+priv fn open(move m: fae_ui.Model) -> Bench { open_at(move m, fae_ui.STAGE_H) }
+
+priv fn open_at(move m: fae_ui.Model, h: f32) -> Bench {
+    let w = ui.Scene.open<fae_ui.Msg>(64, fae_ui.BAR_W, h)
     w.prefer(.Instant)
     let b = Bench { w: move w, m: move m }
     step(mut b)
@@ -34,23 +41,46 @@ priv fn send(mut b: Bench, move msg: fae_ui.Msg) {
 }
 
 priv fn input(mut b: Bench, i: ui.Input) {
-    let _ = b.w.input_with(mut b.m, i, draw, on)
+    // `Scene.input_with`, whose `draw` could not change `b.edit`.
+    let (driver, pump) = ui.engine.InputDriver.begin_input(mut b.w, i, 0)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                fae_ui.draw_panel(b.m, mut b.edit, mut b.w.draft)
+                pump = driver.after_draw(mut b.w)
+            }
+            .On { msg } => {
+                let cmds = on(mut b.m, move msg, ui.dispatch_prepare(mut b.w))
+                ui.dispatch_commit(mut b.w, move cmds)
+                pump = .Draw
+            }
+        }
+    }
     step(mut b)
 }
 
-/// A focused Stage, armed or still dwelling.
+/// A focused Stage for a text that fits, armed or still dwelling.
 priv fn stage(armed: bool) -> Bench {
+    let b = stage_of(fae_ui.STAGE_H, "Send DM: hi")
+    send(mut b, .StageEnd { rev: b.m.shown_rev })
+    if armed { arm(mut b) }
+    b
+}
+
+priv fn arm(mut b: Bench) {
+    let gen = b.m.gen
+    send(mut b, .StageShown { gen })
+    send(mut b, .DwellDone { gen })
+}
+
+priv fn stage_of(h: f32, shown: str) -> Bench {
     let m = fae_ui.Model { down: false }
     let cmds = ui.Cmds.new<fae_ui.Msg>()
-    fae_ui.receive(mut m, .Ask { ask_id: "a", shown: "Send DM: hi", shown_sha256: "s" }, mut cmds)
-    let b = open(move m)
+    fae_ui.receive(mut m, .Ask { ask_id: "a", shown: shown.clone(), shown_sha256: "s" }, mut cmds)
+    let b = open_at(move m, h)
     send(mut b, .GlyphClick)
     send(mut b, .Focus { on: true })
-    if armed {
-        let gen = b.m.gen
-        send(mut b, .StageShown { gen })
-        send(mut b, .DwellDone { gen })
-    }
     b
 }
 
@@ -90,7 +120,88 @@ test "the Stage dialog has a label, which Blood's own tree cannot carry" {
 
 test "the unlock announcement exists only while armed, and repeats the card" {
     assert fae_ui.unlock_text(stage(false).m) is .None
-    assert fae_ui.unlock_text(stage(true).m) == .Some("Approve is ready. Send DM: hi")
+    assert fae_ui.unlock_text(stage(true).m) == .Some(("Approve is ready. Send DM: hi", false))
+}
+
+test "after a long text the unlock announcement waits its turn and does not repeat it" {
+    let b = long_stage()
+    assert fae_ui.unlock_text(b.m) is .None
+    send(mut b, .StageEnd { rev: b.m.shown_rev })
+    assert fae_ui.unlock_text(b.m) == .Some(("Approve is ready.", true))
+}
+
+/// An armed Stage for a text that does not fit, at its top.
+priv fn long_stage() -> Bench {
+    let b = stage_of(fae_ui.STAGE_TALL_H, "line\n".repeat(60))
+    arm(mut b)
+    b
+}
+
+priv fn at_end(b: Bench) -> bool {
+    let id = fae_ui.stage_scroll_id(b.m)
+    let .Some(area) = b.w.rect_of(id) else { return false }
+    let .Some(text) = b.w.rect_of(id.child("shown")) else { return false }
+    fae_ui.end_visible(area, text)
+}
+
+test "a short text shows its end at once, a long one only after scrolling, and a new one starts at the top" {
+    assert at_end(stage(false))
+    let b = long_stage()
+    assert !at_end(b)
+    assert b.w.a11y.speak(button_id("approve")) == "Approve, button, dimmed"
+    assert fae_ui.stage_hint(b.m).contains("Page Down")
+    let presses: u64 = 0
+    while !at_end(b) && presses < 20 {
+        input(mut b, .Wheel { x: fae_ui.BAR_W / 2.0, y: 90.0, dy: 160.0 })
+        presses += 1
+    }
+    assert presses > 1 && at_end(b)
+    let cmds = ui.Cmds.new<fae_ui.Msg>()
+    fae_ui.receive(mut b.m, .Ask { ask_id: "a", shown: "other\n".repeat(60), shown_sha256: "s2" }, mut cmds)
+    step(mut b)
+    assert !at_end(b)
+}
+
+test "the end is visible within half a point, and never in an area without a size" {
+    let area = ui.Rect { x: 0.0, y: 40.0, w: 100.0, h: 100.0 }
+    assert fae_ui.end_visible(area, ui.Rect { x: 0.0, y: 40.0, w: 100.0, h: 100.4 })
+    assert !fae_ui.end_visible(area, ui.Rect { x: 0.0, y: 40.0, w: 100.0, h: 101.0 })
+    assert fae_ui.end_visible(area, ui.Rect { x: 0.0, y: -60.0, w: 100.0, h: 200.0 })
+    assert !fae_ui.end_visible(ui.Rect.zero(), ui.Rect.zero())
+}
+
+test "the Bar tells a paste from typing by the key that caused it" {
+    let b = open(fae_ui.Model { down: false })
+    send(mut b, .Hotkey)
+    let cmd = ui.Mods { cmd: true }
+    for c in ["o", "h"] { input(mut b, .Commit { text: c.clone() }) }
+    input(mut b, .Key { key: ui.KeyIn.Space })
+    assert b.m.draft == "oh "
+    assert !b.m.pasted_before && !b.m.draft_is_pasted()
+    // Cut fills the scene's own clipboard.
+    input(mut b, .Key { key: ui.KeyIn.Char { ch: 'a' }, mods: cmd })
+    input(mut b, .Key { key: ui.KeyIn.Char { ch: 'x' }, mods: cmd })
+    assert b.m.draft == "" && !b.m.pasted_before
+    input(mut b, .Key { key: ui.KeyIn.Char { ch: 'v' }, mods: cmd })
+    assert b.m.draft == "oh "
+    assert b.m.draft_is_pasted()
+    input(mut b, .Commit { text: "x" })
+    input(mut b, .Key { key: ui.KeyIn.Enter })
+    assert b.m.outbox == [fae_ui.encode_pasted("oh x")]
+}
+
+test "a paste that inserts nothing does not make the next key a paste" {
+    let b = open(fae_ui.Model { down: false })
+    send(mut b, .Hotkey)
+    input(mut b, .Key { key: ui.KeyIn.Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+    input(mut b, .Commit { text: "x" })
+    assert b.m.draft == "x"
+    assert !b.m.pasted_before
+}
+
+test "text with a line break in it was not typed, and an input method's was" {
+    assert fae_ui.edit_after(event(.Text { text: "a\nb" })) == fae_ui.Edit.Pasted
+    assert fae_ui.edit_after(event(.Text { text: "日本語" })) == fae_ui.Edit.Typed { inserted: 9 }
 }
 
 test "an accessibility press on Approve meets the same guard" {
@@ -120,8 +231,10 @@ test "Esc parks from the answer field" {
     assert b.m.cards[0].parked
 }
 
-priv fn key_event(key: ui.KeyIn, repeat: bool) -> ui.InputEvent {
-    ui.InputEvent { kind: .Key { key, repeat }, x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0 }
+priv fn key_event(key: ui.KeyIn, repeat: bool) -> ui.InputEvent { event(.Key { key, repeat }) }
+
+priv fn event(move kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0 }
 }
 
 // `ui.Input` cannot carry auto-repeat, so the two filters are called directly. `fae-ui-check dwell`

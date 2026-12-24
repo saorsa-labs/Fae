@@ -8,6 +8,9 @@ pub const DWELL_MS: i64 = 400
 /// `fae` forgets an approval request after 120 s without saying so. Stop offering it a little earlier.
 pub const ASK_TTL_MS: u64 = 115_000
 
+/// How `install` names the global shortcut if it cannot have it.
+pub const HOTKEY: str = "hotkey"
+
 pub const HOTKEY_ID: u32 = 1
 pub const GLYPH_CLICK_ID: u32 = 2
 pub const OPEN_BAR_ID: u32 = 3
@@ -49,6 +52,16 @@ pub enum Request {
     Decline
 }
 
+/// How a change to the Bar's text came about.
+@derive(Copy, Eq, Show)
+pub enum Edit {
+    /// Keys, an input method, or deleting. `inserted` counts the bytes that came in.
+    Typed { inserted: u64 }
+    Pasted
+    /// Undo or redo, which can bring back something pasted earlier.
+    History
+}
+
 @derive(Eq, Show)
 pub struct Card {
     ask_id: str
@@ -69,7 +82,7 @@ pub enum Msg {
     /// Esc, or the window being closed.
     Dismiss
     Focus { on: bool }
-    BarEdited { text: str }
+    BarEdited { text: str, how: Edit }
     BarEnter
     StageEdited { text: str }
     StageEnter
@@ -78,6 +91,8 @@ pub enum Msg {
     Decline
     /// The frame showing card `gen` is on screen.
     StageShown { gen: u64 }
+    /// The end of the text of card `rev`, a value of `shown_rev`, is on screen.
+    StageEnd { rev: u64 }
     DwellDone { gen: u64 }
     /// For the loop. The model ignores them.
     Page { down: bool }
@@ -92,9 +107,15 @@ pub struct Model {
     gen: u64 = 1
     /// Bumped when the Stage's contents change. The loop waits for that frame to be presented.
     shown_rev: u64 = 1
+    /// The `shown_rev` whose text has been seen to its end.
+    end_rev: u64 = 0
     focused: bool = false
     now_ms: u64 = 0
     draft: str = ""
+    /// How many bytes at the start of `draft` were certainly typed. The rest may have been pasted.
+    draft_typed: u64 = 0
+    /// Something was pasted since the last request. Undo and redo may bring it back.
+    pasted_before: bool = false
     typed: str = ""
     /// Every reply since the last `say`, or since `fae` started.
     replies: Vec<str> = []
@@ -118,7 +139,7 @@ pub struct Model {
     /// Approvals the guard refused.
     blocked: u64 = 0
     decided: u64 = 0
-    /// Times the Stage went from dwelling to armed. The loop announces each one.
+    /// Times Approve became available. The loop announces each one.
     unlocks: u64 = 0
 }
 
@@ -142,6 +163,12 @@ pub fn Model.card(m: Model) -> Option<Card> {
 }
 
 pub fn Model.is_armed(m: Model) -> bool { m.arm is .Armed }
+
+/// The text on the Stage has been on screen to its end, perhaps by scrolling.
+pub fn Model.seen_end(m: Model) -> bool { m.end_rev == m.shown_rev }
+
+/// Approve is available: the dwell is over, and nothing of the text is still unseen.
+pub fn Model.can_approve(m: Model) -> bool { m.is_armed() && m.seen_end() }
 
 /// The Stage has focus and nothing is timing it yet.
 pub fn Model.wants_dwell(m: Model) -> bool { m.face is .Stage && m.focused && m.arm is .Cold }
@@ -227,13 +254,13 @@ priv fn drop_expired(mut m: Model) {
     for c in m.cards.clone() {
         if m.now_ms < c.arrived_ms + ASK_TTL_MS { continue }
         send_decision(mut m, c.ask_id, .Decline, c.shown_sha256)
-        alert(mut m, "An approval request expired, so it was declined and nothing was sent. Ask again if you still want it.")
+        alert(mut m, "An approval request expired, so it was declined. Nothing was sent or saved. Ask again if you still want it.")
     }
 }
 
 /// The one place an approval is allowed, whatever asked for it.
 priv fn try_approve(mut m: Model, mut cmds: ui.Cmds<Msg>) {
-    if !(m.face is .Stage && m.focused && m.is_armed() && m.typed.trim().is_empty()) {
+    if !(m.face is .Stage && m.focused && m.can_approve() && m.typed.trim().is_empty()) {
         m.blocked += 1
         return
     }
@@ -256,6 +283,38 @@ priv fn summon(mut m: Model, any_card: bool, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+/// How much of the start of `new` was typed, given that `typed` bytes of the start of `old` were. An edit
+/// after a pasted part leaves the typed start as it is.
+pub fn typed_start(old: str, new: str, typed: u64, how: Edit) -> u64 {
+    let same = std.bytes.common_prefix_len(std.bytes.of_str(old).view_of(), std.bytes.of_str(new).view_of())
+    let inserted = match how {
+        .Typed { inserted } => std.num.min(inserted, new.len())
+        .Pasted | .History => return std.num.min(typed, same)
+    }
+    // `old` up to `at`, what was typed, and the last `kept` bytes of `old`.
+    let at = std.num.min(same, new.len() - inserted)
+    let kept = new.len() - inserted - at
+    if at > typed || kept > old.len() { return std.num.min(typed, at) }
+    // What was replaced ended within the typed start, or reached into what follows it.
+    if old.len() - kept <= typed { typed + new.len() - old.len() } else { at + inserted }
+}
+
+priv fn bar_edited(mut m: Model, move text: str, how: Edit) {
+    if how is .Pasted { m.pasted_before = true }
+    m.draft_typed = if m.pasted_before { typed_start(m.draft, text, m.draft_typed, how) } else { text.len() }
+    m.draft = move text
+    m.notice = ""
+}
+
+/// Whether `fae` must be told that the draft was pasted. As in the terminal, a command that was typed up to
+/// its first space stays one if its arguments are pasted.
+pub fn Model.draft_is_pasted(m: Model) -> bool {
+    if m.draft_typed >= m.draft.len() { return false }
+    // Only the start: a space at the end is what completes the command's name.
+    let command = m.draft[0..m.draft.floor_char_boundary(m.draft_typed)].trim_start()
+    !(command.starts_with("/") && command.contains(" "))
+}
+
 priv fn bar_enter(mut m: Model, mut cmds: ui.Cmds<Msg>) {
     if m.down {
         m.restart = true
@@ -275,9 +334,12 @@ priv fn bar_enter(mut m: Model, mut cmds: ui.Cmds<Msg>) {
         m.notice = "Too long: ${text.len()} bytes, and the limit is $MAX_TEXT_BYTES. Nothing was sent."
         return
     }
-    m.outbox.push(encode_say(text))
+    m.outbox.push(if m.draft_is_pasted() { encode_pasted(text) } else { encode_say(text) })
     m.outstanding.push(.Say)
     m.draft = ""
+    m.draft_typed = 0
+    // Clearing the field also clears its history.
+    m.pasted_before = false
     m.notice = ""
     m.replies = []
     m.alerts = []
@@ -299,10 +361,7 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 restart_dwell(mut m)
             }
         }
-        .BarEdited { text } => {
-            m.draft = move text
-            m.notice = ""
-        }
+        .BarEdited { text, how } => bar_edited(mut m, move text, how)
         .BarEnter => { if m.face is .Bar { bar_enter(mut m, mut cmds) } }
         .StageEdited { text } => m.typed = move text
         .StageEnter => {
@@ -325,7 +384,13 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .DwellDone { gen } => {
             if gen == m.gen && m.arm is .Dwelling {
                 m.arm = .Armed
-                m.unlocks += 1
+                if m.can_approve() { m.unlocks += 1 }
+            }
+        }
+        .StageEnd { rev } => {
+            if rev == m.shown_rev && !m.seen_end() {
+                m.end_rev = rev
+                if m.can_approve() { m.unlocks += 1 }
             }
         }
         .Page { .. } | .ChildReadable | .Tick => {}
@@ -355,7 +420,18 @@ pub fn disconnected(mut m: Model, why: str, mut cmds: ui.Cmds<Msg>) {
     if m.face is .Stage { open_bar(mut m, mut cmds) }
     alert(mut m, why)
     if approving {
-        alert(mut m, "Your last approval has no known outcome: the message may have been sent. With --audit, fae lists such messages when it starts again.")
+        alert(mut m, "Your last approval has no known outcome: the message may have been sent, or the note saved. With --audit, fae lists such messages when it starts again.")
+    }
+}
+
+/// What `install` could not set up, for the Bar. Call it after `connected`, which clears the alerts.
+pub fn not_installed(mut m: Model, failed: Vec<str>) {
+    let rest = failed.filter { what => what != HOTKEY }
+    if !rest.is_empty() {
+        alert(mut m, "Some parts of fae-ui are not available: ${std.text.join(rest, ", ")}. Run its self-check, described in ui/fae-ui/README.md.")
+    }
+    if failed.contains(HOTKEY) {
+        alert(mut m, "Ctrl+Opt+Cmd+F is not available, probably because another app uses it. Click Fae's menu bar item instead.")
     }
 }
 
