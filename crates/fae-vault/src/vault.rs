@@ -428,6 +428,9 @@ impl Vault {
     /// Remember that these DMs were read, oldest first. Only the newest [`MAX_READ_DMS`]
     /// are kept. A damaged list is replaced.
     pub fn mark_dms_read(&self, dm_ids: &[[u8; 32]]) -> Result<(), VaultError> {
+        if dm_ids.is_empty() {
+            return Ok(());
+        }
         let mut state = self.lock()?;
         let mut tokens = match self.load_read_tokens() {
             Err(VaultError::WrongKeyOrCorrupt | VaultError::Corrupt(_)) => Vec::new(),

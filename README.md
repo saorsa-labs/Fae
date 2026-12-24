@@ -92,10 +92,12 @@ How it stays safe:
 
 At a terminal, the REPL turns on [bracketed paste](https://en.wikipedia.org/wiki/Bracketed-paste), with which most terminals mark what was pasted. Pasted text can then supply words, but not act:
 
-- **A pasted slash command is not run, and pasted plain language cannot send or save anything**, on one line or several. Type the command yourself; pasting its arguments is fine, as in `/send ` followed by a pasted agent id.
+- **A pasted slash command is not run, and pasted plain language cannot send or save anything**, on one line or several. Type the command yourself; pasting its arguments is fine, as in `/send ` followed by a pasted agent id. Right after another paste that is refused too, because pasted text with marks of its own can leave a line that looks the same; press Enter on an empty line first.
 - **Every confirmation, also for `/send`, needs a random code** that appears only in its prompt, typed and not pasted: `approve 3fa91c`. A plain `yes`, a wrong code, a pasted answer or any other line declines.
 - **Several lines that arrive together are read as one pasted text**, so masking sees all of it. Without paste marks, the line right after them counts as pasted too.
 - **A marked paste lasts until its end mark.** If it stalls, Fae says that it is waiting; press Enter to finish it. If you erased the end mark, an empty line gets you a prompt back, but what you enter still counts as pasted until you type the code in that prompt: `end 3fa91c`.
+
+All this relies on the terminal to keep control characters out of what it pastes, as most do. If yours passes them on, a Ctrl-U or backspace in the clipboard can erase the mark at the start of the paste before Fae sees the line, and the rest then looks typed.
 
 Some terminals do not mark pastes, and with `TERM=dumb` or redirected output Fae does not ask them to. Lines that arrive together are still recognised there, but a single line pasted on its own looks typed. If it reads `Text Bob that…`, the confirmation is the only check, so read it before you type the code. If it reads `Remember…`, the note is saved without a confirmation.
 
@@ -118,7 +120,7 @@ FAE_LLAMA_URL=http://127.0.0.1:PORT \
   cargo test -p fae-cli --test live --locked -- --ignored --nocapture
 ```
 
-It fails at once if the server has another model file or context size.
+It fails at once if `FAE_LLAMA_URL` is not set, or the server has another model file or context size.
 
 ## Credentials
 

@@ -82,5 +82,10 @@ fn drive_session<T: X0xTransport>(
         .then(|| repl::BracketedPaste::enable(io::stdout()))
         .transpose()
         .map_err(|e| e.to_string())?;
-    repl::run(&mut session, &repl::stdin_lines(), &mut writer, terminal)
+    let source = if terminal {
+        repl::Stdin::Terminal { marks_pastes }
+    } else {
+        repl::Stdin::Piped
+    };
+    repl::run(&mut session, &repl::stdin_lines(), &mut writer, source)
 }
