@@ -463,6 +463,15 @@ fn plain(c: char) -> char {
     unstyled(c).unwrap_or_else(|| narrow_fullwidth(c))
 }
 
+/// True for a character outside ASCII that passes for an ASCII letter or digit.
+pub fn looks_latin(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    let c = plain(c);
+    c.is_ascii_alphanumeric() || latin_lookalike(c).is_some()
+}
+
 /// The length of the visible ASCII that `text` begins with, including single spaces in or after
 /// it. Nothing in it is hidden, styled or a lookalike.
 fn visible_ascii_len(text: &str) -> usize {
@@ -1730,6 +1739,17 @@ mod tests {
             assert!(result.labels.contains(&label), "{text:?}: {result:?}");
             assert!(result.should_block_remote_egress(), "{text:?}");
             assert_eq!(redact_for_storage(text), Redacted::Withheld, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_characters_that_pass_for_ascii_ones_look_latin() {
+        // Cyrillic, Greek, fullwidth and mathematical letters, and a fullwidth digit.
+        for c in "аΑＡ𝐀１".chars() {
+            assert!(looks_latin(c), "{c:?}");
+        }
+        for c in "aZ1-é日ЖΩ”\u{200b}".chars() {
+            assert!(!looks_latin(c), "{c:?}");
         }
     }
 

@@ -17,6 +17,7 @@ use crate::audit::{
 use crate::clock::{Clock, ClockReading};
 use crate::error::GateError;
 use crate::matrix::{authorise_matrix, Effect, Origin, Taint, Verdict};
+use crate::name::quoted_name;
 
 /// Maximum UTF-8 byte length of an approval `shown` string.
 pub const MAX_SHOWN_BYTES: usize = 4096;
@@ -96,7 +97,13 @@ impl Action {
         }
     }
 
-    fn format_shown(&self, taint: Taint) -> String {
+    /// What the owner is asked to approve. `to_name` is what they call the recipient. It is
+    /// only shown, always beside the whole agent id, and is no part of the action.
+    fn format_shown(&self, taint: Taint, to_name: Option<&str>) -> String {
+        let tainted = match taint {
+            Taint::Clean => "",
+            Taint::Untrusted => "[TAINTED: derived from untrusted input] ",
+        };
         match self {
             Self::SendDm {
                 to,
@@ -104,15 +111,14 @@ impl Action {
                 from_compartment,
                 ..
             } => {
-                let escaped_body = escape_for_display(body);
-                match taint {
-                    Taint::Clean => format!(
-                        "Send DM to {to} (compartment: {from_compartment}): {escaped_body}"
-                    ),
-                    Taint::Untrusted => format!(
-                        "[TAINTED: derived from untrusted input] Send DM to {to} (compartment: {from_compartment}): {escaped_body}"
-                    ),
-                }
+                let recipient = match to_name {
+                    // The word "agent" also keeps a name written from right to left from
+                    // moving the digits that the id may begin with.
+                    Some(name) => format!("{}, agent {to}", quoted_name(name)),
+                    None => to.to_string(),
+                };
+                let body = escape_for_display(body);
+                format!("{tainted}Send DM to {recipient} (compartment: {from_compartment}): {body}")
             }
         }
     }
@@ -489,6 +495,20 @@ impl Gate {
         taint: Taint,
         action: Action,
     ) -> Result<Pending, GateError> {
+        self.propose_named(origin, taint, action, None)
+    }
+
+    /// Like [`Gate::propose`], also showing `to_name`, the owner's own name for the recipient.
+    ///
+    /// The name carries no authority. It is part of the shown text and so of `shown_sha256`,
+    /// but the action, its capsule and the send are bound to the agent id alone.
+    pub fn propose_named(
+        &self,
+        origin: Origin,
+        taint: Taint,
+        action: Action,
+        to_name: Option<&str>,
+    ) -> Result<Pending, GateError> {
         match authorise_matrix(&origin, action.effect(), taint) {
             Verdict::Allow | Verdict::NeedsCapsule => {}
             Verdict::Deny(reason) => return Err(GateError::MatrixDenied(reason)),
@@ -498,7 +518,7 @@ impl Gate {
             return Err(GateError::EgressDenied(reason));
         }
 
-        let shown = action.format_shown(taint);
+        let shown = action.format_shown(taint, to_name);
         if shown.len() > MAX_SHOWN_BYTES {
             return Err(GateError::ShownTextTooLarge {
                 len: shown.len(),

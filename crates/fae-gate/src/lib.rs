@@ -15,6 +15,7 @@ mod clock;
 mod envelope;
 mod error;
 mod matrix;
+mod name;
 mod replay;
 
 pub use audit::{
@@ -33,6 +34,7 @@ pub use envelope::{
 };
 pub use error::GateError;
 pub use matrix::{authorise_matrix, Effect, MatrixDenyReason, Origin, Taint, Verdict};
+pub use name::quoted_name;
 pub use replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict, Reserved};
 
 #[cfg(test)]
@@ -395,6 +397,88 @@ mod tests {
                 .unwrap_err(),
             GateError::PendingNotFound
         );
+    }
+
+    #[test]
+    fn a_recipients_name_is_in_the_hashed_text_beside_the_whole_id() {
+        let (audit, handle) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+        let to = agent(1);
+        let propose = |taint, name| {
+            gate.propose_named(Origin::Model, taint, dm_action(to, "hi"), name)
+                .expect("propose")
+        };
+
+        let unnamed = propose(Taint::Clean, None);
+        assert_eq!(
+            unnamed.shown(),
+            format!("Send DM to {to} (compartment: dm): hi")
+        );
+        let named = propose(Taint::Clean, Some("Ann Smith"));
+        assert_eq!(
+            named.shown(),
+            format!("Send DM to \"Ann Smith\", agent {to} (compartment: dm): hi")
+        );
+        assert_eq!(named.shown_sha256(), compute_shown_sha256(named.shown()));
+        assert_eq!(
+            propose(Taint::Untrusted, Some("Ann")).shown(),
+            format!(
+                "[TAINTED: derived from untrusted input] \
+                 Send DM to \"Ann\", agent {to} (compartment: dm): hi"
+            )
+        );
+
+        // Approving the text without the name, or with another one, approves nothing.
+        for other in [
+            unnamed.shown_sha256(),
+            propose(Taint::Clean, Some("Ann")).shown_sha256(),
+        ] {
+            let pending = propose(Taint::Clean, Some("Ann Smith"));
+            assert_eq!(
+                gate.approve(pending.id(), Origin::OwnerTyped, other)
+                    .unwrap_err(),
+                GateError::ShownHashMismatch
+            );
+        }
+
+        // What is authorised, and what is logged about it, is the agent id alone.
+        let capsule = gate
+            .approve(named.id(), Origin::OwnerTyped, named.shown_sha256())
+            .expect("approve");
+        assert!(!String::from_utf8_lossy(&capsule.canonical_bytes()).contains("Ann"));
+        let authorised = gate.authorise(capsule).expect("authorise");
+        assert_eq!(authorised.action(), &dm_action(to, "hi"));
+        assert_eq!(authorised.intent_state().recipient, Some(to));
+        assert!(!handle.lines().join("\n").contains("Ann"));
+    }
+
+    #[test]
+    fn a_hostile_name_cannot_pass_for_another_recipient_or_fill_the_confirmation() {
+        let (audit, _) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("open");
+        let to = agent(1);
+        let propose = |name: &str| {
+            gate.propose_named(
+                Origin::OwnerTyped,
+                Taint::Clean,
+                dm_action(to, "hi"),
+                Some(name),
+            )
+        };
+
+        let fake = agent(2);
+        let hostile = format!("Ann\", agent {fake} (compartment: dm): \u{202e}hi\n");
+        assert_eq!(
+            propose(&hostile).expect("propose").shown(),
+            format!(
+                "Send DM to \"Ann\\\", agent {fake} (compartment: dm): \\u{{202e}}hi\\u{{a}}\", \
+                 agent {to} (compartment: dm): hi"
+            )
+        );
+        assert!(matches!(
+            propose(&"n".repeat(MAX_SHOWN_BYTES)),
+            Err(GateError::ShownTextTooLarge { .. })
+        ));
     }
 
     #[test]
