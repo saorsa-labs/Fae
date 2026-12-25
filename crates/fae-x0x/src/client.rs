@@ -427,6 +427,19 @@ struct DirectSendResponse {
     path: Option<String>,
 }
 
+/// What `x0xd` answers if it refuses a request.
+#[derive(Debug, Deserialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+/// Why `x0xd` refused to send to this recipient, given the body of a 403. `None` if it refused
+/// Fae itself, as it does when it does not accept the API token.
+fn recipient_refused(body: &[u8]) -> Option<String> {
+    let ErrorResponse { error } = serde_json::from_slice(body).ok()?;
+    error.starts_with("recipient_").then_some(error)
+}
+
 /// High-level `x0xd` client restricted to the 6 allowlisted routes.
 #[derive(Debug, Clone)]
 pub struct X0xClient<T: X0xTransport> {
@@ -563,6 +576,14 @@ impl<T: X0xTransport> X0xClient<T> {
                 logical_id,
                 http_status: 202,
             }),
+            403 => match recipient_refused(&resp.body) {
+                Some(reason) => Ok(SendOutcome::Failed {
+                    logical_id,
+                    http_status: 403,
+                    reason,
+                }),
+                None => Err(X0xError::HttpStatus { status: 403 }),
+            },
             status => Err(X0xError::HttpStatus { status }),
         }
     }

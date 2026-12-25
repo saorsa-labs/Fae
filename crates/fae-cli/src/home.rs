@@ -26,16 +26,19 @@ const CONFIG_SCHEMA_VERSION: u16 = 1;
 /// Longer than any `IP:port`.
 const MAX_API_PORT_BYTES: u64 = 256;
 
-/// `O_NOFOLLOW | O_NONBLOCK`, in case the file is swapped after it was checked.
-#[cfg(any(
+/// `O_NOFOLLOW | O_NONBLOCK`, in case the file is swapped after it was checked. Nothing where
+/// the values are not known, which leaves only that check.
+#[cfg(unix)]
+const OPEN_FLAGS: i32 = if cfg!(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd",
     target_os = "dragonfly"
-))]
-const OPEN_FLAGS: i32 = 0x0100 | 0x0004;
-#[cfg(all(
+)) {
+    0x0100 | 0x0004
+} else if cfg!(all(
     target_os = "linux",
     any(
         target_arch = "aarch64",
@@ -43,9 +46,9 @@ const OPEN_FLAGS: i32 = 0x0100 | 0x0004;
         target_arch = "powerpc64",
         target_arch = "powerpc"
     )
-))]
-const OPEN_FLAGS: i32 = 0o100_000 | 0o4000;
-#[cfg(all(
+)) {
+    0o100_000 | 0o4000
+} else if cfg!(all(
     target_os = "linux",
     any(
         target_arch = "x86_64",
@@ -54,8 +57,11 @@ const OPEN_FLAGS: i32 = 0o100_000 | 0o4000;
         target_arch = "riscv32",
         target_arch = "loongarch64"
     )
-))]
-const OPEN_FLAGS: i32 = 0o400_000 | 0o4000;
+)) {
+    0o400_000 | 0o4000
+} else {
+    0
+};
 
 /// The folders `--live` uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +231,8 @@ fn read_config(path: &Path) -> Result<Option<ButlerUrl>, String> {
 }
 
 /// The `IP:port` that a running `x0xd` writes down, or `None` if there is no such file.
+///
+/// Anyone may read it, but whoever can change it could have Fae send the API token elsewhere.
 fn read_api_port(path: &Path) -> Result<Option<LoopbackAddr>, String> {
     let not_regular = || "not a regular file".to_owned();
     match fs::symlink_metadata(path) {
@@ -241,8 +249,16 @@ fn read_api_port(path: &Path) -> Result<Option<LoopbackAddr>, String> {
         opts.custom_flags(OPEN_FLAGS);
     }
     let file = opts.open(path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
         return Err(not_regular());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err("group or other users can change it (expected mode 0644)".to_owned());
+        }
     }
     let mut text = Vec::new();
     file.take(MAX_API_PORT_BYTES + 1)
@@ -268,7 +284,9 @@ fn set_up_vault(home: &Path) -> Result<(), String> {
     // Looked for before `setup` and the vault. Another first start puts the key in place after
     // it made `setup`, and removes that only after the vault is there too.
     let left = [KEY, AUDIT].into_iter().find(|name| has(name));
-    if !has(SETUP) && !has(VAULT) {
+    // The audit log is only made once the vault is in place. So if it is there, a vault went
+    // missing, and a `setup` that was left behind must not take its place.
+    if (has(AUDIT) || !has(SETUP)) && !has(VAULT) {
         if let Some(left) = left {
             return Err(format!(
                 "{home} has {left} but no {VAULT}. A new vault would forget which messages were already received, so Fae does not create one. Restore {VAULT} from a backup, or move the folder away to start afresh",
@@ -285,9 +303,14 @@ fn set_up_vault(home: &Path) -> Result<(), String> {
     if !has(VAULT) {
         // The key first: a vault in place means that nothing is left to do.
         for name in [KEY, VAULT] {
-            put_in_place(&setup.join(name), &home.join(name))
-                .and_then(|()| sync_dir(home))
-                .map_err(|e| format!("finish creating {}: {e}", home.join(name).display()))?;
+            let failed = |e| format!("finish creating {}: {e}", home.join(name).display());
+            put_in_place(&setup.join(name), &home.join(name)).map_err(|e| {
+                format!(
+                    "{}. Fae's folder has to be on a disk that supports hard links",
+                    failed(e)
+                )
+            })?;
+            sync_dir(home).map_err(failed)?;
         }
     }
     if !has(KEY) {
@@ -338,7 +361,33 @@ fn remove_leftovers(home: &Path) {
 }
 
 fn is_pid_suffix(suffix: &str) -> bool {
-    suffix
-        .strip_prefix('.')
-        .is_some_and(|pid| pid.parse::<u32>().is_ok())
+    suffix.strip_prefix('.').is_some_and(|pid| {
+        // `parse` alone would accept a plus sign.
+        pid.bytes().all(|b| b.is_ascii_digit()) && pid.parse::<u32>().is_ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_that_fae_makes_are_leftovers() {
+        for pid in [".0", ".1", ".4294967295"] {
+            assert!(is_pid_suffix(pid), "{pid}");
+        }
+        for other in [
+            "",
+            ".",
+            "1",
+            ".+1",
+            ".-1",
+            ". 1",
+            ".1a",
+            ".4294967296",
+            ".old",
+        ] {
+            assert!(!is_pid_suffix(other), "{other}");
+        }
+    }
 }

@@ -294,14 +294,27 @@ mod tests {
         let err_504 = client.send_dm(&auth_504).unwrap_err();
         assert!(!err_504.is_definitively_not_sent());
 
-        // 5. 403 recipient_pairing_denied -> Err(HttpStatus 403), definitively_not_sent!
+        // 5. 403 about the recipient -> Failed with the reason. Any other 403 is about Fae's
+        // token -> Err(HttpStatus 403), definitively_not_sent!
         transport.set_send_response(
             403,
             br#"{"ok":false,"error":"recipient_pairing_denied"}"#.to_vec(),
         );
         let auth_403 = mint_auth(agent(1), "denied");
-        let err_403 = client.send_dm(&auth_403).unwrap_err();
-        assert!(err_403.is_definitively_not_sent());
+        assert!(matches!(
+            client.send_dm(&auth_403),
+            Ok(SendOutcome::Failed { http_status: 403, reason, .. })
+                if reason == "recipient_pairing_denied"
+        ));
+        for body in [
+            &br#"{"error":"rider tokens are denied on this route"}"#[..],
+            b"no",
+        ] {
+            transport.set_send_response(403, body.to_vec());
+            let err_403 = client.send_dm(&mint_auth(agent(1), "denied")).unwrap_err();
+            assert!(err_403.is_definitively_not_sent());
+            assert!(err_403.is_unreachable_or_unauthorised());
+        }
 
         // 6. 408 Request Timeout -> ambiguous (NOT definitively_not_sent)!
         assert!(!X0xError::HttpStatus { status: 408 }.is_definitively_not_sent());

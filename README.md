@@ -84,7 +84,7 @@ Supported commands:
 - **Back up `vault.key`, and keep the copy somewhere else.** Without it nobody can read the vault.
 - **The key lies beside the vault.** That protects a copy of `vault.redb` alone, such as one in a backup that leaves out the key. It does not protect a copy of the whole folder, nor against programs that run as you.
 - The folder must have mode `0700` and the files `0600`, and none may be a symbolic link. Otherwise Fae does not start.
-- If `vault.redb` is missing but `vault.key` or `audit.jsonl` is there, Fae does not start either. A new vault would forget which messages were already received. Restore it from a backup, or move the folder away to start afresh.
+- If `vault.redb` is missing but `vault.key` or `audit.jsonl` is there, Fae does not start either, even if a `setup` folder was left behind. A new vault would forget which messages were already received. Restore it from a backup, or move the folder away to start afresh.
 - A first start that was interrupted is finished, or done again, by the next one.
 - Only one Fae can use the folder at a time.
 
@@ -92,7 +92,7 @@ Supported commands:
 
 `x0xd` writes its address to `api.port` and its API token to `api-token`. Fae reads both when it starts, so restart it if they change.
 
-- Without `api.port`, Fae tries `127.0.0.1:12700`. An address that is not a loopback one stops it from starting, and so does a token file that others can read.
+- Without `api.port`, Fae tries `127.0.0.1:12700`. An address that is not a loopback one stops it from starting. So does an `api.port` that group or others can change, because whoever writes it could collect the token, and a token file that others can read.
 - If `x0xd` is not running or has no token yet, Fae starts anyway. Notes work, and `/status` says what is wrong. Fae never starts `x0xd` itself.
 - **The token gives Fae every right that `x0xd` gives its owner**, although Fae uses only the few routes listed above and asks before it sends. `x0xd` has no narrower token yet.
 

@@ -209,6 +209,17 @@ impl X0xError {
         }
     }
 
+    /// True if `x0xd` could not be reached, or did not accept the API token. Then nothing
+    /// was asked of it, and the answer lies with `x0xd` or its token.
+    ///
+    /// [`crate::X0xClient::send_dm`] reports a 403 that is about the recipient as a failed send.
+    pub fn is_unreachable_or_unauthorised(&self) -> bool {
+        matches!(
+            self,
+            Self::PreSendIo(_) | Self::HttpStatus { status: 401 | 403 }
+        )
+    }
+
     /// Returns `true` ONLY when this error proves no request was committed by
     /// `x0xd` (safe to settle as `Outcome::Failed`).
     ///

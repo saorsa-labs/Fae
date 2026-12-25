@@ -3,7 +3,7 @@
 #
 #   scripts/bundle.sh
 #
-# FAE=PATH/TO/fae takes that fae instead of building one. Installs nothing: copy the app where you want it.
+# FAE=PATH/TO/fae takes that fae instead of building one. Installs nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -51,11 +51,12 @@ for program in fae-ui fae; do
     path=$new/Contents/MacOS/$program
     symbols=$(nm "$path")
     if grep -q fae_ui_probe <<<"$symbols"; then fail "$program contains the self-check"; fi
-    libraries=$(otool -L "$path")
+    # Only the indented lines name libraries. The first one is the path of the program itself.
+    libraries=$(otool -L "$path" | grep -E '^[[:space:]]') || fail "cannot tell what $program links to"
     if grep -Ei 'WebKit|JavaScriptCore|Audio|AVF|Speech|CoreML|CFNetwork|Network\.framework' <<<"$libraries"; then
         fail "$program links the above"
     fi
-    if grep -E '^[[:space:]]' <<<"$libraries" | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+    if grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)' <<<"$libraries"; then
         fail "$program needs the above, which other places do not have"
     fi
 done
@@ -65,6 +66,13 @@ codesign --force --sign - --identifier com.saorsalabs.fae.cli "$new/Contents/Mac
 codesign --force --sign - "$new"
 codesign --verify --deep --strict "$new"
 
-rm -rf "$app"
-mv "$new" "$app"
+# The old app goes only once the new one is in its place.
+old=build/bundle.old
+rm -rf "$old"
+if [ -e "$app" ] || [ -L "$app" ]; then mv "$app" "$old"; fi
+if ! mv "$new" "$app"; then
+    if [ -e "$old" ] || [ -L "$old" ]; then mv "$old" "$app"; fi
+    fail "could not put the new app in place"
+fi
+rm -rf "$old"
 echo "built $PWD/$app"

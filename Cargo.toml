@@ -16,7 +16,7 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 publish = false
-repository = "https://github.com/saorsa-labs/x0x-Fae"
+repository = "https://github.com/saorsa-labs/Fae"
 
 [workspace.dependencies]
 base64 = "0.22"

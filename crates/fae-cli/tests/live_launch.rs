@@ -334,6 +334,32 @@ fn a_vault_that_went_missing_is_never_replaced() {
 }
 
 #[test]
+fn a_leftover_setup_does_not_replace_a_vault_that_went_missing() {
+    let user = User::new("leftover", &dead_address());
+    // Copies of a complete first setup, which failed to be tidied away.
+    user.start().stop();
+    let setup = user.file("setup");
+    fs::create_dir(&setup).expect("setup");
+    for name in ["vault.key", "vault.redb"] {
+        fs::copy(user.file(name), setup.join(name)).expect("copy");
+    }
+    let saved = user.dir.0.join("saved");
+    move_file(&user.file("vault.redb"), &saved);
+
+    user.refused("has vault.key but no vault.redb");
+    assert_eq!(user.names(), ["audit.jsonl", "setup", "vault.key"]);
+    fs::remove_file(user.file("vault.key")).expect("remove key");
+    user.refused("has audit.jsonl but no vault.redb");
+    assert_eq!(user.names(), ["audit.jsonl", "setup"]);
+
+    // With the vault back, the leftover is only tidied away.
+    fs::copy(setup.join("vault.key"), user.file("vault.key")).expect("restore key");
+    move_file(&saved, &user.file("vault.redb"));
+    user.start().stop();
+    user.assert_complete();
+}
+
+#[test]
 fn an_unsafe_home_is_refused() {
     let user = User::new("unsafe", &dead_address());
     let expected = "group or other users have access";
@@ -395,6 +421,12 @@ fn a_bad_address_or_token_of_x0xd_is_refused_before_anything_is_created() {
     user.refused("not a regular file");
     fs::remove_file(&port).expect("remove");
     fs::write(&port, dead_address()).expect("write");
+    // Whoever can change it could collect the token.
+    for mode in [0o664, 0o646, 0o620, 0o602] {
+        chmod(&port, mode);
+        user.refused("group or other users can change it");
+    }
+    chmod(&port, 0o644);
 
     let token = user.x0xd("api-token");
     for mode in [0o640, 0o604] {
@@ -480,6 +512,8 @@ fn an_unreachable_x0xd_is_explained_and_notes_still_work() {
         assert!(reply.contains(&format!("x0xd at {api}")), "{reply}");
         assert!(reply.contains("Start x0xd if it is not running"), "{reply}");
     }
+    let peer = AgentId::from_bytes([0x42; 32]);
+    assert_send_and_receipt_explain(&mut fae, &peer, &["Start x0xd if it is not running"]);
     fae.stop();
 
     // Never started, so there is no folder either.
@@ -502,7 +536,30 @@ fn an_unreachable_x0xd_is_explained_and_notes_still_work() {
     let mut fae = user.start();
     let reply = fae.command("/status");
     assert!(reply.contains("does not accept the API token"), "{reply}");
+    assert_send_and_receipt_explain(&mut fae, &peer, &["does not accept", "Restart Fae"]);
     fae.stop();
+    assert_eq!(daemon.delivered(), 0);
+}
+
+/// Both say what is wrong with `x0xd` in the same words as `/status`, and neither says more about
+/// the DM than is known.
+fn assert_send_and_receipt_explain(fae: &mut Robot, peer: &AgentId, advice: &[&str]) {
+    fae.send_and_approve(&peer.to_hex(), "hello");
+    let sent = fae.next_reply();
+    assert!(sent.starts_with("Send failed: cannot use x0xd"), "{sent}");
+    let receipt = fae.command(&format!("/receipt fae-1 {peer}"));
+    assert!(receipt.contains("cannot use x0xd at"), "{receipt}");
+    assert!(
+        receipt.ends_with("does not mean the DM failed."),
+        "{receipt}"
+    );
+    assert!(!receipt.contains("limited time"), "{receipt}");
+    for part in advice {
+        assert!(
+            sent.contains(part) && receipt.contains(part),
+            "{sent}\n{receipt}"
+        );
+    }
 }
 
 #[test]

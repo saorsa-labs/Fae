@@ -691,8 +691,7 @@ impl<T: X0xTransport> Session<T> {
         let Some(Discovery { api, missing_token }) = &self.discovery else {
             return why;
         };
-        let refused = matches!(e, X0xError::HttpStatus { status: 401 | 403 });
-        if !refused && !matches!(e, X0xError::PreSendIo(_)) {
+        if !e.is_unreachable_or_unauthorised() {
             return why;
         }
         let advice = match missing_token {
@@ -700,7 +699,7 @@ impl<T: X0xTransport> Session<T> {
                 "Its API token was not at {} when Fae started. Start x0xd, then restart Fae.",
                 escaped(&path.display())
             ),
-            None if refused => {
+            None if matches!(e, X0xError::HttpStatus { .. }) => {
                 "It does not accept the API token that Fae read when it started. Restart Fae."
                     .to_owned()
             }
@@ -1179,6 +1178,12 @@ impl<T: X0xTransport> Session<T> {
         let shown_id = escape_for_display(logical_id);
         let receipt = match self.client.dm_receipt(logical_id, &to) {
             Ok(receipt) => receipt,
+            Err(e) if e.is_unreachable_or_unauthorised() => {
+                return format!(
+                    "Receipt for {shown_id} not checked: {} This does not mean the DM failed.",
+                    sentence(self.x0xd_error(&e))
+                );
+            }
             Err(e) => {
                 return format!(
                     "No receipt for {shown_id}: {}. x0xd keeps receipts only for a limited time, so this does not mean the DM failed.",
@@ -1382,9 +1387,10 @@ impl<T: X0xTransport> Session<T> {
                             escape_for_display(&reason)
                         ),
                     ),
-                    Err(e) if e.is_definitively_not_sent() => {
-                        (Outcome::Failed, format!("Send failed: {}", escaped(&e)))
-                    }
+                    Err(e) if e.is_definitively_not_sent() => (
+                        Outcome::Failed,
+                        format!("Send failed: {}", self.x0xd_error(&e)),
+                    ),
                     // The request may have reached x0xd, so the DM may exist.
                     Err(e) => (
                         Outcome::Unknown,
@@ -1639,6 +1645,14 @@ fn recall_line(record: &Record) -> String {
 /// characters escaped, since it may carry daemon- or OS-supplied text.
 fn escaped(err: &impl std::fmt::Display) -> String {
     escape_for_display(&err.to_string())
+}
+
+/// `text` with a full stop, so that another sentence can follow.
+fn sentence(mut text: String) -> String {
+    if !text.ends_with('.') {
+        text.push('.');
+    }
+    text
 }
 
 fn origin_of(via: Via) -> Origin {

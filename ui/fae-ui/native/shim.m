@@ -95,7 +95,8 @@ uint32_t fae_ui_lock(void) {
         len = snprintf(path, sizeof path, "%s/Library/Application Support/saorsa-fae.lock", home);
     }
     if (len < 0 || (size_t)len >= sizeof path) return 2;
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    // Without blocking, in case something else than a file is there.
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return 2;
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 1;  // The kernel drops it with the process.
     uint32_t why = errno == EWOULDBLOCK ? 0 : 2;
