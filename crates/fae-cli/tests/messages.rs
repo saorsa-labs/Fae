@@ -246,6 +246,39 @@ fn of_two_dms_with_the_same_envelope_the_newer_is_the_replay() {
 }
 
 #[test]
+fn the_older_dm_with_the_same_envelope_counts_even_if_only_the_newer_fits() {
+    let s = setup("same-envelope-later");
+    let sealed = envelope("env-1", &"once ".repeat(6_000));
+    s.daemon.receive_at(ANN, 1_798_207_380_000, &sealed);
+    s.daemon.receive(STRANGER, "word ".repeat(8_000).as_bytes());
+    s.daemon.receive_at(ANN, 1_798_207_440_000, &sealed);
+
+    // The newest would fit first, but it waits for the oldest.
+    let mut fae = Robot::start(&s.args);
+    let lines = fae.lines("/inbox");
+    let more = "2 more unread message(s) did not fit. Run /inbox again to see them.";
+    assert_eq!(lines.last().map(String::as_str), Some(more));
+    unlabelled(&lines[..lines.len() - 1]);
+    assert_eq!(s.audited("envelope_accepted"), 0);
+    assert_eq!(s.audited("replayed_envelope"), 0);
+    fae.stop();
+
+    let mut fae = Robot::start(&s.args);
+    let lines = fae.lines("/inbox");
+    let label = "[untrusted peer \"Ann\", agent 41414141..., 2026-12-25 14:";
+    assert_eq!(
+        lines[0],
+        format!("{label}04 UTC, signed envelope that was already received; not shown again]")
+    );
+    let genuine = format!("{label}03 UTC, signed envelope env-1, direct message]: once ");
+    assert!(lines[1].starts_with(&genuine), "{}", lines[1]);
+    assert_eq!(s.audited("envelope_accepted"), 1);
+    assert_eq!(s.audited("replayed_envelope"), 1);
+    assert_eq!(fae.command("/brief"), NOTHING);
+    fae.stop();
+}
+
+#[test]
 fn sent_messages_do_not_crowd_out_received_ones() {
     let s = setup("sent-rows");
     for i in 0..110 {
@@ -259,11 +292,58 @@ fn sent_messages_do_not_crowd_out_received_ones() {
         .rev()
         .map(|i| from_stranger(&format!("in {i}")))
         .collect();
-    assert_eq!(fae.lines("/inbox"), newest);
+    // The first ten can never be shown, so it says that they are there.
+    let older = older(10);
+    let lines = fae.lines("/inbox");
+    assert_eq!(lines[0], older);
+    assert_eq!(lines[1..], newest);
     // A few of those that were read before, newest first.
-    let mut again = vec!["No unread messages.", "Already read, cut short:"];
+    let none = "No unread messages among those that Fae could look at.";
+    let mut again = vec![&older[..], none, "Already read, cut short:"];
     again.extend(newest[..5].iter().map(String::as_str));
     assert_eq!(fae.lines("/inbox"), again);
+    assert_eq!(
+        fae.lines("/inbox Ann"),
+        [
+            &older[..],
+            "No messages from \"Ann\", agent 41414141... among those that Fae could look at."
+        ]
+    );
+    // Everything else was read, but that is no all-clear.
+    assert_eq!(fae.command("/brief"), older);
+    fae.stop();
+}
+
+/// What is said about `count` received messages that are too old to be looked at.
+fn older(count: usize) -> String {
+    format!("The list of messages may be incomplete: {count} older received message(s) are not among the newest 100, which are all that Fae looks at. Some of them may be unread.")
+}
+
+#[test]
+fn only_received_messages_can_be_too_old_to_be_looked_at() {
+    let s = setup("window");
+    for _ in 0..100 {
+        s.daemon.receive(STRANGER, b"in");
+    }
+    for _ in 0..399 {
+        s.daemon.sent(STRANGER, b"out");
+    }
+    let mut fae = Robot::start(&s.args);
+    // All 499 of them were looked at.
+    assert_eq!(fae.lines("/inbox"), vec![from_stranger("in"); 100]);
+    assert_eq!(fae.command("/brief"), NOTHING);
+    // From 500 on `x0xd` may have more than it sends, whoever sent them.
+    let full = "The list of messages may be incomplete: x0xd sent 500 stored messages, received and sent, which is the most that it sends. If it has older ones, some of them may be unread.";
+    for _ in 0..2 {
+        s.daemon.sent(STRANGER, b"out");
+        assert_eq!(fae.command("/brief"), full);
+        assert_eq!(fae.lines("/inbox")[0], full);
+    }
+    s.daemon.receive(STRANGER, b"new");
+    // By now 2 of the 101 that were received are beyond the 500.
+    let brief = fae.command("/brief");
+    assert!(brief.contains("]: new\n"), "{brief}");
+    assert!(brief.ends_with(full), "{brief}");
     fae.stop();
 }
 
@@ -343,7 +423,7 @@ fn messages_are_sent_and_found_by_name() {
     }
     let brief = fae.command("/brief");
     assert!(!brief.contains("from Ann\n"), "{brief}");
-    assert!(brief.ends_with("[untrusted peer Ann Smith]: from Ann Smith"));
+    assert!(brief.ends_with("[untrusted peer \"Ann Smith\", agent 42424242...]: from Ann Smith"));
     assert_eq!(
         fae.command(&format!("/inbox {STRANGER}")),
         format!("No messages from {STRANGER} among the last 100 that were received.")

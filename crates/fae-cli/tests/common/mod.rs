@@ -57,6 +57,8 @@ pub struct DaemonState {
     no_ids: bool,
     /// While set, answer 401 to requests without this bearer token.
     token: Option<String>,
+    /// While set, answer 403 with this reason to every other request.
+    refusal: Option<String>,
 }
 
 struct StoredDm {
@@ -119,6 +121,10 @@ impl FakeDaemon {
 
     pub fn require_token(&self, token: &str) {
         self.state.lock().unwrap().token = Some(token.to_owned());
+    }
+
+    pub fn refuse(&self, reason: &str) {
+        self.state.lock().unwrap().refusal = Some(reason.to_owned());
     }
 
     /// Store a DM that `x0xd` verified as coming from `sender`.
@@ -204,6 +210,11 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
     let token = state.lock().unwrap().token.clone();
     if token.is_some() && token != bearer {
         return answer_json(&mut reader, "401 Unauthorized", r#"{"ok":false}"#);
+    }
+    let refusal = state.lock().unwrap().refusal.clone();
+    if let Some(reason) = refusal {
+        let reply = serde_json::json!({"ok": false, "error": reason}).to_string();
+        return answer_json(&mut reader, "403 Forbidden", &reply);
     }
 
     let mut parts = line.split(' ');

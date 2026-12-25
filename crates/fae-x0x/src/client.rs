@@ -146,6 +146,17 @@ impl SealedEnvelope {
         self.0.is_empty()
     }
 
+    /// The id that the envelope gives itself, if it can be read. None of it is verified, so
+    /// this is only for deciding which of several to open first.
+    pub fn claimed_id(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Claim {
+            envelope_id: String,
+        }
+        let claim: Claim = serde_json::from_slice(&self.0).ok()?;
+        Some(claim.envelope_id)
+    }
+
     /// Verify and open this envelope strictly via `fae_gate::gate_envelope`.
     pub fn open(
         self,
@@ -175,7 +186,11 @@ struct WireSseDmEvent {
     received_at: serde_json::Value,
 }
 
+/// The `event:` that `x0xd` gives a DM from its history.
+const STORED_DM_EVENT: &str = "history_direct_message";
+
 enum SseLine {
+    /// Of a comment that is too long, only the colon it begins with.
     Text(String),
     /// Longer than [`MAX_SSE_EVENT_BYTES`]. All of it was read, and dropped.
     TooLong,
@@ -211,6 +226,11 @@ pub enum DrainEnd {
 pub struct Drain {
     /// The newest verified inbound DMs, oldest first.
     pub dms: Vec<InboundDm>,
+    /// How many older verified inbound DMs were left out, because there were too many.
+    pub evicted: usize,
+    /// How many stored DMs `x0xd` replayed, whether received or sent, and readable or not. If
+    /// that is as many as were asked for, it may have older ones.
+    pub stored: usize,
     /// How many events were too large to read. Any of them may have been a DM.
     pub oversized: usize,
     pub end: DrainEnd,
@@ -231,20 +251,23 @@ impl DmStream {
     ///
     /// Stops early at `deadline`, or if the stream stalls, ends or fails. What had arrived by
     /// then is kept, and [`Drain::end`] says why there may be more. An event that is too
-    /// large is skipped and counted.
+    /// large is skipped and counted, and so are DMs older than the newest `max_dms`.
     ///
     /// `x0xd` also sends the marker if it could not read its own history, so not even
     /// [`DrainEnd::Live`] proves that there is nothing else.
     pub fn collect_bounded(&mut self, max_dms: usize, deadline: Duration) -> Drain {
         let deadline = Instant::now() + deadline;
         let mut dms = VecDeque::new();
-        let mut oversized = 0;
+        let (mut evicted, mut stored, mut oversized) = (0, 0, 0);
         let end = loop {
-            match self.read_event(deadline) {
+            let (event, is_stored) = self.read_event(deadline);
+            stored += usize::from(is_stored);
+            match event {
                 SseEvent::Dm(dm) => {
                     dms.push_back(dm);
                     if dms.len() > max_dms {
                         dms.pop_front();
+                        evicted += 1;
                     }
                 }
                 SseEvent::Oversized => oversized += 1,
@@ -254,6 +277,8 @@ impl DmStream {
         };
         Drain {
             dms: dms.into(),
+            evicted,
+            stored,
             oversized,
             end,
         }
@@ -264,10 +289,12 @@ impl DmStream {
         self.collect_bounded(1000, Duration::from_secs(5))
     }
 
-    /// Read lines until an event is complete, or the stream ends. `deadline` is checked before
-    /// every refill so keepalive comments, never-terminated events, or dripped bytes cannot
-    /// outlast it.
-    fn read_event(&mut self, deadline: Instant) -> SseEvent {
+    /// Read lines until an event is complete, or the stream ends. Also says whether the event
+    /// was a stored DM, whatever became of it.
+    ///
+    /// `deadline` is checked before every refill so keepalive comments, never-terminated
+    /// events, or dripped bytes cannot outlast it.
+    fn read_event(&mut self, deadline: Instant) -> (SseEvent, bool) {
         let mut name: Option<String> = None;
         let mut data: Option<String> = None;
         let mut oversized = false;
@@ -283,12 +310,13 @@ impl DmStream {
                 // An event that lacks only the blank line after it is complete enough. The
                 // next read reports the end.
                 SseLine::End(DrainEnd::Closed) if pending => String::new(),
-                SseLine::End(end) => return SseEvent::End(end),
+                SseLine::End(end) => return (SseEvent::End(end), false),
             };
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 if pending {
-                    return decode_event(name.as_deref(), data.as_deref(), oversized);
+                    let event = decode_event(name.as_deref(), data.as_deref(), oversized);
+                    return (event, name.as_deref() == Some(STORED_DM_EVENT));
                 }
             } else if let Some(rest) = line.strip_prefix("event:") {
                 name = Some(rest.trim().to_owned());
@@ -312,7 +340,7 @@ impl DmStream {
 fn decode_event(name: Option<&str>, data: Option<&str>, oversized: bool) -> SseEvent {
     match name {
         Some("live") => SseEvent::End(DrainEnd::Live),
-        Some("direct_message" | "history_direct_message") | None => {
+        Some("direct_message" | STORED_DM_EVENT) | None => {
             if oversized {
                 return SseEvent::Oversized;
             }
@@ -359,6 +387,7 @@ fn decode_dm(data: &str) -> Option<InboundDm> {
 fn read_sse_line<R: BufRead + ?Sized>(reader: &mut R, deadline: Instant) -> SseLine {
     let mut raw = Vec::new();
     let mut too_long = false;
+    let mut comment = false;
     loop {
         let in_time = |_: &R| Ok(Instant::now() < deadline);
         match read_line_guarded(reader, MAX_SSE_EVENT_BYTES, &mut raw, in_time) {
@@ -372,13 +401,18 @@ fn read_sse_line<R: BufRead + ?Sized>(reader: &mut R, deadline: Instant) -> SseL
         if raw.len() <= MAX_SSE_EVENT_BYTES {
             break;
         }
-        too_long = true;
+        if !too_long {
+            too_long = true;
+            comment = raw.starts_with(b":");
+        }
         if raw.ends_with(b"\n") {
             break;
         }
         raw.clear();
     }
-    if too_long {
+    if comment {
+        SseLine::Text(":".to_owned())
+    } else if too_long {
         SseLine::TooLong
     } else if raw.is_empty() {
         SseLine::End(DrainEnd::Closed)
@@ -419,11 +453,11 @@ struct ErrorResponse {
     error: String,
 }
 
-/// Why `x0xd` refused to send to this recipient, given the body of a 403. `None` if it refused
-/// Fae itself, as it does when it does not accept the API token.
-fn recipient_refused(body: &[u8]) -> Option<String> {
+/// Why `x0xd` refused a request, given the body of a 403, if it says so. It is never about a
+/// token that it does not know, which gets a 401.
+fn refusal(body: &[u8]) -> Option<String> {
     let ErrorResponse { error } = serde_json::from_slice(body).ok()?;
-    error.starts_with("recipient_").then_some(error)
+    Some(error)
 }
 
 /// High-level `x0xd` client restricted to the 6 allowlisted routes.
@@ -492,12 +526,14 @@ impl<T: X0xTransport> X0xClient<T> {
     pub fn dm_receipt(&self, logical_id: &str, to: &AgentId) -> Result<Receipt, X0xError> {
         let req = WireRequest::direct_receipt(logical_id, *to)?;
         let resp = self.transport.call(&req)?;
-        if resp.status != 200 {
-            return Err(X0xError::HttpStatus {
-                status: resp.status,
-            });
+        match resp.status {
+            200 => serde_json::from_slice(&resp.body).map_err(|e| X0xError::from_serde_json(&e)),
+            403 => {
+                Err(refusal(&resp.body)
+                    .map_or(X0xError::HttpStatus { status: 403 }, X0xError::Refused))
+            }
+            status => Err(X0xError::HttpStatus { status }),
         }
-        serde_json::from_slice(&resp.body).map_err(|e| X0xError::from_serde_json(&e))
     }
 
     /// `POST /direct/send`
@@ -556,7 +592,7 @@ impl<T: X0xTransport> X0xClient<T> {
                 logical_id,
                 http_status: 202,
             }),
-            403 => match recipient_refused(&resp.body) {
+            403 => match refusal(&resp.body) {
                 Some(reason) => Ok(SendOutcome::Failed {
                     logical_id,
                     http_status: 403,

@@ -541,6 +541,27 @@ fn an_unreachable_x0xd_is_explained_and_notes_still_work() {
     assert_eq!(daemon.delivered(), 0);
 }
 
+#[test]
+fn a_refusal_by_x0xd_is_not_blamed_on_the_token() {
+    let daemon = FakeDaemon::start();
+    daemon.require_token(TOKEN);
+    let user = User::new("refusal", &daemon.addr);
+    let mut fae = user.start();
+    let reason = "reserved payloads are not allowed";
+    daemon.refuse(reason);
+    let peer = AgentId::from_bytes([0x42; 32]);
+    fae.send_and_approve(&peer.to_hex(), "hello");
+    let sent = fae.next_reply();
+    assert!(sent.starts_with("Send failed (logical_id="), "{sent}");
+    assert!(sent.ends_with(&format!("http=403): {reason}")), "{sent}");
+    assert_eq!(
+        fae.command(&format!("/receipt fae-1 {peer}")),
+        format!("Receipt for fae-1 not checked: x0xd refused the request: {reason}. This does not mean the DM failed.")
+    );
+    fae.stop();
+    assert_eq!(daemon.delivered(), 0);
+}
+
 /// Both say what is wrong with `x0xd` in the same words as `/status`, and neither says more about
 /// the DM than is known.
 fn assert_send_and_receipt_explain(fae: &mut Robot, peer: &AgentId, advice: &[&str]) {

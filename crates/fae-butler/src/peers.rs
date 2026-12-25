@@ -10,6 +10,8 @@ const MAX_NAME_CHARS: usize = 64;
 pub enum PeerBookError {
     #[error("peer names must be 1 to 64 visible characters without surrounding spaces")]
     InvalidName,
+    #[error("a peer name must not be an agent id")]
+    AgentIdAsName,
     #[error("two peers have the same name")]
     DuplicateName,
 }
@@ -33,6 +35,10 @@ impl PeerBook {
             || name.contains(bad_char)
         {
             return Err(PeerBookError::InvalidName);
+        }
+        // Commands take it for the id, so the name would never be found.
+        if AgentId::parse(name).is_ok() {
+            return Err(PeerBookError::AgentIdAsName);
         }
         if self.find(name).is_some() {
             return Err(PeerBookError::DuplicateName);
@@ -105,6 +111,9 @@ mod tests {
         assert_eq!(book.insert("ANN", id(4)), Err(PeerBookError::DuplicateName));
         for bad in ["", " Bob", "Bob\n", "B\u{200b}ob", &"x".repeat(65)] {
             assert_eq!(book.insert(bad, id(5)), Err(PeerBookError::InvalidName));
+        }
+        for hex in ["ab", "AB"].map(|byte| byte.repeat(32)) {
+            assert_eq!(book.insert(&hex, id(5)), Err(PeerBookError::AgentIdAsName));
         }
         let matched = |text| book.match_prefix(text).map(|(n, _, len)| (n, len));
         assert_eq!(matched("ann that"), Some(("Ann", 3)));

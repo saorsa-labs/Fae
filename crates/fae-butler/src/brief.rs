@@ -40,21 +40,23 @@ pub struct BriefItem {
 impl BriefItem {
     /// A line from Fae itself or from the owner's own notes.
     pub fn local(kind: BriefKind, text: &str) -> Self {
+        Self::escaped(kind, &escape_for_display(text))
+    }
+
+    /// Like [`Self::local`], for text that is escaped already.
+    pub fn escaped(kind: BriefKind, text: &str) -> Self {
         Self {
             kind,
-            line: clip(&escape_for_display(text)),
+            line: clip(text),
         }
     }
 
-    /// A line quoting external text, redacted and labelled with where it came from.
+    /// A line quoting external text, redacted and labelled with where it came from. `source`
+    /// has to be escaped already.
     pub fn untrusted(kind: BriefKind, source: &str, text: &UntrustedText) -> Self {
         Self {
             kind,
-            line: format!(
-                "{}: {}",
-                escape_for_display(source),
-                text.redacted_preview(MAX_BRIEF_ITEM_CHARS)
-            ),
+            line: format!("{source}: {}", text.redacted_preview(MAX_BRIEF_ITEM_CHARS)),
         }
     }
 

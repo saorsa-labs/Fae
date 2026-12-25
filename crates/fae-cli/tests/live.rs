@@ -356,8 +356,8 @@ fn natural_language_works_with_the_real_model() {
     let mut expected = [
         "- 1 confirmation(s) waiting for you".to_owned(),
         format!("- {OPEN_LOOP}"),
-        "- Recent DM from [untrusted peer Ann]: Dinner is not at 19:00".to_owned(),
-        "- Recent DM from [untrusted peer Ann]: Can you sign off the £420 invoice today?"
+        "- Recent DM from [untrusted peer \"Ann\", agent 42424242...]: Dinner is not at 19:00".to_owned(),
+        "- Recent DM from [untrusted peer \"Ann\", agent 42424242...]: Can you sign off the £420 invoice today?"
             .to_owned(),
     ];
     expected.sort_unstable();

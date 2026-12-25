@@ -294,27 +294,28 @@ mod tests {
         let err_504 = client.send_dm(&auth_504).unwrap_err();
         assert!(!err_504.is_definitively_not_sent());
 
-        // 5. 403 about the recipient -> Failed with the reason. Any other 403 is about Fae's
-        // token -> Err(HttpStatus 403), definitively_not_sent!
-        transport.set_send_response(
-            403,
-            br#"{"ok":false,"error":"recipient_pairing_denied"}"#.to_vec(),
-        );
-        let auth_403 = mint_auth(agent(1), "denied");
-        assert!(matches!(
-            client.send_dm(&auth_403),
-            Ok(SendOutcome::Failed { http_status: 403, reason, .. })
-                if reason == "recipient_pairing_denied"
-        ));
-        for body in [
-            &br#"{"error":"rider tokens are denied on this route"}"#[..],
-            b"no",
+        // 5. 403 -> Failed with the reason that x0xd gave, whatever it is about. Without one
+        // -> Err(HttpStatus 403), definitively_not_sent! Only a 401 is about Fae's token.
+        for reason in [
+            "recipient_pairing_denied",
+            "rider tokens are denied on this route",
         ] {
-            transport.set_send_response(403, body.to_vec());
-            let err_403 = client.send_dm(&mint_auth(agent(1), "denied")).unwrap_err();
-            assert!(err_403.is_definitively_not_sent());
-            assert!(err_403.is_unreachable_or_unauthorised());
+            let body = format!(r#"{{"ok":false,"error":"{reason}"}}"#);
+            transport.set_send_response(403, body.into_bytes());
+            assert!(matches!(
+                client.send_dm(&mint_auth(agent(1), "denied")),
+                Ok(SendOutcome::Failed { http_status: 403, reason: given, .. })
+                    if given == reason
+            ));
         }
+        for status in [401, 403] {
+            transport.set_send_response(status, b"no".to_vec());
+            let err = client.send_dm(&mint_auth(agent(1), "denied")).unwrap_err();
+            assert!(err.is_definitively_not_sent());
+            assert_eq!(err.is_unreachable_or_unauthorised(), status == 401);
+            assert_eq!(err.is_refused(), status == 403);
+        }
+        assert!(X0xError::Refused("no".into()).is_definitively_not_sent());
 
         // 6. 408 Request Timeout -> ambiguous (NOT definitively_not_sent)!
         assert!(!X0xError::HttpStatus { status: 408 }.is_definitively_not_sent());
@@ -534,6 +535,7 @@ mod tests {
                 format!("event: direct.request\ndata: {over}\n\n"),
                 0,
             ),
+            ("comment", format!(": {over}{over}\n\n"), 0),
         ] {
             for place in 0..3 {
                 let mut events = [event(b"one"), event(&largest)].to_vec();
@@ -559,6 +561,16 @@ mod tests {
         assert_eq!(all.end, DrainEnd::Live);
         let texts: Vec<_> = all.dms.iter().map(shown).collect();
         assert_eq!(texts, ["4", "5", "6"]);
+        assert_eq!((all.evicted, all.stored), (4, 7));
+
+        // Only DMs that were received can be left out, but every stored one is counted.
+        let sent = event(b"out").replace("true", r#"true,"direction":"outbound""#);
+        let live_dm = event(b"now").replace("history_", "");
+        let other = "event: direct.request\ndata: {}\n\n";
+        let large = event(&vec![b'x'; MAX_SSE_EVENT_BYTES]);
+        let mixed = [&sent, &event(b"in"), &sent, &live_dm, other, &large, LIVE].concat();
+        let mixed = drain(mixed, 2);
+        assert_eq!((mixed.evicted, mixed.stored, mixed.oversized), (0, 4, 1));
 
         let closed = drain(numbered.clone(), 10);
         assert_eq!((closed.end, closed.dms.len()), (DrainEnd::Closed, 7));

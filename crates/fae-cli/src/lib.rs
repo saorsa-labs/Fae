@@ -16,7 +16,8 @@ pub use peers_file::Peers;
 
 use home::Discovery;
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -854,15 +855,17 @@ impl<T: X0xTransport> Session<T> {
 
         let mut dms = drain.dms;
         dms.retain(|dm| from.is_none_or(|from| dm.sender == from));
+        let turns = inbox_turns(&dms, state);
         // Newest first. Places in `dms`, which is oldest first.
         let (mut in_short, mut in_full): (Vec<usize>, Vec<usize>) = (0..dms.len())
             .rev()
             .partition(|&i| from.is_none() && state.delivery(dms[i].msg_id) == Delivery::Reread);
-        if from.is_none() {
+        in_full.sort_by_key(|&i| {
             // Those that cannot be marked as read come last, or they would leave no room for
             // the others time after time.
-            in_full.sort_by_key(|&i| dms[i].msg_id.is_none());
-        }
+            let last = from.is_none() && dms[i].msg_id.is_none();
+            (last, Reverse(turns[i]), i)
+        });
         let (mut fitting, mut used) = (0, 0);
         for &i in &in_full {
             used += self.shown_len(&dms[i]);
@@ -894,20 +897,26 @@ impl<T: X0xTransport> Session<T> {
         remember_dms(self.shown.get_or_insert_default(), &shown);
 
         let who = from.map(|from| self.sender_label(&from));
-        if full_lines.is_empty() && complete {
-            lines.push(match &who {
-                Some(who) => format!(
+        if full_lines.is_empty() {
+            lines.push(match (&who, complete) {
+                (Some(who), true) => format!(
                     "No messages from {who} among the last {INBOX_LIMIT} that were received."
                 ),
-                None if short_lines.is_empty() => "Inbox is empty.".to_owned(),
-                None => "No unread messages.".to_owned(),
+                (Some(who), false) => {
+                    format!("No messages from {who} among those that Fae could look at.")
+                }
+                (None, true) if short_lines.is_empty() => "Inbox is empty.".to_owned(),
+                (None, true) => "No unread messages.".to_owned(),
+                (None, false) => {
+                    "No unread messages among those that Fae could look at.".to_owned()
+                }
             });
         }
         lines.extend(full_lines.into_iter().rev().flatten());
         if left > 0 {
             lines.push(match &who {
                 Some(who) => format!(
-                    "{left} older message(s) from {who} did not fit. /inbox shows those that are unread."
+                    "{left} more message(s) from {who} did not fit. /inbox shows those that are unread. The others cannot be shown again."
                 ),
                 // They will be the same ones next time.
                 None if without_id => format!(
@@ -983,10 +992,6 @@ impl<T: X0xTransport> Session<T> {
         if let Err(denied) = self.authorise_read(origin) {
             return vec![reply_truncated(&denied)];
         }
-        let who = |id: &AgentId| match self.peers.book.name_of(id) {
-            Some(name) => name.to_owned(),
-            None => id.to_hex(),
-        };
         let mut items = Vec::new();
         let mut problems = Vec::new();
 
@@ -997,12 +1002,12 @@ impl<T: X0xTransport> Session<T> {
             .map(|(logical_id, state)| {
                 let to = state
                     .recipient()
-                    .map_or("someone".to_owned(), |id| who(&id));
-                format!("{logical_id} to {to}")
+                    .map_or("someone".to_owned(), |id| self.sender_label(&id));
+                format!("{} to {to}", escape_for_display(logical_id))
             })
             .collect();
         if !unknown.is_empty() {
-            items.push(BriefItem::local(
+            items.push(BriefItem::escaped(
                 BriefKind::Alert,
                 &format!(
                     "{} DM(s) with an unknown outcome: {}",
@@ -1044,7 +1049,10 @@ impl<T: X0xTransport> Session<T> {
                         InboundBody::Envelope(_) => sealed += 1,
                         InboundBody::Text(text) => texts.push(BriefItem::untrusted(
                             BriefKind::Message,
-                            &format!("Recent DM from [untrusted peer {}]", who(&dm.sender)),
+                            &format!(
+                                "Recent DM from [untrusted peer {}]",
+                                self.sender_label(&dm.sender)
+                            ),
                             text,
                         )),
                     }
@@ -1315,7 +1323,7 @@ impl<T: X0xTransport> Session<T> {
         let shown_id = escape_for_display(logical_id);
         let receipt = match self.client.dm_receipt(logical_id, &to) {
             Ok(receipt) => receipt,
-            Err(e) if e.is_unreachable_or_unauthorised() => {
+            Err(e) if e.is_unreachable_or_unauthorised() || e.is_refused() => {
                 return format!(
                     "Receipt for {shown_id} not checked: {} This does not mean the DM failed.",
                     sentence(self.x0xd_error(&e))
@@ -1685,9 +1693,44 @@ fn clarify_message(reason: ClarifyReason) -> &'static str {
     }
 }
 
-/// What keeps `drain` from being all of the newest messages.
+/// For each of `dms`, which are oldest first, the place among them at which its turn comes to
+/// be shown.
+///
+/// Of unread DMs with the same envelope the oldest is genuine, so the others wait for it and
+/// come right after it, even if that is not before the next `/inbox`. But they do not wait for
+/// one that cannot be marked as read, which may never fit.
+fn inbox_turns(dms: &[InboundDm], state: &ReadState) -> Vec<usize> {
+    let mut genuine = HashMap::new();
+    let turn = |(i, dm): (usize, &InboundDm)| {
+        let InboundBody::Envelope(sealed) = &dm.body else {
+            return i;
+        };
+        if state.delivery(dm.msg_id) == Delivery::Reread {
+            return i;
+        }
+        let Some(id) = sealed.claimed_id() else {
+            return i;
+        };
+        let same = (dm.sender, id, dm.msg_id.is_none());
+        *genuine.entry(same).or_insert(i)
+    };
+    dms.iter().enumerate().map(turn).collect()
+}
+
+/// What keeps `drain` from being all of the received messages.
 fn drain_problems(drain: &Drain) -> Vec<String> {
     let mut problems = Vec::new();
+    if drain.evicted > 0 {
+        problems.push(format!(
+            "The list of messages may be incomplete: {} older received message(s) are not among the newest {INBOX_LIMIT}, which are all that Fae looks at. Some of them may be unread.",
+            drain.evicted
+        ));
+    }
+    if drain.stored >= INBOX_BACKFILL {
+        problems.push(format!(
+            "The list of messages may be incomplete: x0xd sent {INBOX_BACKFILL} stored messages, received and sent, which is the most that it sends. If it has older ones, some of them may be unread."
+        ));
+    }
     if drain.oversized > 0 {
         problems.push(format!(
             "{} event(s) from x0xd were too large to read, and were skipped. Any of them may be a message.",
@@ -2946,7 +2989,12 @@ mod tests {
             for command in ["/brief", "/inbox"] {
                 let reply = reply_text(&say(&mut session, command));
                 assert!(reply.starts_with(problem), "{reply}");
-                assert_eq!(reply.lines().count(), 1, "{reply}");
+                let rest: Vec<_> = reply.lines().skip(1).collect();
+                let expected: &[&str] = match command {
+                    "/inbox" => &["No unread messages among those that Fae could look at."],
+                    _ => &[],
+                };
+                assert_eq!(rest, expected, "{reply}");
             }
         }
         say(&mut session, &format!("/send {peer} hello"));

@@ -661,7 +661,12 @@ const fn latin_lookalike(c: char) -> Option<char> {
         'ѕ' => 's',
         'һ' => 'h',
         'ӏ' => 'l',
+        'ј' => 'j',
+        'ү' => 'y',
+        'ѵ' => 'v',
+        'ѡ' => 'w',
         'ԁ' => 'd',
+        'ԛ' => 'q',
         'ԝ' => 'w',
         'А' => 'A',
         'В' => 'B',
@@ -677,6 +682,13 @@ const fn latin_lookalike(c: char) -> Option<char> {
         'Т' => 'T',
         'У' => 'Y',
         'Х' => 'X',
+        'Ј' => 'J',
+        // The palochka
+        'Ӏ' => 'I',
+        'Ү' => 'Y',
+        'Ѵ' => 'V',
+        'Ԍ' => 'G',
+        'Ԛ' => 'Q',
         'Ԝ' => 'W',
         // Greek
         'α' => 'a',
@@ -686,9 +698,15 @@ const fn latin_lookalike(c: char) -> Option<char> {
         'ο' => 'o',
         'ρ' => 'p',
         'υ' => 'u',
+        // The lunate sigma and yot
+        'ϲ' => 'c',
+        'ϳ' => 'j',
+        'Ϲ' => 'C',
+        'Ϳ' => 'J',
         'Α' => 'A',
         'Β' => 'B',
         'Ε' => 'E',
+        'Ζ' => 'Z',
         'Η' => 'H',
         'Ι' => 'I',
         'Κ' => 'K',
@@ -702,7 +720,14 @@ const fn latin_lookalike(c: char) -> Option<char> {
         'ω' => 'w',
         // Armenian
         'օ' => 'o',
+        'ց' => 'g',
+        'հ' => 'h',
+        'ո' => 'n',
+        'զ' => 'q',
+        'ս' => 'u',
         'Օ' => 'O',
+        'Տ' => 'S',
+        'Ս' => 'U',
         // Latin alpha and script g, and small capitals
         'ɑ' => 'a',
         'ɡ' => 'g',
@@ -730,8 +755,9 @@ const fn latin_lookalike(c: char) -> Option<char> {
         'ᴡ' => 'w',
         'ʏ' => 'y',
         'ᴢ' => 'z',
-        // Dotless i, and Roman numerals
+        // Dotless i and j, and Roman numerals
         'ı' | 'ⅰ' => 'i',
+        'ȷ' => 'j',
         'ⅴ' => 'v',
         'ⅹ' => 'x',
         'ⅼ' => 'l',
@@ -1711,6 +1737,11 @@ mod tests {
             ("мой ОТР: 123\u{200b}456", "one_time_code"),
             ("ΡΙΝ: 1234 λ", "password_assignment"),
             ("ж арі кеу = abc123", "api_key_assignment"),
+            (
+                "\u{440}a\u{455}\u{455}\u{461}ord: hunter2",
+                "password_assignment",
+            ),
+            ("se\u{3f2}ret_key = abc123", "api_key_assignment"),
             // Other lookalikes.
             ("pⅰn: 1234", "password_assignment"),
             ("pın: 1234", "password_assignment"),
@@ -1747,6 +1778,37 @@ mod tests {
         // Cyrillic, Greek, fullwidth and mathematical letters, and a fullwidth digit.
         for c in "аΑＡ𝐀１".chars() {
             assert!(looks_latin(c), "{c:?}");
+        }
+        // By code point, because they cannot be told from the Latin ones by eye.
+        for (lookalike, latin) in [
+            ('\u{458}', 'j'),
+            ('\u{4af}', 'y'),
+            ('\u{475}', 'v'),
+            ('\u{461}', 'w'),
+            ('\u{51b}', 'q'),
+            ('\u{408}', 'J'),
+            ('\u{4c0}', 'I'),
+            ('\u{4cf}', 'l'),
+            ('\u{4ae}', 'Y'),
+            ('\u{474}', 'V'),
+            ('\u{50c}', 'G'),
+            ('\u{51a}', 'Q'),
+            ('\u{396}', 'Z'),
+            ('\u{3f2}', 'c'),
+            ('\u{3f9}', 'C'),
+            ('\u{3f3}', 'j'),
+            ('\u{37f}', 'J'),
+            ('\u{581}', 'g'),
+            ('\u{570}', 'h'),
+            ('\u{578}', 'n'),
+            ('\u{566}', 'q'),
+            ('\u{57d}', 'u'),
+            ('\u{54f}', 'S'),
+            ('\u{54d}', 'U'),
+            ('\u{237}', 'j'),
+        ] {
+            assert_eq!(latin_lookalike(lookalike), Some(latin), "{lookalike:?}");
+            assert!(looks_latin(lookalike), "{lookalike:?}");
         }
         for c in "aZ1-é日ЖΩ”\u{200b}".chars() {
             assert!(!looks_latin(c), "{c:?}");

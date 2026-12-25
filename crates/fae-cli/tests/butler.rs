@@ -341,7 +341,9 @@ fn brief_shows_only_source_lines() {
     let envelope = [ENVELOPE_DM_PREFIX, b"{}"].concat();
     s.daemon.receive(ANN, b"Dinner is not at 19:00");
     s.daemon.receive(ANN, &envelope);
-    let line = |text: &str| format!("- Recent DM from [untrusted peer Ann]: {text}");
+    let line = |text: &str| {
+        format!("- Recent DM from [untrusted peer \"Ann\", agent 42424242...]: {text}")
+    };
     let sealed = "- 1 unread signed envelope(s); read with /inbox";
 
     // A grounded reply changes the order, and the owner still sees the whole line.

@@ -306,7 +306,7 @@ fn set_up_vault(home: &Path) -> Result<(), String> {
             let failed = |e| format!("finish creating {}: {e}", home.join(name).display());
             put_in_place(&setup.join(name), &home.join(name)).map_err(|e| {
                 format!(
-                    "{}. Fae's folder has to be on a disk that supports hard links",
+                    "{}. If the disk does not support hard links, Fae's folder has to be on another one",
                     failed(e)
                 )
             })?;

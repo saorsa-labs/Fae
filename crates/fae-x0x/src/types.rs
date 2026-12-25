@@ -184,6 +184,9 @@ pub enum X0xError {
     MalformedHttp(&'static str),
     #[error("unexpected HTTP status {status}")]
     HttpStatus { status: u16 },
+    /// HTTP 403, with the reason that `x0xd` gave.
+    #[error("x0xd refused the request: {0}")]
+    Refused(String),
     #[error("JSON decode error ({category} at line {line}, column {column})")]
     JsonDecode {
         category: &'static str,
@@ -214,12 +217,14 @@ impl X0xError {
     /// True if `x0xd` could not be reached, or did not accept the API token. Then nothing
     /// was asked of it, and the answer lies with `x0xd` or its token.
     ///
-    /// [`crate::X0xClient::send_dm`] reports a 403 that is about the recipient as a failed send.
+    /// Not true of a 403: `x0xd` knows the token then, but does not allow the request.
     pub fn is_unreachable_or_unauthorised(&self) -> bool {
-        matches!(
-            self,
-            Self::PreSendIo(_) | Self::HttpStatus { status: 401 | 403 }
-        )
+        matches!(self, Self::PreSendIo(_) | Self::HttpStatus { status: 401 })
+    }
+
+    /// True if `x0xd` understood the request, but does not allow it.
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::HttpStatus { status: 403 })
     }
 
     /// Returns `true` ONLY when this error proves no request was committed by
@@ -236,6 +241,7 @@ impl X0xError {
             | Self::InvalidQueryParam
             | Self::PreSendIo(_)
             | Self::PreSendSerialize(_)
+            | Self::Refused(_)
             | Self::Gate(_) => true,
             Self::HttpStatus { status } => (400..=499).contains(status) && *status != 408,
             Self::RedirectRejected(_)
