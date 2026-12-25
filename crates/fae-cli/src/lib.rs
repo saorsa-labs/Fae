@@ -8,10 +8,13 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod home;
 mod peers_file;
 pub mod runtime;
 
 pub use peers_file::Peers;
+
+use home::Discovery;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
@@ -78,7 +81,7 @@ pub const COMMANDS: &str = "/status, /inbox, /brief, /send <64-hex-agent-id> <te
 const RECEIPT_USAGE: &str = "Usage: /receipt <logical_id> [<64-hex-agent-id>]";
 
 const NO_VAULT: &str =
-    "No vault configured. Start fae with --vault PATH and --vault-key-file PATH.";
+    "No vault configured, so notes can be neither saved nor found. Started without options, Fae uses a vault of its own.";
 
 const PASTED_WRITE: &str = "Pasted or piped text, including the line right after a paste, cannot send or save anything. Type the request again, or use a slash command. Nothing was done.";
 
@@ -98,6 +101,8 @@ pub struct CliConfig {
     pub jsonl: bool,
     /// Ask before storing a note in `--jsonl` mode, see [`Session::set_confirm_notes`].
     pub confirm_notes: bool,
+    /// Use Fae's own folder and find `x0xd`. [`home::prepare`] then fills in the paths.
+    pub live: bool,
     pub transport: TransportKind,
     pub api: LoopbackAddr,
     pub token_file: Option<PathBuf>,
@@ -107,6 +112,19 @@ pub struct CliConfig {
     pub pinned_keys: Option<PathBuf>,
     /// Local model server for natural-language input. Off unless given.
     pub butler_url: Option<ButlerUrl>,
+}
+
+impl CliConfig {
+    /// The model server must never be given what is meant for `x0xd`, or the reverse.
+    fn check_servers_differ(&self) -> Result<(), String> {
+        if self
+            .butler_url
+            .is_some_and(|url| url.socket_addr() == self.api.socket_addr())
+        {
+            return Err("the butler URL and the x0xd API must be different servers".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// Location of the encrypted vault.
@@ -120,9 +138,12 @@ pub struct VaultConfig {
 
 /// Parse command-line arguments (excluding `argv[0]`).
 ///
-/// `--transport mock|x0x` MUST be explicit in `--jsonl` mode and whenever
+/// `--live` or `--transport mock|x0x` MUST be explicit in `--jsonl` mode and whenever
 /// `stdin_is_terminal` is false, so headless or piped stdin cannot silently
 /// mutate a live `x0xd` daemon by accident.
+///
+/// `--live` stands for the `x0x` transport with every path at its default, so it cannot be
+/// combined with an option that names one. At a terminal it is the default if there is none.
 ///
 /// The live `x0x` transport also requires `--audit <PATH>`: irreversible sends
 /// must leave a durable Intent/Settlement trail. Only `mock` may audit in memory.
@@ -140,6 +161,9 @@ where
 {
     let mut jsonl = false;
     let mut confirm_notes = false;
+    let mut live = false;
+    // The first option given that `--live` decides by itself.
+    let mut manual: Option<String> = None;
     let mut transport: Option<TransportKind> = None;
     let mut api = LoopbackAddr::parse("127.0.0.1:12700")
         .map_err(|e| format!("internal default loopback error: {e}"))?;
@@ -153,8 +177,22 @@ where
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if matches!(
+            arg.as_ref(),
+            "--transport"
+                | "--api"
+                | "--token-file"
+                | "--audit"
+                | "--vault"
+                | "--vault-key-file"
+                | "--init-vault"
+                | "--pinned-keys"
+        ) {
+            manual.get_or_insert_with(|| arg.as_ref().to_owned());
+        }
         match arg.as_ref() {
             "--jsonl" => jsonl = true,
+            "--live" => live = true,
             "--confirm-notes" => confirm_notes = true,
             "--transport" => {
                 let val = iter.next().ok_or_else(|| {
@@ -232,25 +270,35 @@ where
                 .to_owned(),
         );
     }
+    match &manual {
+        Some(option) if live => {
+            return Err(format!(
+                "--live cannot be combined with {option}: it uses Fae's own folder and finds x0xd by itself"
+            ));
+        }
+        None if !jsonl && stdin_is_terminal => live = true,
+        _ => {}
+    }
     let transport = match (jsonl, transport) {
+        _ if live => TransportKind::X0x,
         (true, None) => {
             return Err(
-                "--jsonl requires explicit --transport mock|x0x (refusing implicit live transport)"
+                "--jsonl requires --live or explicit --transport mock|x0x (refusing implicit live transport)"
                     .to_owned(),
             );
         }
         (_, Some(t)) => t,
         (false, None) if !stdin_is_terminal => {
             return Err(
-                "piped stdin requires explicit --transport mock|x0x (refusing implicit live transport)"
+                "piped stdin requires --live or explicit --transport mock|x0x (refusing implicit live transport)"
                     .to_owned(),
             );
         }
         (false, None) => TransportKind::X0x,
     };
-    if transport == TransportKind::X0x && audit_path.is_none() {
+    if transport == TransportKind::X0x && !live && audit_path.is_none() {
         return Err(
-            "live x0x transport requires --audit <PATH> for a durable audit log (use --transport mock for in-memory audit)"
+            "live x0x transport requires --audit <PATH> for a durable audit log (use --live for Fae's own, or --transport mock for in-memory audit)"
                 .to_owned(),
         );
     }
@@ -268,13 +316,10 @@ where
         _ => return Err("--vault and --vault-key-file must be given together".to_owned()),
     };
 
-    if butler_url.is_some_and(|url| url.socket_addr() == api.socket_addr()) {
-        return Err("--butler-url and --api must be different servers".to_owned());
-    }
-
-    Ok(CliConfig {
+    let config = CliConfig {
         jsonl,
         confirm_notes,
+        live,
         transport,
         api,
         token_file,
@@ -282,13 +327,20 @@ where
         vault,
         pinned_keys,
         butler_url,
-    })
+    };
+    // With `--live` the address is not known yet, and `home::prepare` checks.
+    if !live {
+        config.check_servers_differ()?;
+    }
+    Ok(config)
 }
 
 pub fn usage_text() -> &'static str {
-    "Usage: fae [--jsonl [--confirm-notes]] [--transport mock|x0x] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]] [--pinned-keys PATH] [--butler-url http://127.0.0.1:PORT]\n\
-     --audit is required for the live x0x transport (the default on a terminal).\n\
-     --transport is required with --jsonl or when stdin is not a terminal.\n\
+    "Usage: fae [--live] [--jsonl [--confirm-notes]] [--butler-url http://127.0.0.1:PORT]\n\
+     \x20      fae --transport mock|x0x [--jsonl [--confirm-notes]] [--api 127.0.0.1:12700] [--token-file PATH] [--audit PATH] [--vault PATH --vault-key-file PATH [--init-vault]] [--pinned-keys PATH] [--butler-url http://127.0.0.1:PORT]\n\
+     --live connects to the x0xd on this machine and keeps everything in Fae's own folder. It is the default at a terminal.\n\
+     --jsonl, or a stdin that is not a terminal, needs --live or --transport.\n\
+     --audit is required with --transport x0x.\n\
      --confirm-notes asks before saving a note, as a terminal does; for programs with a person at them.\n\
      --init-vault creates the vault and its key file if they do not exist yet.\n\
      --pinned-keys lists known peers; envelope keys in it need --vault on the live transport.\n\
@@ -358,6 +410,8 @@ pub struct Session<T: X0xTransport> {
     /// Authorised sends by `logical_id`, from the audit log and from this session.
     sends: BTreeMap<String, IntentState>,
     tail: TailRepair,
+    /// How `x0xd` was found, if that was left to Fae.
+    discovery: Option<Discovery>,
     /// Ids of the DMs shown by `/inbox` in this session, see [`remember_dms`]. The vault, if
     /// there is one, also knows those of earlier sessions.
     read: Vec<[u8; 32]>,
@@ -382,6 +436,7 @@ impl<T: X0xTransport> Session<T> {
             butler: None,
             sends: BTreeMap::new(),
             tail: TailRepair::None,
+            discovery: None,
             read: Vec::new(),
             shown: None,
             stopped: false,
@@ -421,6 +476,12 @@ impl<T: X0xTransport> Session<T> {
     pub fn with_reconciliation(mut self, reconciliation: Reconciliation) -> Self {
         self.sends = reconciliation.intents;
         self.tail = reconciliation.tail;
+        self
+    }
+
+    /// Say how `x0xd` was found when it cannot be reached.
+    pub fn with_discovery(mut self, discovery: Option<Discovery>) -> Self {
+        self.discovery = discovery;
         self
     }
 
@@ -527,7 +588,7 @@ impl<T: X0xTransport> Session<T> {
         }
         let text = self.input_cap.admit(text.into_inner());
         let Some(butler) = &self.butler else {
-            out.push(supported_commands());
+            out.push(self.supported_commands());
             return out;
         };
         match butler.turn_pasted(&text, &self.peers.book) {
@@ -585,7 +646,7 @@ impl<T: X0xTransport> Session<T> {
                     s.send_ready_peers,
                     s.warnings.len()
                 ),
-                (Err(e), _) | (_, Err(e)) => format!("Status error: {}", escaped(&e)),
+                (Err(e), _) | (_, Err(e)) => format!("Status error: {}", self.x0xd_error(&e)),
             };
             out.push(reply_truncated(&msg));
         } else if trimmed == "/inbox" {
@@ -604,13 +665,48 @@ impl<T: X0xTransport> Session<T> {
             let verdict = butler.turn(&owner_text, &self.peers.book);
             out.extend(self.handle_butler_verdict(via, verdict));
         } else {
-            out.push(supported_commands());
+            out.push(self.supported_commands());
         }
 
         out.push(Output::Status {
             state: State::Ready,
         });
         out
+    }
+
+    fn supported_commands(&self) -> Output {
+        let hint = if self.butler.is_some() {
+            ""
+        } else {
+            " Plain language needs a llama-server that you run, set as butler_url in Fae's config.json (see README.md)."
+        };
+        reply_truncated(&format!(
+            "Fae (text-only): supported commands are {COMMANDS}.{hint}"
+        ))
+    }
+
+    /// What went wrong with `x0xd`, and what to do about it if Fae had to find it.
+    fn x0xd_error(&self, e: &X0xError) -> String {
+        let why = escaped(e);
+        let Some(Discovery { api, missing_token }) = &self.discovery else {
+            return why;
+        };
+        let refused = matches!(e, X0xError::HttpStatus { status: 401 | 403 });
+        if !refused && !matches!(e, X0xError::PreSendIo(_)) {
+            return why;
+        }
+        let advice = match missing_token {
+            Some(path) => format!(
+                "Its API token was not at {} when Fae started. Start x0xd, then restart Fae.",
+                escaped(&path.display())
+            ),
+            None if refused => {
+                "It does not accept the API token that Fae read when it started. Restart Fae."
+                    .to_owned()
+            }
+            None => "Start x0xd if it is not running. If it is, restart Fae, which looks for it only when it starts.".to_owned(),
+        };
+        format!("cannot use x0xd at {}: {why}. {advice}", api.socket_addr())
     }
 
     /// Check that `origin` may read local data, or return the reply that refuses.
@@ -676,7 +772,12 @@ impl<T: X0xTransport> Session<T> {
     fn handle_inbox_command(&mut self) -> Vec<Output> {
         let dms = match self.fetch_inbox() {
             Ok(dms) => dms,
-            Err(e) => return vec![reply_truncated(&format!("Inbox error: {}", escaped(&e)))],
+            Err(e) => {
+                return vec![reply_truncated(&format!(
+                    "Inbox error: {}",
+                    self.x0xd_error(&e)
+                ))]
+            }
         };
         if dms.is_empty() {
             return vec![reply_truncated("Inbox is empty.")];
@@ -811,7 +912,7 @@ impl<T: X0xTransport> Session<T> {
                 }
                 items.extend(texts);
             }
-            Err(e) => problems.push(format!("Inbox not checked: {}", escaped(&e))),
+            Err(e) => problems.push(format!("Inbox not checked: {}", self.x0xd_error(&e))),
         }
 
         let bundle = BriefBundle::new(items);
@@ -1398,17 +1499,11 @@ fn remember_dms(known: &mut Vec<[u8; 32]>, new: &[[u8; 32]]) {
     known.drain(..known.len().saturating_sub(MAX_READ_DMS));
 }
 
-fn supported_commands() -> Output {
-    reply_truncated(&format!(
-        "Fae (text-only): supported commands are {COMMANDS}."
-    ))
-}
-
 fn clarify_message(reason: ClarifyReason) -> &'static str {
     match reason {
         ClarifyReason::Unclear => "I am not sure what you want. Nothing was done.",
         ClarifyReason::UnknownRecipient => {
-            "That looks like something to send, but I could not tell to whom. Start with a name from your --pinned-keys file or a 64-hex agent id, for example: Text Ann that I am on my way. Nothing was sent."
+            "That looks like something to send, but I could not tell to whom. Start with a name from your peers file or a 64-hex agent id, for example: Text Ann that I am on my way. Nothing was sent."
         }
         ClarifyReason::MissingMessage => {
             "What exactly should the message say? For example: Text Ann that I am on my way. Nothing was sent."
@@ -2029,7 +2124,10 @@ mod tests {
         // Without a butler, plain language has nobody to read it.
         let outs = pasted(&mut session, "tea");
         assert!(framed(&outs), "{outs:?}");
-        assert_eq!(reply_text(&outs), reply_text(&[supported_commands()]));
+        assert_eq!(
+            reply_text(&outs),
+            reply_text(&[session.supported_commands()])
+        );
         assert_eq!((saved(&vault), audit.lines().len()), (0, 0));
 
         // Like anything else that is said, a paste drops a note that waits.
@@ -2627,6 +2725,47 @@ mod tests {
     }
 
     #[test]
+    fn live_is_explicit_except_at_a_bare_terminal_and_excludes_paths() {
+        let live = |args: &[&str], terminal| parse_args(args, terminal).map(|c| c.live);
+        for args in [
+            &["--live"][..],
+            &["--jsonl", "--live"],
+            &["--jsonl", "--confirm-notes", "--live"],
+            &["--live", "--butler-url", "http://127.0.0.1:1234"],
+        ] {
+            assert_eq!(live(args, false), Ok(true), "{args:?}");
+        }
+        assert_eq!(live(&[], true), Ok(true));
+        assert_eq!(
+            live(&["--butler-url", "http://127.0.0.1:1"], true),
+            Ok(true)
+        );
+        assert_eq!(live(&["--audit", "a.jsonl"], true), Ok(false));
+        assert_eq!(live(&["--transport", "mock"], true), Ok(false));
+        for args in [&[][..], &["--jsonl"], &["--jsonl", "--confirm-notes"]] {
+            let err = live(args, false).unwrap_err();
+            assert!(err.contains("requires --live"), "{args:?}: {err}");
+        }
+        assert!(live(&["--jsonl"], true).is_err());
+        for other in [
+            &["--transport", "x0x"][..],
+            &["--transport", "mock"],
+            &["--api", "127.0.0.1:12700"],
+            &["--token-file", "t"],
+            &["--audit", "a"],
+            &["--vault", "v"],
+            &["--vault-key-file", "k"],
+            &["--init-vault"],
+            &["--pinned-keys", "p"],
+        ] {
+            for args in [[&["--live"], other].concat(), [other, &["--live"]].concat()] {
+                let err = live(&args, true).unwrap_err();
+                assert!(err.contains(other[0]) && !err.contains('\n'), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn piped_stdin_requires_explicit_transport() {
         let err = parse_args(["--audit", "a.jsonl"], false).unwrap_err();
         assert!(err.contains("--transport"), "{err}");
@@ -2638,8 +2777,7 @@ mod tests {
     #[test]
     fn live_transport_requires_durable_audit_path() {
         for args in [
-            &[][..],
-            &["--transport", "x0x"],
+            &["--transport", "x0x"][..],
             &["--jsonl", "--transport", "x0x"],
         ] {
             let err = parse_args(args, true).unwrap_err();

@@ -578,9 +578,20 @@ pub fn step_startup(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.
             run.expect("the menu opens the Bar", menu("Open Bar"))
             wait_ms(mut a, 400)
         }
-        _ => {
+        1 => {
             run.expect("the Bar says that the shortcut is taken", a.m.alerts.len() == 1 && ax_has(dump_ax(r.window_handle(.Panel)), ["Ctrl+Opt+Cmd+F is not available"]))
             run.expect("having been read, it no longer asks for attention", glyph_says("Fae, calm"))
+            run.expect("fae can be killed", Probe.kill_child() == 1)
+            wait_ms(mut a, 400)
+        }
+        2 => {
+            run.expect("the Bar says that fae is gone", a.m.down && a.m.alerts.len() == 2 && a.m.alerts[0].contains("signal 9"))
+            post_key(mut r, RETURN, false)
+            wait_ms(mut a, 500)
+        }
+        _ => {
+            run.child = fae_ui.Native.child_pid()
+            run.expect("fae runs again, and the shortcut is still taken", !a.m.down && a.m.alerts.len() == 1 && a.m.alerts[0].contains("Ctrl+Opt+Cmd+F is not available"))
             run.done = true
         }
     }

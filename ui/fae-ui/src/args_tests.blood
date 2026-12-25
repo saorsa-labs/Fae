@@ -14,8 +14,17 @@ test "options come before --, and everything after it is fae's" {
     assert !c.voiceover
 }
 
-test "there is no default transport" {
-    assert why([]).contains("refusing implicit live transport")
+test "without fae arguments it goes live, as from the Finder" {
+    let starts: Vec<Vec<str>> = [[], ["-psn_0_1234567"], ["--start-hidden"], ["--start-hidden", "-psn_0_1", "--log", "l"]]
+    for args in starts {
+        assert (fae_ui.parse_args(args)?).fae_args == ["--live"]
+    }
+    assert why(["--live"]).contains("go after --")
+}
+
+test "fae arguments have to name what fae talks to" {
+    assert (fae_ui.parse_args(["--", "--live", "--butler-url", "u"])?).fae_args == ["--live", "--butler-url", "u"]
+    assert why(["--", "-psn_0_1"]).contains("refusing implicit live transport")
     assert why(["--"]).contains("refusing implicit live transport")
     assert why(["--", "--audit", "a"]).contains("refusing implicit live transport")
     assert why(["--", "--transport"]).contains("wants mock or x0x")

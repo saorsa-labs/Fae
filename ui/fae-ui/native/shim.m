@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -72,15 +73,27 @@ __attribute__((constructor)) static void fill_standard_fds(void) {
 }
 
 uint32_t fae_ui_lock(void) {
-    char user[PATH_MAX], path[PATH_MAX];
-    // Not TMPDIR: it can differ between two starts by the same user.
+    char path[PATH_MAX];
+    int len;
     const char *dir = getenv("FAE_UI_LOCK_DIR");
-    if (!dir) {
-        size_t size = confstr(_CS_DARWIN_USER_TEMP_DIR, user, sizeof user);
-        if (size == 0 || size > sizeof user) return 2;
-        dir = user;
+    if (dir) {
+        if (dir[0] != '/') return 3;
+        len = snprintf(path, sizeof path, "%s/fae-ui.lock", dir);
+    } else {
+        // Not a temporary folder: macOS removes what has not been used there for three days, and TMPDIR can
+        // differ between two starts. Beside fae's own folder and not in it, because creating and checking
+        // that one is up to fae.
+        const char *home = getenv("HOME");
+        if (!home || home[0] != '/') return 2;
+        // Only a new account lacks these. If they cannot be made, `open` fails.
+        static const char *const parents[] = {"Library", "Library/Application Support"};
+        for (size_t i = 0; i < sizeof parents / sizeof *parents; i++) {
+            len = snprintf(path, sizeof path, "%s/%s", home, parents[i]);
+            if (len < 0 || (size_t)len >= sizeof path) return 2;
+            (void)mkdir(path, 0700);
+        }
+        len = snprintf(path, sizeof path, "%s/Library/Application Support/saorsa-fae.lock", home);
     }
-    int len = snprintf(path, sizeof path, "%s/fae-ui.lock", dir);
     if (len < 0 || (size_t)len >= sizeof path) return 2;
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return 2;

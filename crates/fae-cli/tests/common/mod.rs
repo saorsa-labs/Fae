@@ -51,6 +51,8 @@ pub struct DaemonState {
     inbox: Vec<(AgentId, Vec<u8>)>,
     /// Leave out `msg_id`, like `x0xd` before 0.65.
     no_ids: bool,
+    /// While set, answer 401 to requests without this bearer token.
+    token: Option<String>,
 }
 
 /// Fake `x0xd` with the response shapes of `fae_x0x::MockTransport`.
@@ -89,6 +91,10 @@ impl FakeDaemon {
         self.state.lock().unwrap().no_ids = true;
     }
 
+    pub fn require_token(&self, token: &str) {
+        self.state.lock().unwrap().token = Some(token.to_owned());
+    }
+
     /// Store a DM that `x0xd` verified as coming from `sender`.
     pub fn receive(&self, sender: AgentId, payload: &[u8]) {
         self.state
@@ -104,11 +110,18 @@ pub fn dm_id(index: usize) -> String {
     format!("{index:08x}{}", "d1c2b3a4".repeat(7))
 }
 
-/// Read one request; return its request line and body.
-fn read_request(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
-    let mut request = String::new();
-    reader.read_line(&mut request).expect("request line");
+/// A request as far as the fakes care.
+struct Request {
+    line: String,
+    bearer: Option<String>,
+    body: Vec<u8>,
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>) -> Request {
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("request line");
     let mut body_len = 0;
+    let mut bearer = None;
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).expect("header");
@@ -118,17 +131,32 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
         if let Some(len) = header.to_ascii_lowercase().strip_prefix("content-length:") {
             body_len = len.trim().parse().expect("length");
         }
+        if let Some(token) = header.strip_prefix("Authorization: Bearer ") {
+            bearer = Some(token.trim().to_owned());
+        }
     }
     let mut body = vec![0; body_len];
     reader.read_exact(&mut body).expect("body");
-    (request, body)
+    Request { line, bearer, body }
+}
+
+fn answer_json(reader: &mut BufReader<TcpStream>, status: &str, reply: &str) {
+    let _ = write!(
+        reader.get_mut(),
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+        reply.len()
+    );
 }
 
 fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
     let mut reader = BufReader::new(sock);
-    let (request, body) = read_request(&mut reader);
+    let Request { line, bearer, body } = read_request(&mut reader);
+    let token = state.lock().unwrap().token.clone();
+    if token.is_some() && token != bearer {
+        return answer_json(&mut reader, "401 Unauthorized", r#"{"ok":false}"#);
+    }
 
-    let mut parts = request.split(' ');
+    let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap(), parts.next().unwrap());
     if target.starts_with("/direct/events?backfill=") {
         let mut events = String::new();
@@ -187,13 +215,20 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
                 ("404 Not Found", r#"{"ok":false}"#.to_owned())
             }
         }
+        ("GET", None) if target == "/health" => {
+            let reply = r#"{"ok":true,"status":"healthy","version":"fake-0.67.1","peers":3,"send_ready_peers":2,"uptime_secs":42}"#;
+            ("200 OK", reply.to_owned())
+        }
+        ("GET", None) if target == "/status" => {
+            let agent = "1".repeat(64);
+            let reply = format!(
+                r#"{{"ok":true,"status":"connected","version":"fake-0.67.1","uptime_secs":42,"agent_id":"{agent}","peers":3,"send_ready_peers":2,"warnings":[]}}"#
+            );
+            ("200 OK", reply)
+        }
         _ => ("404 Not Found", r#"{"ok":false}"#.to_owned()),
     };
-    let _ = write!(
-        reader.get_mut(),
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-        reply.len()
-    );
+    answer_json(&mut reader, status, &reply);
 }
 
 /// A running `fae --jsonl` process.
@@ -206,8 +241,12 @@ pub struct Robot {
 impl Robot {
     /// Start the binary and wait for its first frame, which must be `Ready`.
     pub fn start(args: &[String]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fae"))
-            .args(args)
+        Self::spawn(Command::new(env!("CARGO_BIN_EXE_fae")).args(args))
+    }
+
+    /// Like [`Self::start`], for a command that is already set up.
+    pub fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -385,11 +424,12 @@ pub fn with_init(args: &[String]) -> Vec<String> {
 
 /// Run `fae` expecting a startup failure, and return its stderr.
 pub fn startup_error(args: &[String]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_fae"))
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run fae");
+    spawn_error(Command::new(env!("CARGO_BIN_EXE_fae")).args(args))
+}
+
+/// Like [`startup_error`], for a command that is already set up.
+pub fn spawn_error(command: &mut Command) -> String {
+    let out = command.stdin(Stdio::null()).output().expect("run fae");
     assert!(!out.status.success());
     assert!(out.stdout.is_empty(), "no protocol output before failing");
     String::from_utf8(out.stderr).expect("utf8")
@@ -501,8 +541,8 @@ impl FakeLlama {
         thread::spawn(move || {
             for sock in listener.incoming().flatten() {
                 let mut reader = BufReader::new(sock);
-                let (request, body) = read_request(&mut reader);
-                assert_eq!(request, "POST /v1/chat/completions HTTP/1.1\r\n");
+                let Request { line, body, .. } = read_request(&mut reader);
+                assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
                 let answer = {
                     let mut state = shared.lock().unwrap();
                     let request = serde_json::from_slice(&body).expect("json");

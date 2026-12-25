@@ -13,6 +13,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
 use fae_butler::{Butler, LlamaClient};
+use fae_cli::home::{self, Dirs, Discovery};
 use fae_cli::runtime::{self, Runtime};
 use fae_cli::{parse_args, Session, TransportKind};
 use fae_membrane::OwnerInputCap;
@@ -29,7 +30,13 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let config = parse_args(std::env::args().skip(1), io::stdin().is_terminal())?;
+    let mut config = parse_args(std::env::args().skip(1), io::stdin().is_terminal())?;
+    let (discovery, token) = if config.live {
+        let (discovery, token) = home::prepare(&mut config, &Dirs::from_env()?)?;
+        (Some(discovery), token)
+    } else {
+        (None, None)
+    };
     let runtime = runtime::open(&config)?;
     // Only a client: fae never starts a model server or downloads a model.
     let butler = config
@@ -47,17 +54,17 @@ fn run() -> Result<(), String> {
     match config.transport {
         TransportKind::Mock => {
             let client = X0xClient::new(MockTransport::new());
-            drive_session(runtime, client, butler, mode)
+            drive_session(runtime, client, butler, discovery, mode)
         }
         TransportKind::X0x => {
             let token = match &config.token_file {
                 Some(path) => {
                     Some(ApiToken::load_from_file(path).map_err(|e| format!("load token: {e}"))?)
                 }
-                None => None,
+                None => token,
             };
             let client = X0xClient::new(LoopbackHttp::new(config.api, token));
-            drive_session(runtime, client, butler, mode)
+            drive_session(runtime, client, butler, discovery, mode)
         }
     }
 }
@@ -72,6 +79,7 @@ fn drive_session<T: X0xTransport>(
     runtime: Runtime,
     client: X0xClient<T>,
     butler: Option<Butler>,
+    discovery: Option<Discovery>,
     mode: Mode,
 ) -> Result<(), String> {
     let stdin = io::stdin();
@@ -81,6 +89,7 @@ fn drive_session<T: X0xTransport>(
         .with_vault(runtime.vault)
         .with_peers(runtime.peers)
         .with_butler(butler)
+        .with_discovery(discovery)
         .with_reconciliation(runtime.reconciliation);
 
     if let Mode::Jsonl { confirm_notes } = mode {

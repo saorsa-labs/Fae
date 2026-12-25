@@ -24,7 +24,14 @@ pub struct Runtime {
 /// process with the same configuration before it touches the audit log.
 pub fn open(config: &CliConfig) -> Result<Runtime, String> {
     let peers = match &config.pinned_keys {
-        Some(path) => Peers::load(path).map_err(|e| format!("pinned keys file: {e}"))?,
+        Some(path) => Peers::load(path).map_err(|e| {
+            let what = if config.live {
+                "peers.json"
+            } else {
+                "pinned keys file"
+            };
+            format!("{what}: {e}")
+        })?,
         None => Peers::default(),
     };
     // Otherwise a captured envelope would be accepted again after every restart.
@@ -75,6 +82,9 @@ fn open_vault(config: &VaultConfig) -> Result<Vault, String> {
         Err(VaultError::NotFound) if config.init => Vault::create(&config.path, &key),
         Err(VaultError::NotFound) => {
             return Err("open vault: file not found (use --init-vault to create one)".to_owned());
+        }
+        Err(VaultError::Locked) => {
+            return Err("Fae is already running (vault is locked).".to_owned());
         }
         other => other,
     }

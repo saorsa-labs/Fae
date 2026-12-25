@@ -5,7 +5,9 @@
 #
 # With HIDDEN_ONLY=1 it stops before the first check that shows a window or takes the keyboard.
 # IDLE_MS sets how long the idle count lasts, 20000 by default. Every fae started here uses
-# `--transport mock`. Only processes this script started are ever signalled.
+# `--transport mock`, except in first-run, which gives it an x0xd address where nothing listens. HOME is a
+# temporary folder throughout, so neither your Fae folder nor your x0xd is touched. Only processes this
+# script started are ever signalled.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
@@ -16,6 +18,11 @@ for need in "$fae" build/fae-ui build/fae-ui-check; do
 done
 fae=$(cd "$(dirname "$fae")" && pwd)/$(basename "$fae")
 out=$(mktemp -d "${TMPDIR:-/tmp}/fae-ui-check.XXXXXX") || exit 2
+export HOME=$out/home
+data="$HOME/Library/Application Support"
+mkdir -p "$data/x0x" || exit 2
+# Nothing listens on port 1, even if something here does go live.
+echo 127.0.0.1:1 >"$data/x0x/api.port"
 
 # run NAME WANTED_STATUS SECONDS CMD...: runs CMD, kills it (and only it) after SECONDS. Each run has a
 # single-instance lock of its own.
@@ -108,8 +115,7 @@ closed_stdio() {
 }
 heard_twice() { [ "$(cat "$1" 2>/dev/null | grep -c '"event":"from_fae","kind":"status"')" -ge 2 ]; }
 
-# The real lock, so both starts share it with any fae-ui already in use. Then neither gets it, which proves
-# the same.
+# With the lock where it normally is, in this script's own HOME. Everything else sets FAE_UI_LOCK_DIR.
 one_per_user() {
     local log=$out/per-user.jsonl first
     mkdir -p "$out/tmp-a" "$out/tmp-b"
@@ -124,10 +130,32 @@ one_per_user() {
     kill -TERM "$first" 2>/dev/null
     wait "$first" 2>/dev/null
 }
+
+# No arguments for fae, as from the Finder, in a home without a Fae folder. After one_per_user, because both
+# use the normal lock.
+first_run() {
+    local log=$out/first-run.jsonl ui
+    verdict first-run-lock "no lock file beside fae's folder, or a folder already" lock_only
+    build/fae-ui --fae "$fae" --start-hidden --log "$log" 2>"$out/first-run.err" &
+    ui=$!
+    until_true 50 heard_twice "$log"
+    verdict first-run "fae did not set up its folder" set_up
+    kill -TERM "$ui"
+    until_true 50 gone "$ui" || kill -9 "$ui" 2>/dev/null
+    wait "$ui" 2>/dev/null
+}
+lock_only() { [ -f "$data/saorsa-fae.lock" ] && [ ! -e "$data/saorsa-fae" ]; }
+set_up() {
+    heard_twice "$out/first-run.jsonl" && [ "$(stat -f %Lp "$data/saorsa-fae")" = 700 ] &&
+        [ "$(ls "$data/saorsa-fae" | xargs)" = "audit.jsonl vault.key vault.redb" ]
+}
 has_fae_or_gone() { has_fae "$1" || gone "$2"; }
 
 # None of these shows a window.
-run no-transport 2 5 build/fae-ui
+run no-transport 2 5 build/fae-ui --fae "$fae" --start-hidden -- --confirm-notes
+run lock-dir-empty 2 5 env FAE_UI_LOCK_DIR= build/fae-ui --fae "$fae" --start-hidden -- --transport mock
+run lock-dir-relative 2 5 env FAE_UI_LOCK_DIR=build build/fae-ui --fae "$fae" --start-hidden -- --transport mock
+verdict lock-dir-message "no reason given" grep -q "must be an absolute path" "$out/lock-dir-relative.err"
 run help 0 5 build/fae-ui --help
 no_gui='(version 1)(allow default)(deny mach-lookup (global-name-regex #"^com\.apple\.windowserver"))'
 run headless 69 7 sandbox-exec -p "$no_gui" build/fae-ui --fae "$fae" -- --transport mock
@@ -138,7 +166,7 @@ lifecycle HUP 129 kill -HUP &
 lifecycle KILL 137 kill -KILL &
 lifecycle quit-event 0 quit_event &
 closed_stdio &
-one_per_user &
+{ one_per_user; first_run; } &
 wait
 
 finish() {

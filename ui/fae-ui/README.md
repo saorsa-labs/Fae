@@ -20,17 +20,33 @@ mkdir -p build
 blood build fae_ui.main -o build/fae-ui
 ```
 
+### As an app
+
+```sh
+scripts/bundle.sh
+open "build/Fae.app"
+```
+
+This builds a menu bar app without a Dock icon, with `fae-ui` and a release build of `fae` inside, checks what both link to, and signs it ad hoc. That is enough for this Mac, but not for others: it is not notarized. Nothing is installed; copy the app to `~/Applications` if you want to keep it. It is separate from the older `Fae.app`, which has the same name: if you have that one, do not copy this over it.
+
 ## Run
 
 ```sh
+# The x0xd on this Mac, and Fae's own folder. Opening the app does the same
+build/fae-ui --fae ../../target/debug/fae
+
 # Against fae's built-in mock; nothing leaves the process
 build/fae-ui --fae ../../target/debug/fae -- --transport mock
 
-# Against a live x0xd
+# Against a live x0xd, with files of your choice
 build/fae-ui --fae ../../target/debug/fae -- --transport x0x --token-file PATH --audit fae.audit.jsonl
 ```
 
-Everything after `--` goes to `fae` unchanged, with `--jsonl --confirm-notes` added, so vaults, `--pinned-keys` and `--butler-url` work as they do in the terminal. There is no default transport: without `--transport mock` or `--transport x0x`, `fae-ui` exits with status 2.
+Without `--`, `fae-ui` runs `fae --jsonl --confirm-notes --live`. The [main README](../../README.md#faes-folder) describes the folder this uses, `~/Library/Application Support/saorsa-fae`, and why you should back up `vault.key`. `x0xd` has to be running for messages; notes work without it.
+
+**Plain language needs a `llama-server` that you run**, named in `config.json` in that folder. Without it only commands such as `/status` and `/remember` work, and the Bar says so. See [Natural language](../../README.md#natural-language-butler).
+
+Everything after `--` goes to `fae` unchanged, with `--jsonl --confirm-notes` added, so vaults, `--pinned-keys` and `--butler-url` work as they do in the terminal. It has to include `--live`, `--transport mock` or `--transport x0x`; otherwise `fae-ui` exits with status 2.
 
 | Option | Effect |
 | --- | --- |
@@ -79,7 +95,7 @@ Line breaks in a paste become spaces, so a paste cannot submit itself.
 
 ### When something is not available
 
-If another app holds the shortcut, or this macOS or Blood version lacks something that `fae-ui` relies on, the Bar says what is missing and the Glyph asks for attention. The rest keeps working.
+If another app holds the shortcut, or this macOS or Blood version lacks something that `fae-ui` relies on, the Bar says what is missing and the Glyph asks for attention, each time `fae` starts. The rest keeps working.
 
 ### When `fae` stops
 
@@ -93,8 +109,9 @@ Quit, Cmd+Q, Ctrl+C, `SIGTERM` and `SIGHUP` ask `fae` to stop, wait 2 s, then ki
 - **One request at a time.** What you type while Fae is working stays in the field.
 - **4,096 bytes per message**, a limit of `fae-io-v1`.
 - **Approvals expire.** `fae` drops them after 120 s. From 115 s on, `fae-ui` declines one instead of opening or approving it. No timer runs for this, so the Glyph keeps asking until you look.
-- **Quitting right after approving hides the outcome.** With `--audit` it is in the log, and `fae` reports an unknown one the next time it starts.
-- **One `fae-ui` per user**, whatever `TMPDIR` says. That does not stop a terminal `fae` from using the same `--audit` file; do not share it.
+- **Quitting right after approving hides the outcome.** It is in the audit log, if there is one, and `fae` reports an unknown one the next time it starts.
+- **One `fae-ui` per user**, whatever `TMPDIR` says. Its lock is `~/Library/Application Support/saorsa-fae.lock`, beside Fae's folder and not in it, because only `fae` creates and checks that folder.
+- **One `fae` per folder.** While a terminal `fae` uses Fae's folder, the Bar says that Fae is already running. Nothing guards an audit file that you name with `--audit`; do not share it.
 - **Ctrl+Opt are also VoiceOver's own keys.** If it takes the shortcut, use the Glyph.
 - **Blood is pinned to 0.0.22.** The shim changes the behaviour of classes inside Blood's `ui` package. If one is missing, the Bar says so and `fae-ui` prints `not available: …` when it starts. Run the self-check after any upgrade.
 - **CI does not cover this directory.** It runs on Linux.
@@ -107,15 +124,17 @@ blood build fae_ui.check.main -o build/fae-ui-check
 FAE=../../target/debug/fae scripts/self-check.sh
 ```
 
-The self-check takes about a minute and takes the keyboard for moments at a time, so leave the Mac alone while it runs. It always uses the mock transport, prints one `PASS` or `FAIL` per check, and keeps its logs in a temporary directory. With `HIDDEN_ONLY=1` it runs only the checks that show no window and leave the keyboard alone, in a few seconds.
+The self-check takes about a minute and takes the keyboard for moments at a time, so leave the Mac alone while it runs. It uses the mock transport, and a temporary `HOME` so that it touches neither Fae's folder nor `x0xd`. Only `first-run` starts `fae` with `--live`, in that `HOME` and with an address where nothing listens. It prints one `PASS` or `FAIL` per check, and keeps its logs in a temporary directory. With `HIDDEN_ONLY=1` it runs only the checks that show no window and leave the keyboard alone, in a few seconds.
 
-Each run gets a single-instance lock of its own through `FAE_UI_LOCK_DIR`. That variable is for tests only: with it, two copies can fight over the shortcut.
+Each run gets a single-instance lock of its own through `FAE_UI_LOCK_DIR`, which must be an absolute path. That variable is for tests only: with it, two copies can fight over the shortcut.
 
 If a focus check fails, look at its `front_lost` lines. `"to_fae_ui":true` is a fault in `fae-ui`. `"panel_key":false` with `"to_fae_ui":false` means that something else took the keyboard, which happens to any panel while the Mac is in use; run it again.
 
 | Check | Proves |
 | --- | --- |
 | `no-transport`, `headless` | Exit status 2 and 69, each with its message. `headless` runs with the window server out of reach |
+| `lock-dir-*` | An empty or relative `FAE_UI_LOCK_DIR` is refused with status 2 |
+| `first-run-lock`, `first-run` | The lock is beside Fae's folder. Without arguments, `fae-ui` still sets that folder up |
 | `life-*` | `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGKILL` and the quit event that a logout sends all end `fae-ui` and leave no `fae` behind |
 | `closed-stdio` | Started without standard streams, `fae-ui` still reaches `fae` |
 | `per-user-lock` | A second copy with another `TMPDIR` does not start |
@@ -125,7 +144,7 @@ If a focus check fails, look at its `front_lost` lines. `"to_fae_ui":true` is a 
 | `faults` | A stand-in `fae` sends many replies and a forged approval, dies, stops, and stops listening |
 | `notes` | Real `fae`: a note is shown first and saved only if approved, and a pasted command is not run |
 | `long` | Approve stays locked until a long text has been scrolled to its end |
-| `startup` | A shortcut that is taken is reported in the Bar and by the Glyph |
+| `startup` | A shortcut that is taken is reported in the Bar and by the Glyph, and again after `fae` restarts |
 | `sending`, `logout` | Quitting waits for a message that is being sent, also when `fae` has stopped reading. A logout does not wait for it, and leaves `fae` to finish |
 | `focus-100`, `focus-200` | Time to show the Bar 100 and 200 ms after hiding it, with the front app left alone |
 | `idle` | No wake-ups, draws or GPU frames while hidden. `IDLE_MS` sets how long it counts |
