@@ -179,7 +179,7 @@ impl Smoke {
         );
         let Some(ask) = ask else { return };
         let shown = self.fae.decide(ask, choice);
-        let exact = format!("Send DM to {ANN} (compartment: dm): {body}");
+        let exact = format!("Send DM to \"Ann\", agent {ANN} (compartment: dm): {body}");
         self.check(shown == exact, "it shows Ann and the exact words");
         if choice == Choice::Approve {
             let reply = self.fae.next_reply();

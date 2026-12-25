@@ -1016,7 +1016,10 @@ mod tests {
         ] {
             let (out, transport) =
                 typed(&Model::new("none"), &[&command, "approve {code}", "/quit"]);
-            assert!(out.contains(&format!("DM to {id}")), "{command}: {out}");
+            assert!(
+                out.contains(&format!("DM to \"Ann\", agent {id}")),
+                "{command}: {out}"
+            );
             assert!(out.contains("): hi\n"), "{out}");
             assert_eq!(sends(&transport), 1, "{command}");
         }
@@ -1104,7 +1107,7 @@ mod tests {
     const WITH_ARGUMENT: [(&str, &str); 4] = [
         ("/remember", "No vault configured"),
         ("/recall", "No vault configured"),
-        ("/inbox", "supported commands are"),
+        ("/inbox", "Unknown peer: "),
         ("/receipt", "No recorded recipient"),
     ];
 
@@ -1173,7 +1176,7 @@ mod tests {
                 (vec![("yes please", Typed)], false),
                 (vec![("/status", Typed)], false),
             ] {
-                for first in ["<<hello>>", "/receipt <<a b c>>"] {
+                for first in ["<<hello>>", "/send <<a b c>>"] {
                     let mut script = vec![(first, Typed), (line.as_str(), Typed)];
                     script.extend(&answer);
                     let (out, _) = at_terminal(&model, script);

@@ -26,8 +26,8 @@ use fae_butler::{
     ClarifyReason, EscalationReason, TurnVerdict,
 };
 use fae_gate::{
-    AcceptedEnvelope, Action, Delivery, Effect, EnvelopeKind, Gate, GateError, IntentState,
-    LocalWriteOp, Origin, Outcome, PendingId, Reconciliation, TailRepair, Taint,
+    quoted_name, AcceptedEnvelope, Action, Delivery, Effect, EnvelopeKind, Gate, GateError,
+    IntentState, LocalWriteOp, Origin, Outcome, PendingId, Reconciliation, TailRepair, Taint,
 };
 use fae_io_v1::{
     encode_output_line, parse_input_line, read_bounded_line, shown_sha256, AskId, BoundedText,
@@ -41,14 +41,27 @@ use fae_vault::{
     LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault, VaultError, MAX_READ_DMS,
 };
 use fae_x0x::{
-    InboundBody, InboundDm, LoopbackAddr, SendOutcome, X0xClient, X0xError, X0xTransport,
+    Drain, DrainEnd, InboundBody, InboundDm, LoopbackAddr, SendOutcome, X0xClient, X0xError,
+    X0xTransport, MAX_SSE_BACKFILL,
 };
 
-/// Maximum stored direct messages replayed by one `/inbox` command.
+/// Most received DMs that `/inbox` and `/brief` look at, newest first.
 const INBOX_LIMIT: usize = 100;
+
+/// Most stored DMs to ask `x0xd` for. More than [`INBOX_LIMIT`], because those that were sent
+/// are among them.
+const INBOX_BACKFILL: usize = MAX_SSE_BACKFILL;
 
 /// Wall-clock budget for one `/inbox` drain.
 const INBOX_DEADLINE: Duration = Duration::from_secs(5);
+
+/// About how many bytes of messages one `/inbox` shows in full. The first one is always shown,
+/// however long it is.
+const INBOX_BUDGET: usize = 64 * 1024;
+
+/// Most messages read before that `/inbox` shows again, cut to [`READ_PREVIEW_CHARS`].
+const READ_PREVIEWS: usize = 5;
+const READ_PREVIEW_CHARS: usize = 256;
 
 /// Compartment used by `/remember` and `/recall`.
 pub const NOTES_COMPARTMENT: &str = "notes";
@@ -76,9 +89,19 @@ const BRIEF_LIMIT: usize = 5;
 const BRIEF_DM_LIMIT: usize = 20;
 
 /// Command summary shown to the owner.
-pub const COMMANDS: &str = "/status, /inbox, /brief, /send <64-hex-agent-id> <text>, /receipt <logical_id> [<64-hex-agent-id>], /remember <text>, /recall <query>";
+pub const COMMANDS: &str = "/status, /inbox [<name|64-hex-agent-id>], /brief, /send <name|64-hex-agent-id> <text>, /receipt <logical_id> [<name|64-hex-agent-id>], /remember <text>, /recall <query>";
 
-const RECEIPT_USAGE: &str = "Usage: /receipt <logical_id> [<64-hex-agent-id>]";
+const RECEIPT_USAGE: &str = "Usage: /receipt <logical_id> [<name|64-hex-agent-id>]";
+
+const SEND_USAGE: &str =
+    "Usage: /send <name|64-hex-agent-id> <text>, with a space between them. Nothing was sent.";
+
+const UNKNOWN_RECIPIENT: &str = "Unknown recipient: start with a name from your peers file or a 64-hex agent id. Nothing was sent.";
+
+const AMBIGUOUS_RECIPIENT: &str = "Ambiguous recipient: with single spaces that would be another name from your peers file. Nothing was sent.";
+
+const UNKNOWN_PEER: &str =
+    "Unknown peer: use a whole name from your peers file or a 64-hex agent id.";
 
 const NO_VAULT: &str =
     "No vault configured, so notes can be neither saved nor found. Started without options, Fae uses a vault of its own.";
@@ -649,11 +672,11 @@ impl<T: X0xTransport> Session<T> {
                 (Err(e), _) | (_, Err(e)) => format!("Status error: {}", self.x0xd_error(&e)),
             };
             out.push(reply_truncated(&msg));
-        } else if trimmed == "/inbox" {
-            out.extend(self.handle_inbox_command());
+        } else if let Some(rest) = command_args(trimmed, "/inbox") {
+            out.extend(self.handle_inbox_command(rest));
         } else if trimmed == "/brief" {
-            out.push(reply_truncated(&self.brief(&origin_of(via))));
-        } else if let Some(rest) = trimmed.strip_prefix("/send ") {
+            out.extend(self.brief(&origin_of(via)));
+        } else if let Some(rest) = command_args(trimmed, "/send") {
             out.extend(self.handle_send_command(via, rest));
         } else if let Some(rest) = command_args(trimmed, "/receipt") {
             out.push(reply_truncated(&self.handle_receipt_command(via, rest)));
@@ -715,11 +738,39 @@ impl<T: X0xTransport> Session<T> {
             .map_err(|e| format!("Denied: {}", escaped(&e)))
     }
 
-    /// Replay stored DMs up to the `live` marker; the plain stream never ends.
-    fn fetch_inbox(&self) -> Result<Vec<InboundDm>, X0xError> {
-        self.client
-            .dm_events_backfill(INBOX_LIMIT)
-            .and_then(|mut s| s.collect_bounded(INBOX_LIMIT, INBOX_DEADLINE))
+    /// Replay stored DMs up to the `live` marker; the plain stream never ends. Oldest first,
+    /// and each only once.
+    fn fetch_inbox(&self) -> Result<Drain, X0xError> {
+        let mut drain = self
+            .client
+            .dm_events_backfill(INBOX_BACKFILL)?
+            .collect_bounded(INBOX_LIMIT, INBOX_DEADLINE);
+        let mut seen = HashSet::new();
+        drain
+            .dms
+            .retain(|dm| dm.msg_id.is_none_or(|id| seen.insert(id)));
+        Ok(drain)
+    }
+
+    /// The agent that the owner means by `who`: an agent id, or else a whole name. `None` if
+    /// it is empty.
+    fn find_peer(&self, who: &str) -> Result<Option<AgentId>, &'static str> {
+        if who.is_empty() {
+            return Ok(None);
+        }
+        let id = AgentId::parse(who).ok();
+        id.or_else(|| self.peers.book.find(who))
+            .map(Some)
+            .ok_or(UNKNOWN_PEER)
+    }
+
+    /// How `/inbox` names a verified sender. The whole id is there if it is needed to reply.
+    fn sender_label(&self, id: &AgentId) -> String {
+        let hex = id.to_hex();
+        match self.peers.book.name_of(id) {
+            Some(name) => format!("{}, agent {}...", quoted_name(name), &hex[..8]),
+            None => hex,
+        }
     }
 
     /// Which of `dms` the owner has been shown before.
@@ -768,9 +819,13 @@ impl<T: X0xTransport> Session<T> {
         audit.confirm_envelopes_shown().map_err(|e| escaped(&e))
     }
 
-    fn handle_inbox_command(&mut self) -> Vec<Output> {
-        let dms = match self.fetch_inbox() {
-            Ok(dms) => dms,
+    fn handle_inbox_command(&mut self, who: &str) -> Vec<Output> {
+        let from = match self.find_peer(who) {
+            Ok(from) => from,
+            Err(unknown) => return vec![reply_truncated(unknown)],
+        };
+        let drain = match self.fetch_inbox() {
+            Ok(drain) => drain,
             Err(e) => {
                 return vec![reply_truncated(&format!(
                     "Inbox error: {}",
@@ -778,65 +833,155 @@ impl<T: X0xTransport> Session<T> {
                 ))]
             }
         };
-        if dms.is_empty() {
-            return vec![reply_truncated("Inbox is empty.")];
-        }
-        let state = self.read_among(&dms);
-        self.show_inbox(dms, state)
+        let state = self.read_among(&drain.dms);
+        self.show_inbox(drain, &state, from)
     }
 
-    fn show_inbox(&mut self, dms: Vec<InboundDm>, mut state: ReadState) -> Vec<Output> {
-        let mut out: Vec<Output> = state.notice().iter().map(|n| reply_truncated(n)).collect();
-        let mut lines: Vec<String> = Vec::new();
-        let mut shown = Vec::new();
-        for dm in dms {
-            match dm.body {
-                InboundBody::Text(text) => lines.push(format!(
-                    "[untrusted peer {}]: {}",
-                    dm.sender,
-                    text.redacted_preview(256)
-                )),
-                InboundBody::Envelope(sealed) => {
-                    out.extend(reply_lines(&std::mem::take(&mut lines)));
-                    let delivery = state.delivery(dm.msg_id);
-                    let opened =
-                        sealed.open(&dm.sender, &self.peers.keys, self.gate.audit(), delivery);
-                    out.extend(envelope_replies(&dm.sender, &opened));
-                    let stays_unread = match &opened {
-                        // Fae's own trouble, not a verdict on the envelope. A full replay
-                        // store is final: no entry is ever evicted.
-                        Err(
-                            GateError::AuditIo(_)
-                            | GateError::ReplayStoreFailed(_)
-                            | GateError::LockPoisoned,
-                        ) => true,
-                        // Not judged as a replay until the list loads. A damaged one never
-                        // will: marking the DM as read replaces it.
-                        Err(GateError::ReplayedEnvelope) => {
-                            delivery == Delivery::Unknown
-                                && state.error.as_ref().is_some_and(|e| !e.is_corrupt())
-                        }
-                        _ => false,
-                    };
-                    if stays_unread {
-                        continue;
-                    }
-                }
-            }
-            shown.extend(dm.msg_id);
-            // The same id again in this batch is a reread.
-            state.known.extend(dm.msg_id);
+    /// Show the unread DMs in full, and a few that were read before in short. With `from`, show
+    /// all DMs of that peer in full instead.
+    ///
+    /// Newest first, up to [`INBOX_BUDGET`]. What does not fit is only counted. It stays
+    /// unread, and its envelopes unopened, for the next time.
+    fn show_inbox(
+        &mut self,
+        drain: Drain,
+        state: &ReadState,
+        from: Option<AgentId>,
+    ) -> Vec<Output> {
+        let problems = drain_problems(&drain);
+        let complete = problems.is_empty();
+        let mut lines: Vec<String> = state.notice().into_iter().chain(problems).collect();
+
+        let mut dms = drain.dms;
+        dms.retain(|dm| from.is_none_or(|from| dm.sender == from));
+        // Newest first. Places in `dms`, which is oldest first.
+        let (mut in_short, mut in_full): (Vec<usize>, Vec<usize>) = (0..dms.len())
+            .rev()
+            .partition(|&i| from.is_none() && state.delivery(dms[i].msg_id) == Delivery::Reread);
+        if from.is_none() {
+            // Those that cannot be marked as read come last, or they would leave no room for
+            // the others time after time.
+            in_full.sort_by_key(|&i| dms[i].msg_id.is_none());
         }
-        out.extend(reply_lines(&lines));
+        let (mut fitting, mut used) = (0, 0);
+        for &i in &in_full {
+            used += self.shown_len(&dms[i]);
+            if fitting > 0 && used > INBOX_BUDGET {
+                break;
+            }
+            fitting += 1;
+        }
+        let left = in_full.len() - fitting;
+        in_full.truncate(fitting);
+        in_short.truncate(READ_PREVIEWS);
+        let without_id = in_full.iter().any(|&i| dms[i].msg_id.is_none());
+
+        // Opened and recorded oldest first: of two DMs with the same envelope, the older one
+        // is genuine, and the list of read DMs drops its first entries when it is full.
+        let mut full_lines = Vec::new();
+        let mut short_lines = Vec::new();
+        let mut shown = Vec::new();
+        for (i, dm) in dms.into_iter().enumerate() {
+            let msg_id = dm.msg_id;
+            if in_full.contains(&i) {
+                let (text, read) = self.show_dm(dm, state, usize::MAX);
+                full_lines.push(text);
+                shown.extend(msg_id.filter(|_| read));
+            } else if in_short.contains(&i) {
+                short_lines.push(self.show_dm(dm, state, READ_PREVIEW_CHARS).0);
+            }
+        }
         remember_dms(self.shown.get_or_insert_default(), &shown);
-        out
+
+        let who = from.map(|from| self.sender_label(&from));
+        if full_lines.is_empty() && complete {
+            lines.push(match &who {
+                Some(who) => format!(
+                    "No messages from {who} among the last {INBOX_LIMIT} that were received."
+                ),
+                None if short_lines.is_empty() => "Inbox is empty.".to_owned(),
+                None => "No unread messages.".to_owned(),
+            });
+        }
+        lines.extend(full_lines.into_iter().rev().flatten());
+        if left > 0 {
+            lines.push(match &who {
+                Some(who) => format!(
+                    "{left} older message(s) from {who} did not fit. /inbox shows those that are unread."
+                ),
+                // They will be the same ones next time.
+                None if without_id => format!(
+                    "{left} more unread message(s) did not fit, and will not be shown: x0xd gives them no ids, so Fae cannot tell which ones you have read."
+                ),
+                None => format!(
+                    "{left} more unread message(s) did not fit. Run /inbox again to see them."
+                ),
+            });
+        }
+        if !short_lines.is_empty() {
+            lines.push("Already read, cut short:".to_owned());
+            lines.extend(short_lines.into_iter().rev().flatten());
+        }
+        reply_lines(&lines)
+    }
+
+    /// Begins the label of everything shown of `dm`. Who sent it is what `x0xd` verified,
+    /// never what an envelope claims.
+    fn dm_label(&self, dm: &InboundDm) -> String {
+        let when = dm
+            .received_at_ms
+            .and_then(utc_minute)
+            .map(|when| format!(", {when}"))
+            .unwrap_or_default();
+        format!("[untrusted peer {}{when}", self.sender_label(&dm.sender))
+    }
+
+    /// How many bytes it takes to show `dm` in full. For an envelope this is an estimate,
+    /// because it is not opened before it is certain to be shown.
+    fn shown_len(&self, dm: &InboundDm) -> usize {
+        match &dm.body {
+            InboundBody::Text(text) => text_lines(&self.dm_label(dm), text, usize::MAX)
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum(),
+            InboundBody::Envelope(sealed) => sealed.len(),
+        }
+    }
+
+    /// Lines that show the first `max_chars` characters of `dm`, and whether it may count as
+    /// read once all of it was shown.
+    ///
+    /// An envelope is opened and shown in full, because the gate opens it only once.
+    fn show_dm(&self, dm: InboundDm, state: &ReadState, max_chars: usize) -> (Vec<String>, bool) {
+        let label = self.dm_label(&dm);
+        let sealed = match dm.body {
+            InboundBody::Text(text) => return (text_lines(&label, &text, max_chars), true),
+            InboundBody::Envelope(sealed) => sealed,
+        };
+        let delivery = state.delivery(dm.msg_id);
+        let opened = sealed.open(&dm.sender, &self.peers.keys, self.gate.audit(), delivery);
+        let stays_unread = match &opened {
+            // Fae's own trouble, not a verdict on the envelope. A full replay store is final:
+            // no entry is ever evicted.
+            Err(
+                GateError::AuditIo(_) | GateError::ReplayStoreFailed(_) | GateError::LockPoisoned,
+            ) => true,
+            // Not judged as a replay until the list loads. A damaged one never will: marking
+            // the DM as read replaces it.
+            Err(GateError::ReplayedEnvelope) => {
+                delivery == Delivery::Unknown
+                    && state.error.as_ref().is_some_and(|e| !e.is_corrupt())
+            }
+            _ => false,
+        };
+        (envelope_lines(&label, &opened), !stays_unread)
     }
 
     /// Summarise what may need the owner. Unread DMs are clipped, and envelopes only
     /// counted, so none of them counts as read afterwards.
-    fn brief(&self, origin: &Origin) -> String {
+    fn brief(&self, origin: &Origin) -> Vec<Output> {
         if let Err(denied) = self.authorise_read(origin) {
-            return denied;
+            return vec![reply_truncated(&denied)];
         }
         let who = |id: &AgentId| match self.peers.book.name_of(id) {
             Some(name) => name.to_owned(),
@@ -886,9 +1031,11 @@ impl<T: X0xTransport> Session<T> {
             }
         }
         match self.fetch_inbox() {
-            Ok(mut dms) => {
-                let read = self.read_among(&dms);
+            Ok(drain) => {
+                let read = self.read_among(&drain.dms);
                 problems.extend(read.notice());
+                problems.extend(drain_problems(&drain));
+                let mut dms = drain.dms;
                 dms.retain(|dm| read.delivery(dm.msg_id) != Delivery::Reread);
                 let mut sealed = 0;
                 let mut texts = Vec::new();
@@ -939,7 +1086,7 @@ impl<T: X0xTransport> Session<T> {
             out.push("Nothing needs your attention.".to_owned());
         }
         out.extend(problems);
-        out.join("\n")
+        reply_lines(&out)
     }
 
     fn open_loops(&self, origin: &Origin) -> String {
@@ -967,13 +1114,7 @@ impl<T: X0xTransport> Session<T> {
         };
         let msg = match verdict {
             TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::SendDm(dm))) => {
-                let mut out = self.propose_dm(origin, dm.taint(), dm.to(), dm.body().as_str());
-                // The confirmation shows only the agent id, so say whose it is first.
-                if let (Some(name), [Output::Ask { .. }]) = (dm.to_name(), out.as_slice()) {
-                    let intro = format!("\"{}\" is {}.", escape_for_display(name), dm.to());
-                    out.insert(0, reply_truncated(&intro));
-                }
-                return out;
+                return self.propose_dm(origin, dm.taint(), dm.to(), dm.body().as_str());
             }
             TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) => {
                 let (taint, secret) = (note.taint(), note.is_secret());
@@ -986,7 +1127,7 @@ impl<T: X0xTransport> Session<T> {
                 self.receipt(&origin, logical_id.as_str(), None)
             }
             TurnVerdict::Plan(ButlerPlan::OpenLoops) => self.open_loops(&origin),
-            TurnVerdict::Plan(ButlerPlan::Brief) => self.brief(&origin),
+            TurnVerdict::Plan(ButlerPlan::Brief) => return self.brief(&origin),
             TurnVerdict::Escalate(dossier) => match dossier.reason() {
                 EscalationReason::MultipleRequests => {
                     "That looks like more than one request, so nothing was done. Please ask for one thing at a time.".to_owned()
@@ -1150,29 +1291,25 @@ impl<T: X0xTransport> Session<T> {
     }
 
     fn handle_receipt_command(&mut self, via: Via, args: &str) -> String {
-        let mut parts = args.split_whitespace();
-        let (Some(logical_id), agent, None) = (parts.next(), parts.next(), parts.next()) else {
+        if args.is_empty() {
             return RECEIPT_USAGE.to_owned();
+        }
+        let (logical_id, who) = split_word(args);
+        let agent = match self.find_peer(who) {
+            Ok(agent) => agent,
+            Err(unknown) => return unknown.to_owned(),
         };
         self.receipt(&origin_of(via), logical_id, agent)
     }
 
     /// Look up a delivery receipt, and settle an unknown send if it proves delivery.
-    fn receipt(&mut self, origin: &Origin, logical_id: &str, agent: Option<&str>) -> String {
+    fn receipt(&mut self, origin: &Origin, logical_id: &str, agent: Option<AgentId>) -> String {
         if let Err(denied) = self.authorise_read(origin) {
             return denied;
         }
-        let to = match agent {
-            Some(hex) => match AgentId::parse(hex) {
-                Ok(id) => id,
-                Err(e) => return format!("Invalid recipient: {}", escaped(&e)),
-            },
-            None => match self.sends.get(logical_id).and_then(IntentState::recipient) {
-                Some(id) => id,
-                None => {
-                    return format!("No recorded recipient for that logical_id. {RECEIPT_USAGE}");
-                }
-            },
+        let recorded = || self.sends.get(logical_id).and_then(IntentState::recipient);
+        let Some(to) = agent.or_else(recorded) else {
+            return format!("No recorded recipient for that logical_id. {RECEIPT_USAGE}");
         };
 
         let shown_id = escape_for_display(logical_id);
@@ -1216,32 +1353,47 @@ impl<T: X0xTransport> Session<T> {
     }
 
     fn handle_send_command(&mut self, via: Via, rest: &str) -> Vec<Output> {
-        let mut parts = rest.trim().splitn(2, char::is_whitespace);
-        let Some(agent_str) = parts.next() else {
-            return vec![reply_truncated(
-                "Usage: /send <64-hex-agent-id> <message text>",
-            )];
-        };
-        let Some(body_raw) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            return vec![reply_truncated(
-                "Usage: /send <64-hex-agent-id> <message text>",
-            )];
-        };
+        match self.recipient_and_text(rest) {
+            Ok((to, text)) => self.propose_dm(origin_of(via), Taint::Clean, to, text),
+            Err(refusal) => vec![reply_truncated(refusal)],
+        }
+    }
 
-        let to = match AgentId::parse(agent_str) {
-            Ok(id) => id,
-            Err(e) => {
-                return vec![reply_truncated(&format!(
-                    "Invalid recipient: {}",
-                    escaped(&e)
-                ))]
+    /// Split the arguments of `/send`, or say why not. A recipient is an agent id, or else the
+    /// longest name that `args` begins with. If that leaves no message, a shorter name is not
+    /// tried, because the owner may have meant either.
+    fn recipient_and_text<'a>(&self, args: &'a str) -> Result<(AgentId, &'a str), &'static str> {
+        if args.is_empty() {
+            return Err(SEND_USAGE);
+        }
+        let (word, rest) = split_word(args);
+        let (to, text) = if let Ok(id) = AgentId::parse(word) {
+            (id, rest)
+        } else {
+            let book = &self.peers.book;
+            let (name, id, len) = book.match_prefix(args).ok_or(UNKNOWN_RECIPIENT)?;
+            // "Ann  Smith" is not the name "Ann Smith", but nor is it meant for "Ann".
+            let spaced = args.split_whitespace().collect::<Vec<_>>().join(" ");
+            if book
+                .match_prefix(&spaced)
+                .is_some_and(|(other, ..)| other.len() > name.len())
+            {
+                return Err(AMBIGUOUS_RECIPIENT);
             }
+            let rest = &args[len..];
+            if !rest.starts_with(char::is_whitespace) {
+                return Err(SEND_USAGE);
+            }
+            (id, rest.trim_start())
         };
-        self.propose_dm(origin_of(via), Taint::Clean, to, body_raw)
+        if text.is_empty() {
+            return Err(SEND_USAGE);
+        }
+        Ok((to, text))
     }
 
     /// Ask the owner to confirm a DM. Nothing is sent until they approve exactly what
-    /// they were shown.
+    /// they were shown, which includes their name for `to` if they have one.
     fn propose_dm(&mut self, origin: Origin, taint: Taint, to: AgentId, body: &str) -> Vec<Output> {
         let comp = match Compartment::parse("dm") {
             Ok(c) => c,
@@ -1263,7 +1415,8 @@ impl<T: X0xTransport> Session<T> {
             from_compartment: comp,
         };
 
-        match self.gate.propose(origin, taint, action) {
+        let name = self.peers.book.name_of(&to);
+        match self.gate.propose_named(origin, taint, action, name) {
             Ok(pending) => {
                 let ask_id_str = pending.id().as_str().to_owned();
                 let Ok(ask_id) = AskId::new(ask_id_str.clone()) else {
@@ -1518,7 +1671,7 @@ fn clarify_message(reason: ClarifyReason) -> &'static str {
             "Part of that message looks quoted or pasted, so I cannot tell which words are yours. Put the whole message in quotes, or use /send. Nothing was sent."
         }
         ClarifyReason::SendConflict => {
-            "That starts like a message to send, but I also read it as something else, so nothing was sent. Rephrase it, or use /send <64-hex-agent-id> <text>."
+            "That starts like a message to send, but I also read it as something else, so nothing was sent. Rephrase it, or use /send <name|64-hex-agent-id> <text>."
         }
         ClarifyReason::Hostile => {
             "That contains text that tries to give me instructions, so I will not draft a message from it. Nothing was sent. Use /send if you mean it."
@@ -1532,30 +1685,86 @@ fn clarify_message(reason: ClarifyReason) -> &'static str {
     }
 }
 
-/// What to show for an envelope that went through the gate. `sender` is who `x0xd`
-/// verified as the sender of the DM, never what the envelope claims.
-fn envelope_replies(sender: &AgentId, opened: &Result<AcceptedEnvelope, GateError>) -> Vec<Output> {
+/// What keeps `drain` from being all of the newest messages.
+fn drain_problems(drain: &Drain) -> Vec<String> {
+    let mut problems = Vec::new();
+    if drain.oversized > 0 {
+        problems.push(format!(
+            "{} event(s) from x0xd were too large to read, and were skipped. Any of them may be a message.",
+            drain.oversized
+        ));
+    }
+    let why = match &drain.end {
+        DrainEnd::Live => return problems,
+        DrainEnd::Deadline => "x0xd took too long to send them all".to_owned(),
+        DrainEnd::Stalled => "x0xd stopped sending before the end".to_owned(),
+        DrainEnd::Closed => "x0xd closed the connection before the end".to_owned(),
+        DrainEnd::Failed(e) => format!("reading from x0xd failed: {}", escaped(e)),
+    };
+    problems.push(format!(
+        "The list of messages is incomplete, because {why}. Try again."
+    ));
+    problems
+}
+
+/// `ms` since 1970 as a date and time, unless it is too far off to be one.
+fn utc_minute(ms: u64) -> Option<String> {
+    let minutes = ms / 60_000;
+    // Days since 0000-03-01, so that a leap day is the last one of its year. All leap years
+    // repeat every 400 years, which are 146,097 days.
+    let days = minutes / 1440 + 719_468;
+    let (era, day_of_era) = (days / 146_097, days % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // Counted from March. Five months in a row from there always have 153 days.
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let march_year = era * 400 + year_of_era;
+    let (year, month) = if march_month < 10 {
+        (march_year, march_month + 3)
+    } else {
+        (march_year + 1, march_month - 9)
+    };
+    (2020..2100).contains(&year).then(|| {
+        format!(
+            "{year}-{month:02}-{day:02} {:02}:{:02} UTC",
+            minutes / 60 % 24,
+            minutes % 60
+        )
+    })
+}
+
+/// Lines that show the first `max_chars` characters of `text`, see [`Session::dm_label`].
+fn text_lines(label: &str, text: &UntrustedText, max_chars: usize) -> Vec<String> {
+    labelled_lines(
+        &format!("{label}]: "),
+        &format!("{label}, continued]: "),
+        &text.redacted_preview(max_chars),
+    )
+}
+
+/// Lines for an envelope that went through the gate, see [`Session::dm_label`].
+fn envelope_lines(label: &str, opened: &Result<AcceptedEnvelope, GateError>) -> Vec<String> {
     match opened {
         Ok(env) => {
-            let id = escape_for_display(env.envelope_id());
+            let label = format!(
+                "{label}, signed envelope {}",
+                escape_for_display(env.envelope_id())
+            );
             // The gate will not open it again, so show all of it now.
-            reply_in_frames(
-                &format!(
-                    "[untrusted peer {sender}, signed envelope {id}, {}]: ",
-                    kind_label(env.kind())
-                ),
-                &format!("[untrusted peer {sender}, signed envelope {id}, continued]: "),
+            labelled_lines(
+                &format!("{label}, {}]: ", kind_label(env.kind())),
+                &format!("{label}, continued]: "),
                 &env.text().redacted_preview(usize::MAX),
             )
         }
-        // `/inbox` re-reads recent DMs, so this is the normal second sight of one.
-        Err(GateError::ReplayedEnvelope) => vec![reply_truncated(&format!(
-            "[envelope from {sender} was already received; not shown again]"
-        ))],
-        Err(e) => vec![reply_truncated(&format!(
-            "[envelope from {sender} rejected: {}]",
-            escaped(e)
-        ))],
+        // The normal second sight of one that was shown before. Inside the brackets, because
+        // what follows them is the peer's.
+        Err(GateError::ReplayedEnvelope) => vec![format!(
+            "{label}, signed envelope that was already received; not shown again]"
+        )],
+        Err(e) => vec![format!("{label}, envelope rejected: {}]", escaped(e))],
     }
 }
 
@@ -1582,6 +1791,12 @@ fn open_loops_in(vault: &Vault) -> Result<Vec<Record>, String> {
 fn command_args<'a>(line: &'a str, command: &str) -> Option<&'a str> {
     let rest = line.strip_prefix(command)?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The first word of `text`, and what follows it without the space between them.
+fn split_word(text: &str) -> (&str, &str) {
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (word, rest.trim_start())
 }
 
 fn retract(ask_id: &str) -> Option<Output> {
@@ -1712,9 +1927,9 @@ fn reply_lines(lines: &[String]) -> Vec<Output> {
     out
 }
 
-/// Show all of `body`, over as many replies as it takes. Each reply is labelled, so no
+/// Split `body` over as many lines as it takes for [`reply_lines`]. Each is labelled, so no
 /// part of untrusted text appears without its origin.
-fn reply_in_frames(first: &str, next: &str, body: &str) -> Vec<Output> {
+fn labelled_lines(first: &str, next: &str, body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut label = first;
     let mut rest = body;
@@ -1723,7 +1938,7 @@ fn reply_in_frames(first: &str, next: &str, body: &str) -> Vec<Output> {
         while !rest.is_char_boundary(cut) {
             cut -= 1;
         }
-        out.push(reply_truncated(&format!("{label}{}", &rest[..cut])));
+        out.push(format!("{label}{}", &rest[..cut]));
         rest = &rest[cut..];
         if rest.is_empty() || cut == 0 {
             return out;
@@ -1882,7 +2097,7 @@ mod tests {
             format!("[untrusted peer {peer_hex}]: hi there")
         );
         let last = transport.recorded_calls().pop().expect("call");
-        assert_eq!(last.path, format!("/direct/events?backfill={INBOX_LIMIT}"));
+        assert_eq!(last.path, "/direct/events?backfill=500");
     }
 
     struct TempDir(PathBuf);
@@ -2233,7 +2448,8 @@ mod tests {
     fn stored(dms: &[(u8, &[u8])]) -> String {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
-        dms.iter()
+        let events: String = dms
+            .iter()
             .map(|(id, payload)| {
                 format!(
                     "event: history_direct_message\ndata: {{\"sender\":\"{EVE}\",\"verified\":true,\"payload\":\"{}\",\"msg_id\":\"{id:02x}{:062}\"}}\n\n",
@@ -2241,7 +2457,8 @@ mod tests {
                     0
                 )
             })
-            .collect()
+            .collect();
+        events + "event: live\ndata: {}\n\n"
     }
 
     /// One text DM and one signed envelope, both with ids, and the peers to open it.
@@ -2325,12 +2542,12 @@ mod tests {
 
     /// `/inbox`, if the vault answers `error` when asked what was read.
     fn inbox_without_read_list(session: &mut Session<MockTransport>, error: VaultError) -> String {
-        let dms = session.fetch_inbox().expect("inbox");
+        let drain = session.fetch_inbox().expect("inbox");
         let state = ReadState {
             known: session.read.iter().copied().collect(),
             error: Some(error),
         };
-        reply_text(&session.show_inbox(dms, state))
+        reply_text(&session.show_inbox(drain, &state, None))
     }
 
     fn dm_id(first: u8) -> [u8; 32] {
@@ -2357,9 +2574,13 @@ mod tests {
             let refused = 2 + usize::from(accepted_before);
             assert_eq!(inbox.matches(ALREADY).count(), refused, "{inbox}");
             // DMs 2 and 3 were not judged, so they are not recorded as read.
-            let shown = session.shown.clone().expect("shown");
-            assert!(shown.contains(&dm_id(1)) && shown.contains(&dm_id(4)));
-            assert!(!shown.contains(&dm_id(2)) && !shown.contains(&dm_id(3)));
+            // Neither are DMs 1 and 4 again, which the session knows by then.
+            let recorded = if accepted_before {
+                vec![]
+            } else {
+                vec![dm_id(1), dm_id(4)]
+            };
+            assert_eq!(session.shown, Some(recorded));
             assert_eq!(session.confirm_shown(), []);
             assert_eq!(audited(&audit, "envelope_accepted"), 1);
             assert_eq!(audited(&audit, "envelope_rejected"), 0);
@@ -2466,10 +2687,8 @@ mod tests {
             let transport = MockTransport::new();
             let peers = inbox_with_an_envelope(&transport);
             let client = X0xClient::new(transport);
-            let mut dms = client.dm_events_backfill(INBOX_LIMIT).expect("inbox");
-            let dms = dms
-                .collect_bounded(INBOX_LIMIT, INBOX_DEADLINE)
-                .expect("inbox");
+            let mut stream = client.dm_events_backfill(INBOX_BACKFILL).expect("inbox");
+            let dms = stream.collect_bounded(INBOX_LIMIT, INBOX_DEADLINE).dms;
             let (audit, handle) = AuditLog::in_memory();
             let audit = audit.with_replay_store(Box::new(Store {
                 vault: vault.clone(),
@@ -2558,7 +2777,7 @@ mod tests {
                 .with_peers(peers);
             let input = r#"{"type":"say","via":"typed","text":"/inbox"}"#;
             let result = session.run_jsonl(&mut Cursor::new(input), &mut Closing { room });
-            let dms = session.fetch_inbox().expect("inbox");
+            let dms = session.fetch_inbox().expect("inbox").dms;
             let ids: Vec<_> = dms.iter().filter_map(|dm| dm.msg_id).collect();
             assert_eq!(ids.len(), 2);
             let verdict = vault
@@ -2568,8 +2787,8 @@ mod tests {
             let read = vault.read_dms(&ids).expect("read state").len();
             (result.is_ok(), verdict, read)
         };
-        // Up to the last byte before `Ready`.
-        for room in [60, 200, 330] {
+        // Up to the last byte of the reply.
+        for room in [60, 200, 321] {
             assert_eq!(run(room), (false, ReplayVerdict::Fresh, 0), "{room}");
         }
         assert_eq!(run(usize::MAX), (true, ReplayVerdict::Replayed, 2));
@@ -2581,13 +2800,19 @@ mod tests {
         for command in ["/remember x", "/recall x"] {
             assert_eq!(reply_text(&say(&mut session, command)), NO_VAULT);
         }
-        for command in ["/remember", "/recall ", "/receipt", "/receipt a b c"] {
+        for command in ["/remember", "/recall ", "/receipt", "/send", "/send "] {
             let reply = reply_text(&say(&mut session, command));
             assert!(reply.starts_with("Usage: "), "{command}: {reply}");
         }
-        for command in ["/receipt fae-unknown", "/receipt fae-1 nothex"] {
+        for (command, unknown) in [
+            ("/receipt fae-unknown", "No recorded recipient"),
+            ("/receipt fae-1 nothex", UNKNOWN_PEER),
+            ("/receipt a b c", UNKNOWN_PEER),
+            ("/inbox nobody", UNKNOWN_PEER),
+            ("/send nobody hi", UNKNOWN_RECIPIENT),
+        ] {
             let reply = reply_text(&say(&mut session, command));
-            assert!(reply.contains("recipient"), "{command}: {reply}");
+            assert!(reply.starts_with(unknown), "{command}: {reply}");
         }
         assert!(reply_text(&say(&mut session, "/recalling")).contains("supported commands"));
         assert!(transport.recorded_calls().is_empty());
@@ -2685,14 +2910,9 @@ mod tests {
     #[test]
     fn long_bodies_are_split_into_labelled_replies_without_loss() {
         for body in ["", "short", &"é".repeat(9000)] {
-            let frames = reply_in_frames("[first]: ", "[more]: ", body);
-            let texts: Vec<&str> = frames
-                .iter()
-                .map(|f| match f {
-                    Output::Reply { text } => text.as_str(),
-                    other => panic!("{other:?}"),
-                })
-                .collect();
+            let texts = labelled_lines("[first]: ", "[more]: ", body);
+            // None of them is too long for a reply of its own.
+            assert!(texts.iter().all(|t| t.len() <= MAX_REPLY_BYTES));
             let joined: String = texts
                 .iter()
                 .enumerate()
@@ -2713,16 +2933,47 @@ mod tests {
             reply_text(&say(&mut session, "/brief")),
             "Nothing needs your attention."
         );
-        // An unterminated line past the stream limit is a read error.
-        transport.set_sse_payload("x".repeat(fae_x0x::MAX_SSE_LINE_BYTES + 1));
-        let reply = reply_text(&say(&mut session, "/brief"));
-        assert!(reply.starts_with("Inbox not checked: "), "{reply}");
+        let live = "event: live\ndata: {}\n\n";
+        let large = format!("data: {}\n\n", "x".repeat(fae_x0x::MAX_SSE_EVENT_BYTES));
+        for (events, problem) in [
+            (
+                String::new(),
+                "The list of messages is incomplete, because x0xd closed",
+            ),
+            (large + live, "1 event(s) from x0xd were too large to read"),
+        ] {
+            transport.set_sse_payload(events);
+            for command in ["/brief", "/inbox"] {
+                let reply = reply_text(&say(&mut session, command));
+                assert!(reply.starts_with(problem), "{reply}");
+                assert_eq!(reply.lines().count(), 1, "{reply}");
+            }
+        }
         say(&mut session, &format!("/send {peer} hello"));
         let reply = reply_text(&say(&mut session, "/brief"));
         assert!(
-            reply.starts_with("Brief:\n- 1 confirmation(s) waiting for you\nInbox not checked"),
+            reply.starts_with("Brief:\n- 1 confirmation(s) waiting for you\n1 event(s) from"),
             "{reply}"
         );
+    }
+
+    #[test]
+    fn times_are_utc_and_only_shown_if_they_can_be_right() {
+        for (ms, shown) in [
+            (1_582_934_399_999, Some("2020-02-28 23:59 UTC")),
+            (1_582_934_400_000, Some("2020-02-29 00:00 UTC")),
+            (1_735_689_599_000, Some("2024-12-31 23:59 UTC")),
+            (1_735_689_600_000, Some("2025-01-01 00:00 UTC")),
+            (1_798_207_380_000, Some("2026-12-25 14:03 UTC")),
+            (4_102_444_799_999, Some("2099-12-31 23:59 UTC")),
+            // Seconds, not milliseconds.
+            (1_798_207_380, None),
+            (0, None),
+            (4_102_444_800_000, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(utc_minute(ms).as_deref(), shown, "{ms}");
+        }
     }
 
     #[test]

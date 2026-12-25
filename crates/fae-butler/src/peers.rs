@@ -34,8 +34,7 @@ impl PeerBook {
         {
             return Err(PeerBookError::InvalidName);
         }
-        let folded = name.to_lowercase();
-        if self.entries.iter().any(|(n, _)| n.to_lowercase() == folded) {
+        if self.find(name).is_some() {
             return Err(PeerBookError::DuplicateName);
         }
         self.entries.push((name.to_owned(), id));
@@ -49,11 +48,19 @@ impl PeerBook {
             .map(|(name, _)| name.as_str())
     }
 
+    /// The agent whose name is all of `name`, ignoring case.
+    pub fn find(&self, name: &str) -> Option<AgentId> {
+        self.entries
+            .iter()
+            .find(|(known, _)| prefix_len(name, known) == Some(name.len()))
+            .map(|(_, id)| *id)
+    }
+
     /// The longest name that `text` starts with, and how many bytes of `text` it covers.
     ///
     /// The name must end there: "Ann" does not match "Anna", "Ann's mum", "Ann-Marie" or
     /// "ann@example.com".
-    pub(crate) fn match_prefix(&self, text: &str) -> Option<(&str, AgentId, usize)> {
+    pub fn match_prefix(&self, text: &str) -> Option<(&str, AgentId, usize)> {
         self.entries
             .iter()
             .filter_map(|(name, id)| {
@@ -114,7 +121,17 @@ mod tests {
         ] {
             assert_eq!(matched(none), None, "{none}");
         }
+        assert_eq!(book.find("ann smith"), Some(id(2)));
+        for none in ["", "An", "Ann ", "Ann Smith hi"] {
+            assert_eq!(book.find(none), None, "{none:?}");
+        }
         assert_eq!(book.name_of(&id(2)), Some("Ann Smith"));
         assert_eq!(book.name_of(&id(9)), None);
+
+        // Lowercasing a whole word gives its last sigma another form. Names are compared
+        // letter by letter, so these two are the same one, whichever comes first.
+        book.insert("ΑΣ", id(6)).expect("ας");
+        assert_eq!(book.insert("ασ", id(7)), Err(PeerBookError::DuplicateName));
+        assert_eq!(book.find("ασ"), Some(id(6)));
     }
 }

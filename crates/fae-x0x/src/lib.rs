@@ -15,14 +15,14 @@ mod mock;
 mod types;
 
 pub use client::{
-    DmStream, Health, InboundBody, InboundDm, LocalAgent, Receipt, SealedEnvelope, SendOutcome,
-    Status, X0xClient, ENVELOPE_DM_PREFIX,
+    DmStream, Drain, DrainEnd, Health, InboundBody, InboundDm, LocalAgent, Receipt, SealedEnvelope,
+    SendOutcome, Status, X0xClient, ENVELOPE_DM_PREFIX,
 };
 pub use http::LoopbackHttp;
 pub use mock::{MockTransport, RecordedCall};
 pub use types::{
     ApiToken, LoopbackAddr, WireRequest, WireResponse, X0xError, X0xTransport,
-    ALLOWED_ROUTE_SNAPSHOT, MAX_HTTP_BODY_BYTES, MAX_SSE_BACKFILL, MAX_SSE_LINE_BYTES,
+    ALLOWED_ROUTE_SNAPSHOT, MAX_HTTP_BODY_BYTES, MAX_SSE_BACKFILL, MAX_SSE_EVENT_BYTES,
 };
 
 #[cfg(test)]
@@ -384,9 +384,9 @@ mod tests {
         );
         transport.set_sse_payload(sse);
         let mut stream = client.dm_events_backfill(50).expect("stream");
-        let msgs = stream
-            .collect_bounded(50, Duration::from_secs(2))
-            .expect("bounded drain");
+        let drain = stream.collect_bounded(50, Duration::from_secs(2));
+        assert_eq!((drain.end, drain.oversized), (DrainEnd::Live, 0));
+        let msgs = drain.dms;
         // Stopped cleanly at `event: live` before the 4th message!
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].sender, peer);
@@ -461,10 +461,112 @@ mod tests {
         mock.set_sse_payload(frames.collect::<String>());
         let dms = X0xClient::new(mock)
             .dm_events()
-            .and_then(|mut s| s.collect_all())
-            .expect("drain");
+            .expect("stream")
+            .collect_all()
+            .dms;
         let ids: Vec<_> = dms.iter().map(|dm| dm.msg_id).collect();
         assert_eq!(ids, cases.map(|(_, expected)| expected));
+    }
+
+    /// A stored DM from agent 4 as `x0xd` replays it.
+    fn event(payload: &[u8]) -> String {
+        format!(
+            "event: history_direct_message\ndata: {{\"sender\":\"{}\",\"verified\":true,\"payload\":\"{}\"}}\n\n",
+            agent(4),
+            BASE64_STANDARD.encode(payload)
+        )
+    }
+
+    const LIVE: &str = "event: live\ndata: {}\n\n";
+
+    fn drain(events: String, max_dms: usize) -> Drain {
+        let mock = MockTransport::new();
+        mock.set_sse_payload(events);
+        let mut stream = X0xClient::new(mock).dm_events_backfill(5).expect("stream");
+        stream.collect_bounded(max_dms, Duration::from_secs(5))
+    }
+
+    #[test]
+    fn the_time_is_optional_and_a_malformed_one_does_not_hide_the_dm() {
+        let cases = [
+            (
+                r#""verified":true,"received_at":1774860000123"#,
+                Some(1_774_860_000_123),
+            ),
+            (r#""verified":true"#, None),
+            (r#""verified":true,"received_at":null"#, None),
+            (r#""verified":true,"received_at":-5"#, None),
+            (r#""verified":true,"received_at":1.5"#, None),
+            (r#""verified":true,"received_at":"today""#, None),
+        ];
+        let events = cases.map(|(fields, _)| event(b"hi").replace(r#""verified":true"#, fields));
+        let drain = drain(events.concat() + LIVE, 10);
+        let times: Vec<_> = drain.dms.iter().map(|dm| dm.received_at_ms).collect();
+        assert_eq!(times, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn oversized_events_are_counted_and_hide_nothing_else() {
+        let over = "x".repeat(MAX_SSE_EVENT_BYTES);
+        let largest = vec![b'm'; 49_152];
+        let many_lines = format!("data: {}\n", "y".repeat(1000)).repeat(100);
+        for (what, large, counted) in [
+            ("payload", event(&largest.repeat(2)), 1),
+            (
+                "many lines",
+                format!("event: direct_message\n{many_lines}\n"),
+                1,
+            ),
+            ("no name", format!("data: {over}\n\n"), 1),
+            (
+                "name afterwards",
+                format!("data: {over}\nevent: direct_message\n\n"),
+                1,
+            ),
+            (
+                "line ending at the cap",
+                format!("data: {}\n\n", &over[6..]),
+                1,
+            ),
+            // Known not to be a DM.
+            (
+                "other event",
+                format!("event: direct.request\ndata: {over}\n\n"),
+                0,
+            ),
+        ] {
+            for place in 0..3 {
+                let mut events = [event(b"one"), event(&largest)].to_vec();
+                events.insert(place, large.clone());
+                let drain = drain(events.concat() + LIVE, 10);
+                assert_eq!(drain.end, DrainEnd::Live, "{what}");
+                assert_eq!(drain.oversized, counted, "{what}");
+                let texts: Vec<_> = drain.dms.iter().map(shown).collect();
+                assert_eq!(texts.len(), 2, "{what}");
+                assert_eq!(texts[0], "one", "{what}");
+                assert_eq!(texts[1].as_bytes(), largest, "{what}");
+            }
+        }
+        // The longest line that still fits.
+        let fits = format!("data: {}\n\n", &over[7..]);
+        assert_eq!(drain(fits + LIVE, 10).oversized, 0);
+    }
+
+    #[test]
+    fn a_drain_keeps_the_newest_dms_and_says_how_it_ended() {
+        let numbered: String = (0..7).map(|i| event(i.to_string().as_bytes())).collect();
+        let all = drain(numbered.clone() + LIVE + &event(b"later"), 3);
+        assert_eq!(all.end, DrainEnd::Live);
+        let texts: Vec<_> = all.dms.iter().map(shown).collect();
+        assert_eq!(texts, ["4", "5", "6"]);
+
+        let closed = drain(numbered.clone(), 10);
+        assert_eq!((closed.end, closed.dms.len()), (DrainEnd::Closed, 7));
+        // Without the blank line after it, the marker is still there.
+        assert_eq!(drain(LIVE.trim_end().to_owned(), 10).end, DrainEnd::Live);
+        // Cut off in the middle of a DM.
+        let cut = drain(numbered[..numbered.len() - 9].to_owned(), 10);
+        assert_eq!((cut.end, cut.dms.len()), (DrainEnd::Closed, 6));
     }
 
     #[test]
@@ -496,8 +598,9 @@ mod tests {
         let client = X0xClient::new(mock);
         let mut dms = client
             .dm_events()
-            .and_then(|mut s| s.collect_all())
-            .expect("drain")
+            .expect("stream")
+            .collect_all()
+            .dms
             .into_iter();
 
         let mut keys = PinnedKeys::new();
@@ -747,10 +850,14 @@ mod tests {
             let client = X0xClient::new(http.with_stream_read_timeout(Duration::from_millis(300)));
             let mut stream = client.dm_events().expect("stream");
             let start = std::time::Instant::now();
-            let msgs = stream
-                .collect_bounded(10, Duration::from_millis(300))
-                .expect("deadline ends the drain cleanly");
-            assert!(msgs.is_empty());
+            let drain = stream.collect_bounded(10, Duration::from_millis(300));
+            assert!(drain.dms.is_empty());
+            // Dripped framing yields no data, which the transport takes for a stall.
+            assert!(
+                matches!(drain.end, DrainEnd::Deadline | DrainEnd::Stalled),
+                "{what}: {:?}",
+                drain.end
+            );
             let elapsed = start.elapsed();
             assert!(elapsed < Duration::from_secs(2), "{what}: {elapsed:?}");
             drop(stream);
@@ -773,7 +880,7 @@ mod tests {
         resp.push_str("0\r\n\r\n");
         let (http, handle) = serve_raw_once(Box::leak(resp.into_boxed_str()).as_bytes());
         let mut stream = X0xClient::new(http).dm_events().expect("stream");
-        let msgs = stream.collect_all().expect("drain");
+        let msgs = stream.collect_all().dms;
         assert_eq!(msgs.len(), 1);
         assert_eq!(shown(&msgs[0]), "in pieces");
         let _ = handle.join();
@@ -810,11 +917,10 @@ mod tests {
         .with_stream_read_timeout(Duration::from_millis(120));
         let client = X0xClient::new(http);
         let mut stream = client.dm_events().expect("stream");
-        let msgs = stream
-            .collect_bounded(10, Duration::from_millis(300))
-            .expect("partial results returned on timeout");
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(shown(&msgs[0]), "arrived before stall");
+        let drain = stream.collect_bounded(10, Duration::from_millis(300));
+        assert_eq!(drain.end, DrainEnd::Stalled);
+        assert_eq!(drain.dms.len(), 1);
+        assert_eq!(shown(&drain.dms[0]), "arrived before stall");
         let _ = handle.join();
     }
 }

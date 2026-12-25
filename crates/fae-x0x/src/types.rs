@@ -13,14 +13,18 @@ use zeroize::{Zeroize, Zeroizing};
 /// Hard response body cap for synchronous x0xd HTTP calls (64 KiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
-/// Hard line byte cap for SSE streaming lines (64 KiB).
-pub const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+/// Hard byte cap for one SSE event, and so for one line of it (96 KiB).
+///
+/// The largest DM that `x0xd` accepts has a payload of 49,152 bytes. That is 64 KiB of
+/// base64, which leaves 32 KiB for the rest of the event.
+pub const MAX_SSE_EVENT_BYTES: usize = 96 * 1024;
 
 /// Maximum allowed size of an API token file on disk (4 KiB).
 const MAX_TOKEN_FILE_BYTES: usize = 4 * 1024;
 
-/// Maximum backfill limit accepted for `GET /direct/events?backfill=N`.
-pub const MAX_SSE_BACKFILL: usize = 1000;
+/// Maximum backfill limit accepted for `GET /direct/events?backfill=N`. `x0xd` replays no
+/// more than this many of its newest stored DMs, whether received or sent.
+pub const MAX_SSE_BACKFILL: usize = 500;
 
 #[cfg(any(
     target_os = "macos",
@@ -156,7 +160,7 @@ pub const ALLOWED_ROUTE_SNAPSHOT: &[(&str, &str)] = &[
 ];
 
 /// Errors returned by `fae-x0x`.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum X0xError {
     #[error(
         "invalid loopback address: must be an IP literal on 127.0.0.0/8 or ::1 with non-zero port"
@@ -176,8 +180,6 @@ pub enum X0xError {
     RedirectRejected(u16),
     #[error("HTTP response exceeded maximum allowed size ({max} bytes)")]
     ResponseTooLarge { max: usize },
-    #[error("SSE stream line exceeded maximum allowed size ({max} bytes)")]
-    SseLineTooLarge { max: usize },
     #[error("malformed HTTP response: {0}")]
     MalformedHttp(&'static str),
     #[error("unexpected HTTP status {status}")]
@@ -238,7 +240,6 @@ impl X0xError {
             Self::HttpStatus { status } => (400..=499).contains(status) && *status != 408,
             Self::RedirectRejected(_)
             | Self::ResponseTooLarge { .. }
-            | Self::SseLineTooLarge { .. }
             | Self::MalformedHttp(_)
             | Self::JsonDecode { .. }
             | Self::Io(_) => false,

@@ -145,7 +145,7 @@ If a focus check fails, look at its `front_lost` lines. `"to_fae_ui":true` is a 
 | `life-*` | `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGKILL` and the quit event that a logout sends all end `fae-ui` and leave no `fae` behind |
 | `closed-stdio` | Started without standard streams, `fae-ui` still reaches `fae` |
 | `per-user-lock` | A second copy with another `TMPDIR` does not start |
-| `roundtrip` | Real `fae`: startup notices, `/status`, approve, decline, not now, the size limit, Cmd+H and Cmd+Q |
+| `roundtrip` | Real `fae`: startup notices, `/status`, a send by name whose approval shows that name beside the whole agent id, approve, decline, not now, the size limit, Cmd+H and Cmd+Q |
 | `dwell` | Early, repeated and doubled Return cannot approve |
 | `a11y`, `a11y-voiceover` | Focus, labels, parents, the disabled Approve, its one announcement, and which app is in front |
 | `faults` | A stand-in `fae` sends many replies and a forged approval, dies, stops, and stops listening |

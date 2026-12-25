@@ -45,14 +45,40 @@ impl Drop for TempDir {
 pub struct DaemonState {
     /// `logical_id` to recipient of every DM accepted by `/direct/send`.
     delivered: HashMap<String, String>,
+    /// Recipient and text of the latest of them.
+    last_sent: Option<(String, String)>,
     /// While set, sends are delivered but never answered; the id goes to this channel.
     stall: Option<Sender<String>>,
-    /// Stored inbound DMs, replayed by `/direct/events`.
-    inbox: Vec<(AgentId, Vec<u8>)>,
+    /// Stored DMs, replayed by `/direct/events`.
+    stored: Vec<StoredDm>,
+    /// What follows the stored DMs.
+    ending: Ending,
     /// Leave out `msg_id`, like `x0xd` before 0.65.
     no_ids: bool,
     /// While set, answer 401 to requests without this bearer token.
     token: Option<String>,
+}
+
+struct StoredDm {
+    /// The other agent, whoever sent it.
+    peer: AgentId,
+    direction: &'static str,
+    received_at_ms: Option<u64>,
+    payload: Vec<u8>,
+}
+
+/// How `/direct/events` goes on after the stored DMs.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Ending {
+    /// With the `live` event, like the real daemon.
+    #[default]
+    Live,
+    /// The connection stays open, but nothing more comes.
+    Stalls,
+    /// The connection is closed.
+    Drops,
+    /// Only keepalive comments come.
+    Pings,
 }
 
 /// Fake `x0xd` with the response shapes of `fae_x0x::MockTransport`.
@@ -97,11 +123,35 @@ impl FakeDaemon {
 
     /// Store a DM that `x0xd` verified as coming from `sender`.
     pub fn receive(&self, sender: AgentId, payload: &[u8]) {
-        self.state
-            .lock()
-            .unwrap()
-            .inbox
-            .push((sender, payload.to_vec()));
+        self.store(sender, "inbound", None, payload);
+    }
+
+    /// Like [`Self::receive`], also with the time.
+    pub fn receive_at(&self, sender: AgentId, ms: u64, payload: &[u8]) {
+        self.store(sender, "inbound", Some(ms), payload);
+    }
+
+    /// Store a DM that was sent from here, which `x0xd` keeps in the same place.
+    pub fn sent(&self, to: AgentId, payload: &[u8]) {
+        self.store(to, "outbound", None, payload);
+    }
+
+    fn store(&self, peer: AgentId, direction: &'static str, ms: Option<u64>, payload: &[u8]) {
+        self.state.lock().unwrap().stored.push(StoredDm {
+            peer,
+            direction,
+            received_at_ms: ms,
+            payload: payload.to_vec(),
+        });
+    }
+
+    pub fn end_events_with(&self, ending: Ending) {
+        self.state.lock().unwrap().ending = ending;
+    }
+
+    /// Who the latest DM accepted by `/direct/send` went to, and what it said.
+    pub fn last_sent(&self) -> Option<(String, String)> {
+        self.state.lock().unwrap().last_sent.clone()
     }
 }
 
@@ -158,28 +208,49 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
 
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap(), parts.next().unwrap());
-    if target.starts_with("/direct/events?backfill=") {
+    if let Some(backfill) = target.strip_prefix("/direct/events?backfill=") {
+        // The newest DMs of either direction, oldest first, and never more than 500.
+        let backfill: usize = backfill.parse().expect("backfill");
         let mut events = String::new();
-        let stored = state.lock().unwrap();
-        for (i, (sender, payload)) in stored.inbox.iter().enumerate() {
+        let state = state.lock().unwrap();
+        let first = state.stored.len().saturating_sub(backfill.min(500));
+        for (i, dm) in state.stored.iter().enumerate().skip(first) {
+            let mut event = serde_json::json!({
+                "sender": dm.peer.to_hex(),
+                "verified": true,
+                "direction": dm.direction,
+                "payload": BASE64.encode(&dm.payload),
+            });
             // Every signed DM has its own id, which reading it again does not change.
-            let id = if stored.no_ids {
-                String::new()
-            } else {
-                format!(",\"msg_id\":\"{}\"", dm_id(i))
-            };
-            events.push_str(&format!(
-                "event: history_direct_message\ndata: {{\"sender\":\"{sender}\",\"verified\":true,\"payload\":\"{}\"{id}}}\n\n",
-                BASE64.encode(payload)
-            ));
+            if !state.no_ids {
+                event["msg_id"] = dm_id(i).into();
+            }
+            if let Some(ms) = dm.received_at_ms {
+                event["received_at"] = ms.into();
+            }
+            events.push_str(&format!("event: history_direct_message\ndata: {event}\n\n"));
         }
-        drop(stored);
+        let ending = state.ending;
+        drop(state);
+        if matches!(ending, Ending::Live) {
+            events.push_str("event: live\ndata: {}\n\n");
+        }
         let _ = write!(
             reader.get_mut(),
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{events}event: live\ndata: {{}}\n\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{events}"
         );
-        // Like the real daemon, keep the stream open until the client leaves.
-        let _ = reader.read(&mut [0; 1]);
+        match ending {
+            Ending::Drops => {}
+            Ending::Pings => {
+                while reader.get_mut().write_all(b": ping\n\n").is_ok() {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            // Like the real daemon, keep the stream open until the client leaves.
+            Ending::Live | Ending::Stalls => {
+                let _ = reader.read(&mut [0; 1]);
+            }
+        }
         return;
     }
     let (status, reply) = match (method, target.strip_prefix("/direct/receipts/")) {
@@ -190,6 +261,9 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
             let logical_id = field("logical_id");
             let stall = {
                 let mut state = state.lock().unwrap();
+                let text = BASE64.decode(field("payload")).expect("base64");
+                let text = String::from_utf8(text).expect("utf8");
+                state.last_sent = Some((field("agent_id"), text));
                 state
                     .delivered
                     .insert(logical_id.clone(), field("agent_id"));
@@ -337,6 +411,13 @@ impl Robot {
                 other => panic!("expected only replies to {text}, got {other:?}"),
             })
             .collect()
+    }
+
+    /// Like [`Self::replies`], as the lines in all of them.
+    pub fn lines(&mut self, text: &str) -> Vec<String> {
+        let replies = self.replies(text);
+        let lines = replies.iter().flat_map(|reply| reply.lines());
+        lines.map(str::to_owned).collect()
     }
 
     pub fn command(&mut self, text: &str) -> String {
