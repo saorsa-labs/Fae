@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds "build/x0x Fae.app", a menu bar app with fae-ui and fae in it, signed ad hoc for this Mac.
+# Builds build/Fae.app, a menu bar app with fae-ui and fae in it, signed ad hoc for this Mac.
 #
 #   scripts/bundle.sh
 #
@@ -18,7 +18,7 @@ fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../Cargo.toml | head -1)
 [ -n "$version" ] || fail "no version in Cargo.toml"
 
-app="build/x0x Fae.app"
+app=build/Fae.app
 new=build/bundle.new
 rm -rf "$new"
 mkdir -p "$new/Contents/MacOS"
@@ -30,10 +30,11 @@ cat >"$new/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Fae</string>
     <key>CFBundleExecutable</key><string>fae-ui</string>
-    <key>CFBundleIdentifier</key><string>com.saorsalabs.x0x-fae</string>
+    <key>CFBundleIdentifier</key><string>com.saorsalabs.fae</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>x0x Fae</string>
+    <key>CFBundleName</key><string>Fae</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
@@ -60,7 +61,7 @@ for program in fae-ui fae; do
 done
 
 # Inside out: the signature of the app covers that of fae.
-codesign --force --sign - --identifier com.saorsalabs.x0x-fae.cli "$new/Contents/MacOS/fae"
+codesign --force --sign - --identifier com.saorsalabs.fae.cli "$new/Contents/MacOS/fae"
 codesign --force --sign - "$new"
 codesign --verify --deep --strict "$new"
 

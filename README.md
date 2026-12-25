@@ -1,4 +1,4 @@
-# x0x-Fae
+# Fae
 
 Pure-Rust, security-first local assistant workspace for [`saorsa-labs/x0x`](https://github.com/saorsa-labs/x0x).
 

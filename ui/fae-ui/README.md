@@ -24,10 +24,10 @@ blood build fae_ui.main -o build/fae-ui
 
 ```sh
 scripts/bundle.sh
-open "build/x0x Fae.app"
+open "build/Fae.app"
 ```
 
-This builds a menu bar app without a Dock icon, with `fae-ui` and a release build of `fae` inside, checks what both link to, and signs it ad hoc. That is enough for this Mac, but not for others: it is not notarized. Nothing is installed; copy the app to `~/Applications` if you want to keep it. It is separate from an older `Fae.app`.
+This builds a menu bar app without a Dock icon, with `fae-ui` and a release build of `fae` inside, checks what both link to, and signs it ad hoc. That is enough for this Mac, but not for others: it is not notarized. Nothing is installed; copy the app to `~/Applications` if you want to keep it. It is separate from the older `Fae.app`, which has the same name: if you have that one, do not copy this over it.
 
 ## Run
 
