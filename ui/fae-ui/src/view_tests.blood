@@ -10,9 +10,11 @@ priv struct Bench {
 }
 
 /// For what is not input to a field, so that `edit` does not matter.
-priv fn draw(m: fae_ui.Model, mut v: ui.View<fae_ui.Msg>) {
+priv fn draw(m: fae_ui.Model, mut v: ui.View<fae_ui.Msg>) { draw_in(m, fae_ui.palette(.Light), mut v) }
+
+priv fn draw_in(m: fae_ui.Model, p: fae_ui.Palette, mut v: ui.View<fae_ui.Msg>) {
     let edit: fae_ui.Edit = .Typed { inserted: 0 }
-    fae_ui.draw_panel(m, mut edit, mut v)
+    fae_ui.draw_panel(m, p, mut edit, mut v)
 }
 
 priv fn on(mut m: fae_ui.Model, move msg: fae_ui.Msg, move cmds: ui.Cmds<fae_ui.Msg>) -> ui.Cmds<fae_ui.Msg> {
@@ -47,7 +49,7 @@ priv fn input(mut b: Bench, i: ui.Input) {
         match move pump {
             .Done => break
             .Draw => {
-                fae_ui.draw_panel(b.m, mut b.edit, mut b.w.draft)
+                fae_ui.draw_panel(b.m, fae_ui.palette(.Light), mut b.edit, mut b.w.draft)
                 pump = driver.after_draw(mut b.w)
             }
             .On { msg } => {
@@ -274,4 +276,139 @@ test "a long approval gets a tall Stage, and one that may not fit says so" {
     assert !fae_ui.stage_title(m.cards[0]).contains("Page Down")
     assert fae_ui.stage_title(card("x".repeat(1_000))).contains("Page Down")
     assert fae_ui.stage_title(card("x\n".repeat(30))).contains("Page Down")
+}
+
+const THEMES: [ui.tokens.Theme; 2] = [.Light, .Dark]
+
+/// Draws `b` again in other colours.
+priv fn redraw(mut b: Bench, p: fae_ui.Palette) {
+    let shell = ui.FakeShell {}
+    b.w.invalidate()
+    let _ = b.w.step_with(b.m, mut shell, ui.OutlineText {}) { m, mut v => draw_in(m, p, mut v) }
+}
+
+/// The style that the element `id` was drawn with.
+priv fn style_of(b: Bench, id: ui.Id) -> ui.Style {
+    for i in 0..b.w.slab.shown.id.len() {
+        if b.w.slab.shown.id[i] == id { return b.w.slab.shown.style[i] }
+    }
+    assert false
+    ui.Style {}
+}
+
+priv fn rgb(hex: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(hex, 1.0)) }
+
+priv fn bar(move m: fae_ui.Model) -> Bench {
+    let b = open_at(move m, fae_ui.BAR_OPEN_H)
+    send(mut b, .Hotkey)
+    b
+}
+
+test "all text that is drawn has enough contrast, in light and in dark" {
+    let scenes: Vec<Bench> = [
+        bar(fae_ui.Model { down: false }),
+        bar(fae_ui.Model { down: false, draft: "hello", notice: "Too long" }),
+        bar(fae_ui.Model { replies: ["first"], alerts: ["Sent DM"] }),
+        stage(false),
+        stage(true),
+        long_stage(),
+    ]
+    for b in mut scenes {
+        for theme in THEMES {
+            redraw(mut b, fae_ui.palette(theme))
+            let found: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(b.w, ui.ContrastConfig { theme }, mut found)
+            assert found.is_empty()
+        }
+    }
+}
+
+test "that contrast check does find text that cannot be read" {
+    let b = stage(true)
+    let p = fae_ui.palette(.Light)
+    redraw(mut b, fae_ui.Palette { ink: p.bg, ..p })
+    let found: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(b.w, ui.ContrastConfig { theme: .Light }, mut found)
+    assert !found.is_empty()
+}
+
+test "the panel is opaque, and approval text, replies and alerts lie directly on it" {
+    for theme in THEMES {
+        let p = fae_ui.palette(theme)
+        let b = stage(true)
+        redraw(mut b, p)
+        let area = fae_ui.stage_scroll_id(b.m)
+        assert style_of(b, ui.key("stage")).bg == rgb(p.bg)
+        assert style_of(b, area).bg is .None && style_of(b, area).border_w == 0.0
+        assert style_of(b, area.child("shown")).bg is .None
+        assert style_of(b, area.child("shown")).color == rgb(p.ink)
+        let c = bar(fae_ui.Model { down: false, replies: ["first"], alerts: ["Sent DM"] })
+        redraw(mut c, p)
+        let list = ui.key("bar").child("replies")
+        assert style_of(c, ui.key("bar")).bg == rgb(p.bg)
+        assert style_of(c, list).bg is .None && style_of(c, list).border_w == 0.0
+        assert style_of(c, list.child("reply0")).color == rgb(p.ink)
+        assert style_of(c, list.child("alert1")).color == rgb(p.heather)
+    }
+}
+
+test "Approve is an outline that answers to nothing while locked, and filled once live" {
+    for theme in THEMES {
+        let p = fae_ui.palette(theme)
+        let locked_ones: Vec<Bench> = [stage(false), long_stage()]
+        for b in mut locked_ones {
+            redraw(mut b, p)
+            let locked = style_of(b, button_id("approve"))
+            assert locked.bg == rgb(p.bg) && locked.border == rgb(p.line_ui) && locked.color == rgb(p.muted)
+            assert locked.hover_bg is .None && locked.pressed_bg is .None && locked.pressed_border is .None
+        }
+        let b = stage(true)
+        redraw(mut b, p)
+        let live = style_of(b, button_id("approve"))
+        assert live.bg == rgb(p.btn_bg) && live.hover_bg == rgb(p.btn_bg_hover) && live.color == rgb(p.btn_ink)
+        // Nothing else on the Stage is filled like it.
+        for key in ["later", "decline"] {
+            let other = style_of(b, button_id(key))
+            assert other.bg == rgb(p.surface) && other.hover_bg == rgb(p.surface_hover) && other.pressed_border == rgb(p.focus_ring)
+        }
+        assert style_of(b, button_id("later")).border == rgb(p.line_ui) && style_of(b, button_id("later")).color == rgb(p.ink)
+        assert style_of(b, button_id("decline")).border == rgb(p.heather) && style_of(b, button_id("decline")).color == rgb(p.heather)
+    }
+}
+
+test "a field's hint is muted, what is typed is ink, and the caret always is" {
+    let p = fae_ui.palette(.Light)
+    let b = open(fae_ui.Model { down: false })
+    send(mut b, .Hotkey)
+    let empty = style_of(b, fae_ui.bar_field_id())
+    assert empty.color == rgb(p.muted) && empty.caret_ink == rgb(p.ink)
+    assert empty.bg == rgb(p.surface) && empty.border == rgb(p.line_ui) && empty.pressed_border == rgb(p.focus_ring)
+    input(mut b, .Commit { text: "x" })
+    assert style_of(b, fae_ui.bar_field_id()).color == rgb(p.ink)
+}
+
+test "the status line changes colour only for what blocks the user" {
+    let p = fae_ui.palette(.Light)
+    let status = ui.key("bar").child("status")
+    assert style_of(bar(fae_ui.Model { down: false }), status).color == rgb(p.muted)
+    assert style_of(bar(fae_ui.Model { down: false, notice: "Too long" }), status).color == rgb(p.heather)
+    assert style_of(bar(fae_ui.Model {}), status).color == rgb(p.heather)
+}
+
+test "a change between light and dark leaves an approval as it was" {
+    let dwelling = stage(false)
+    let gen = dwelling.m.gen
+    send(mut dwelling, .StageShown { gen })
+    let states: Vec<Bench> = [stage(false), move dwelling, stage(true), long_stage()]
+    for b in mut states {
+        let was = (b.m.gen, b.m.arm, b.m.shown_rev, b.m.end_rev)
+        let can = b.m.can_approve()
+        let unlocks = b.m.unlocks
+        send(mut b, .Appearance)
+        redraw(mut b, fae_ui.palette(.Dark))
+        assert (b.m.gen, b.m.arm, b.m.shown_rev, b.m.end_rev) == was
+        assert b.m.can_approve() == can && b.m.unlocks == unlocks
+        assert b.m.outbox.is_empty() && b.m.decided == 0 && b.m.blocked == 0
+        assert b.m.face == fae_ui.Face.Stage && b.m.focused
+    }
 }

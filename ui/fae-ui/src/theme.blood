@@ -1,0 +1,59 @@
+/// Loch & Sandstone, the Saorsa Labs colours, for light and dark. The only colour literals in the UI.
+/// The blue of selected text is Blood's own, and 0.0.22 has no way to set it.
+namespace fae_ui
+
+/// The tokens the UI uses, as 0xRRGGBB. The names are those of the scheme.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    /// The panel.
+    bg: u32
+    /// Fields and the two outline buttons, Not now and Decline.
+    surface: u32
+    surface_hover: u32
+    ink: u32
+    muted: u32
+    /// Alerts, Decline, and a status line that needs reading.
+    heather: u32
+    /// The border of fields and buttons.
+    line_ui: u32
+    /// Approve once it can be pressed, and nothing else.
+    btn_bg: u32
+    btn_bg_hover: u32
+    btn_ink: u32
+    focus_ring: u32
+}
+
+const LIGHT: Palette = Palette {
+    bg: 0xF7F4EE
+    surface: 0xFCFBF8
+    surface_hover: 0xEEF3F2
+    ink: 0x213034
+    muted: 0x415358
+    heather: 0x8C4E51
+    line_ui: 0x68787A
+    btn_bg: 0x245B5E
+    btn_bg_hover: 0x1B474A
+    btn_ink: 0xF9F7F3
+    focus_ring: 0x8C4E51
+}
+
+const DARK: Palette = Palette {
+    bg: 0x172225
+    surface: 0x233337
+    surface_hover: 0x2A3D42
+    ink: 0xF2F1EC
+    muted: 0xC4D2D3
+    heather: 0xE3B2A8
+    line_ui: 0x7D979A
+    btn_bg: 0x8CC7C5
+    btn_bg_hover: 0xA6D8D6
+    btn_ink: 0x162326
+    focus_ring: 0xE3B2A8
+}
+
+pub fn palette(theme: ui.tokens.Theme) -> Palette {
+    match theme { .Light => LIGHT, .Dark => DARK }
+}
+
+/// The theme for what `Native.appearance_dark` returned. Light unless macOS is known to be dark.
+pub fn theme_for(dark: u32) -> ui.tokens.Theme { if dark == 1 { .Dark } else { .Light } }
