@@ -316,7 +316,55 @@ fn sent_messages_do_not_crowd_out_received_ones() {
 
 /// What is said about `count` received messages that are too old to be looked at.
 fn older(count: usize) -> String {
-    format!("The list of messages may be incomplete: {count} older received message(s) are not among the newest 100, which are all that Fae looks at. Some of them may be unread.")
+    format!("The list of messages may be incomplete: {count} older received message(s) that may be unread are not among the newest 100, which are all that Fae looks at.")
+}
+
+#[test]
+fn older_messages_that_were_read_are_not_reported() {
+    let s = setup("older-read");
+    let receive = |range: std::ops::Range<usize>| {
+        for i in range {
+            s.daemon.receive(STRANGER, format!("in {i}").as_bytes());
+        }
+    };
+    // The oldest 20 are read, and then 100 more come and are read.
+    let mut fae = Robot::start(&s.args);
+    receive(0..20);
+    assert_eq!(fae.lines("/inbox").len(), 20);
+    receive(20..120);
+    assert_eq!(fae.lines("/inbox")[0], from_stranger("in 119"));
+    for _ in 0..2 {
+        assert_eq!(fae.command("/brief"), NOTHING);
+        assert_eq!(fae.lines("/inbox")[0], "No unread messages.");
+        // Also in another process, which knows it from the vault.
+        fae.stop();
+        fae = Robot::start(&s.args);
+    }
+
+    // One of them without an id, or with one that was never shown: it may be unread.
+    let unknown = [None, Some("ab".repeat(32))];
+    for id in unknown {
+        s.daemon.set_id(7, id);
+        assert_eq!(fae.command("/brief"), older(1));
+        assert_eq!(fae.lines("/inbox")[0], older(1));
+    }
+    // The same DM again, among those left out and among those kept, counts once or not at all.
+    s.daemon.set_id(8, Some("ab".repeat(32)));
+    assert_eq!(fae.command("/brief"), older(1));
+    s.daemon.set_id(60, Some("ab".repeat(32)));
+    let brief = fae.command("/brief");
+    assert!(brief.ends_with("]: in 60"), "{brief}");
+    for i in [7, 8, 60] {
+        s.daemon.set_id(i, Some(dm_id(i)));
+    }
+    assert_eq!(fae.command("/brief"), NOTHING);
+
+    // A message that nobody has read and that is pushed out is reported.
+    receive(120..121);
+    receive(121..221);
+    assert_eq!(fae.lines("/inbox")[0], older(1));
+    assert_eq!(fae.command("/brief"), older(1));
+    fae.stop();
 }
 
 #[test]

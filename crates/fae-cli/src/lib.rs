@@ -480,6 +480,21 @@ impl ReadState {
             _ => Delivery::New,
         }
     }
+
+    /// How many of the DMs that `drain` left out are not certain to have been read.
+    ///
+    /// If the vault could not tell, that is all of them, even those that this session knows.
+    /// Deliberately stricter than [`Self::delivery`]: these DMs are not shown, so this number
+    /// is all that the owner learns about them.
+    fn unread_evicted(&self, drain: &Drain) -> usize {
+        let ids = &drain.evicted_ids;
+        let unread = if self.error.is_some() {
+            ids.len()
+        } else {
+            ids.iter().filter(|id| !self.known.contains(*id)).count()
+        };
+        drain.evicted_unidentified + unread
+    }
 }
 
 /// Text-only session coordinating `fae-io-v1`, `fae-gate`, `fae-membrane`, `fae-vault`,
@@ -841,7 +856,7 @@ impl<T: X0xTransport> Session<T> {
     }
 
     /// Replay stored DMs up to the `live` marker; the plain stream never ends. Oldest first,
-    /// and each only once.
+    /// and each only once, whether it is among those that were kept or left out.
     fn fetch_inbox(&self) -> Result<Drain, X0xError> {
         let mut drain = self
             .client
@@ -851,6 +866,7 @@ impl<T: X0xTransport> Session<T> {
         drain
             .dms
             .retain(|dm| dm.msg_id.is_none_or(|id| seen.insert(id)));
+        drain.evicted_ids.retain(|id| seen.insert(*id));
         Ok(drain)
     }
 
@@ -875,9 +891,10 @@ impl<T: X0xTransport> Session<T> {
         }
     }
 
-    /// Which of `dms` the owner has been shown before.
-    fn read_among(&self, dms: &[InboundDm]) -> ReadState {
-        let ids: Vec<[u8; 32]> = dms.iter().filter_map(|dm| dm.msg_id).collect();
+    /// Which DMs of `drain`, kept or left out, the owner has been shown before.
+    fn read_among(&self, drain: &Drain) -> ReadState {
+        let kept = drain.dms.iter().filter_map(|dm| dm.msg_id);
+        let ids: Vec<[u8; 32]> = kept.chain(drain.evicted_ids.iter().copied()).collect();
         let mut state = ReadState {
             known: self.read.iter().copied().collect(),
             error: None,
@@ -935,7 +952,7 @@ impl<T: X0xTransport> Session<T> {
                 ))]
             }
         };
-        let state = self.read_among(&drain.dms);
+        let state = self.read_among(&drain);
         self.show_inbox(drain, &state, from)
     }
 
@@ -950,7 +967,7 @@ impl<T: X0xTransport> Session<T> {
         state: &ReadState,
         from: Option<AgentId>,
     ) -> Vec<Output> {
-        let problems = drain_problems(&drain);
+        let problems = drain_problems(&drain, state);
         let complete = problems.is_empty();
         let mut lines: Vec<String> = state.notice().into_iter().chain(problems).collect();
 
@@ -1146,9 +1163,9 @@ impl<T: X0xTransport> Session<T> {
         }
         match self.fetch_inbox() {
             Ok(drain) => {
-                let read = self.read_among(&drain.dms);
+                let read = self.read_among(&drain);
                 problems.extend(read.notice());
-                problems.extend(drain_problems(&drain));
+                problems.extend(drain_problems(&drain, &read));
                 let mut dms = drain.dms;
                 dms.retain(|dm| read.delivery(dm.msg_id) != Delivery::Reread);
                 let mut sealed = 0;
@@ -2067,13 +2084,14 @@ fn inbox_turns(dms: &[InboundDm], state: &ReadState) -> Vec<usize> {
     dms.iter().enumerate().map(turn).collect()
 }
 
-/// What keeps `drain` from being all of the received messages.
-fn drain_problems(drain: &Drain) -> Vec<String> {
+/// What keeps `drain` from being all of the received messages, apart from older ones that were
+/// read.
+fn drain_problems(drain: &Drain, read: &ReadState) -> Vec<String> {
     let mut problems = Vec::new();
-    if drain.evicted > 0 {
+    let unread = read.unread_evicted(drain);
+    if unread > 0 {
         problems.push(format!(
-            "The list of messages may be incomplete: {} older received message(s) are not among the newest {INBOX_LIMIT}, which are all that Fae looks at. Some of them may be unread.",
-            drain.evicted
+            "The list of messages may be incomplete: {unread} older received message(s) that may be unread are not among the newest {INBOX_LIMIT}, which are all that Fae looks at."
         ));
     }
     if drain.stored >= INBOX_BACKFILL {
@@ -3316,6 +3334,36 @@ mod tests {
         let inbox = inbox_without_read_list(&mut session, VaultError::Poisoned);
         assert!(inbox.contains("rejected: invalid Ed25519"), "{inbox}");
         assert_eq!(audited(&audit, "invalid_signature"), 1);
+    }
+
+    #[test]
+    fn older_messages_count_as_unread_if_the_read_list_cannot_be_loaded() {
+        let dir = TempDir::new("read-list-evicted");
+        let (session, transport) = new_mock_session();
+        let key = VaultKey::generate_to_file(&dir.0.join("key")).expect("key");
+        let vault = Vault::create(&dir.0.join("vault"), &key).expect("vault");
+        let mut session = session.with_vault(Some(vault));
+        // Read in two rounds, because one shows at most 100. Then the first 20 are left out.
+        let dms: Vec<(u8, &[u8])> = (0..120).map(|i| (i, &b"hi"[..])).collect();
+        for seen in [&dms[..60], &dms[..]] {
+            transport.set_sse_payload(stored(seen));
+            say(&mut session, "/inbox");
+            assert_eq!(session.confirm_shown(), []);
+        }
+        let brief = reply_text(&say(&mut session, "/brief"));
+        assert_eq!(brief, "Nothing needs your attention.");
+
+        let drain = session.fetch_inbox().expect("inbox");
+        let mut state = session.read_among(&drain);
+        assert_eq!(state.unread_evicted(&drain), 0);
+        // Even though this session has seen them all.
+        state.error = Some(VaultError::Poisoned);
+        assert_eq!(state.unread_evicted(&drain), 20);
+        let inbox = inbox_without_read_list(&mut session, VaultError::Poisoned);
+        assert!(
+            inbox.contains("incomplete: 20 older received message(s)"),
+            "{inbox}"
+        );
     }
 
     #[test]

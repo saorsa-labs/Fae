@@ -262,10 +262,10 @@ Every line of a message begins with `[untrusted peer …]`, with the time your `
 
 `/inbox` and `/brief` look at the newest 100 DMs that you received, among the newest 500 that `x0xd` has stored in either direction. Older ones are not listed, and Fae cannot show them, even if you never read them. So it says that the list may be incomplete whenever
 
-- you have received more than 100 DMs among those 500, with the number of the older ones, or
+- you have received more than 100 DMs among those 500, and some of the older ones may be unread, with their number, or
 - `x0xd` sent all 500, because it may have more.
 
-It says so even if you read the older ones when they were new, and `/brief` then never says that nothing needs your attention.
+`/brief` then never says that nothing needs your attention. An older DM is not reported if Fae has shown it to you, as far as it [remembers](#read-state). Those without a `msg_id` always are, and so are all of them if Fae cannot load what you have read. If you had more than 100 DMs before you first used Fae, it never showed you the older ones, so it reports those.
 
 Besides that:
 
