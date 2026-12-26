@@ -223,16 +223,96 @@ impl Pending {
     }
 }
 
+/// A deletion that waits for the owner's approval, made by [`Gate::propose_delete`].
+///
+/// It holds only the hash of what the owner is shown. Deliberately not `Clone`:
+/// [`Gate::delete_approved`] consumes it, so it can be answered only once.
+#[must_use = "nothing is deleted before the owner approves"]
+#[derive(Debug)]
+pub struct PendingDelete {
+    record_id: String,
+    terms: ApprovalTerms,
+}
+
+impl PendingDelete {
+    pub fn shown_sha256(&self) -> [u8; 32] {
+        self.terms.shown_sha256
+    }
+}
+
+/// What became of an approved deletion that was attempted.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deletion<E> {
+    /// What the deletion itself returned.
+    pub result: Result<(), E>,
+    /// Whether `result` could be recorded. The attempt was in any case.
+    pub recorded: Result<(), GateError>,
+}
+
+/// What an approval has to match, whether of a send or of a deletion.
+#[derive(Debug)]
+struct ApprovalTerms {
+    taint: Taint,
+    shown_sha256: [u8; 32],
+    proposed: ClockReading,
+    expires: ClockReading,
+}
+
+impl ApprovalTerms {
+    fn new(taint: Taint, shown_sha256: [u8; 32], now: ClockReading, ttl_ms: u64) -> Self {
+        Self {
+            taint,
+            shown_sha256,
+            proposed: now,
+            expires: ClockReading {
+                wall_ms: now.wall_ms.saturating_add(ttl_ms),
+                mono_ms: now.mono_ms.saturating_add(ttl_ms),
+            },
+        }
+    }
+
+    fn is_expired(&self, now: ClockReading) -> bool {
+        now.wall_ms >= self.expires.wall_ms || now.mono_ms >= self.expires.mono_ms
+    }
+
+    /// Check that `approver` may approve `effect`, in time, by the hash of exactly what was
+    /// shown.
+    fn check(
+        &self,
+        now: ClockReading,
+        effect: Effect,
+        approver: &Origin,
+        shown_sha256: [u8; 32],
+    ) -> Result<(), GateError> {
+        if now.wall_ms < self.proposed.wall_ms || now.mono_ms < self.proposed.mono_ms {
+            return Err(GateError::ClockRollback);
+        }
+        if self.is_expired(now) {
+            return Err(GateError::PendingExpired);
+        }
+        // Re-run authorization matrix against the approver's origin so e.g.
+        // OwnerSpeech and Peer origins can never approve a commit.
+        match authorise_matrix(approver, effect, self.taint) {
+            Verdict::Allow | Verdict::NeedsCapsule => {}
+            Verdict::Deny(reason) => return Err(GateError::MatrixDenied(reason)),
+        }
+        if effect == Effect::IrreversibleCommit && *approver != Origin::OwnerTyped {
+            return Err(GateError::ApproverMustBeOwner);
+        }
+        let hash_matches: bool = self.shown_sha256.ct_eq(&shown_sha256).into();
+        if !hash_matches {
+            return Err(GateError::ShownHashMismatch);
+        }
+        Ok(())
+    }
+}
+
 struct PendingEntry {
     origin: Origin,
-    taint: Taint,
     action: Action,
-    shown_sha256: [u8; 32],
     logical_id: String,
-    proposed_wall_ms: u64,
-    expires_wall_ms: u64,
-    proposed_mono_ms: u64,
-    expires_mono_ms: u64,
+    terms: ApprovalTerms,
 }
 
 /// Signed, single-use authorization capsule with private fields and canonical
@@ -420,8 +500,7 @@ struct GateState {
 
 impl GateState {
     fn prune_expired_pending(&mut self, now: ClockReading) {
-        self.pending
-            .retain(|_, e| now.wall_ms < e.expires_wall_ms && now.mono_ms < e.expires_mono_ms);
+        self.pending.retain(|_, e| !e.terms.is_expired(now));
     }
 
     fn prune_expired_nonces(&mut self, now: ClockReading) {
@@ -545,14 +624,9 @@ impl Gate {
             id.clone(),
             PendingEntry {
                 origin,
-                taint,
                 action,
-                shown_sha256,
                 logical_id,
-                proposed_wall_ms: now.wall_ms,
-                expires_wall_ms: now.wall_ms.saturating_add(self.pending_ttl_ms),
-                proposed_mono_ms: now.mono_ms,
-                expires_mono_ms: now.mono_ms.saturating_add(self.pending_ttl_ms),
+                terms: ApprovalTerms::new(taint, shown_sha256, now, self.pending_ttl_ms),
             },
         );
 
@@ -579,27 +653,9 @@ impl Gate {
             removed.ok_or(GateError::PendingNotFound)?
         };
 
-        if now.wall_ms < entry.proposed_wall_ms || now.mono_ms < entry.proposed_mono_ms {
-            return Err(GateError::ClockRollback);
-        }
-        if now.wall_ms >= entry.expires_wall_ms || now.mono_ms >= entry.expires_mono_ms {
-            return Err(GateError::PendingExpired);
-        }
-
-        // Re-run authorization matrix against the approver's origin so e.g.
-        // OwnerSpeech and Peer origins can never approve a commit capsule.
-        match authorise_matrix(&approver, entry.action.effect(), entry.taint) {
-            Verdict::Allow | Verdict::NeedsCapsule => {}
-            Verdict::Deny(reason) => return Err(GateError::MatrixDenied(reason)),
-        }
-        if entry.action.effect() == Effect::IrreversibleCommit && approver != Origin::OwnerTyped {
-            return Err(GateError::ApproverMustBeOwner);
-        }
-
-        let hash_matches: bool = entry.shown_sha256.ct_eq(&shown_sha256).into();
-        if !hash_matches {
-            return Err(GateError::ShownHashMismatch);
-        }
+        entry
+            .terms
+            .check(now, entry.action.effect(), &approver, shown_sha256)?;
 
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| GateError::RngFailure)?;
@@ -611,9 +667,9 @@ impl Gate {
             version: CAPSULE_VERSION,
             action: entry.action,
             origin: entry.origin,
-            taint: entry.taint,
+            taint: entry.terms.taint,
             logical_id: entry.logical_id,
-            shown_sha256: entry.shown_sha256,
+            shown_sha256: entry.terms.shown_sha256,
             nonce,
             issued_wall_ms: now.wall_ms,
             expires_wall_ms,
@@ -812,7 +868,9 @@ impl Gate {
     /// Authorise and audit a reversible local write around `write`, which receives
     /// the current wall-clock time in milliseconds.
     ///
-    /// Local writes are `Effect::Draft`: peers are denied and no capsule is needed.
+    /// Local writes are `Effect::Draft`: peers are denied and no capsule is needed. An `op`
+    /// that cannot be undone is refused with [`GateError::CapsuleRequired`]; see
+    /// [`Self::delete_approved`] for that.
     /// `write` does not run unless the attempt was audited first. The audit holds
     /// only the operation and `record_id`, never content.
     pub fn local_write<E>(
@@ -823,21 +881,87 @@ impl Gate {
         record_id: &str,
         write: impl FnOnce(u64) -> Result<(), E>,
     ) -> Result<Result<(), E>, GateError> {
-        self.authorise_local(origin, Effect::Draft, taint)?;
+        self.authorise_local(origin, op.effect(), taint)?;
+        let wall_ms = self.record_started(op, record_id)?;
+        let result = write(wall_ms);
+        self.record_settled(op, record_id, result.is_ok())?;
+        Ok(result)
+    }
+
+    /// Ask to delete the local record `record_id` for good. `shown` is all that the owner will
+    /// see of it, so the caller has to escape it and to mark what is not the owner's own text.
+    /// `taint` is that of the request.
+    ///
+    /// Nothing may be deleted before [`Self::delete_approved`] says so.
+    pub fn propose_delete(
+        &self,
+        origin: &Origin,
+        taint: Taint,
+        record_id: &str,
+        shown: &str,
+    ) -> Result<PendingDelete, GateError> {
+        match authorise_matrix(origin, LocalWriteOp::Forget.effect(), taint) {
+            Verdict::Allow | Verdict::NeedsCapsule => {}
+            Verdict::Deny(reason) => return Err(GateError::MatrixDenied(reason)),
+        }
+        if shown.len() > MAX_SHOWN_BYTES {
+            return Err(GateError::ShownTextTooLarge {
+                len: shown.len(),
+                max: MAX_SHOWN_BYTES,
+            });
+        }
+        let shown_sha256 = compute_shown_sha256(shown);
+        let now = self.clock.now();
+        Ok(PendingDelete {
+            record_id: record_id.to_owned(),
+            terms: ApprovalTerms::new(taint, shown_sha256, now, self.pending_ttl_ms),
+        })
+    }
+
+    /// Run `delete` if the owner has approved `pending` by typing, in time, and by the hash of
+    /// exactly what they were shown.
+    ///
+    /// Deleting is `Effect::IrreversibleCommit`, like a send. It takes no signed capsule,
+    /// because `pending` never leaves this process, and moving it here uses it up.
+    ///
+    /// The attempt is audited before `delete` runs. **On an error `delete` did not run.** Once
+    /// it did, this returns `Ok`, even if the result could not be audited; see [`Deletion`].
+    pub fn delete_approved<E>(
+        &self,
+        pending: PendingDelete,
+        approver: &Origin,
+        shown_sha256: [u8; 32],
+        delete: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Deletion<E>, GateError> {
+        let op = LocalWriteOp::Forget;
+        pending
+            .terms
+            .check(self.clock.now(), op.effect(), approver, shown_sha256)?;
+
+        self.record_started(op, &pending.record_id)?;
+        let result = delete();
+        let recorded = self.record_settled(op, &pending.record_id, result.is_ok());
+        Ok(Deletion { result, recorded })
+    }
+
+    /// Audit that `op` is about to be attempted, and return the time recorded for it.
+    fn record_started(&self, op: LocalWriteOp, record_id: &str) -> Result<u64, GateError> {
         let wall_ms = self.clock.now().wall_ms;
         self.audit.record(&AuditRecord::LocalWriteStarted {
             op,
             record_id: record_id.to_owned(),
             wall_ms,
         })?;
-        let result = write(wall_ms);
+        Ok(wall_ms)
+    }
+
+    fn record_settled(&self, op: LocalWriteOp, record_id: &str, ok: bool) -> Result<(), GateError> {
         self.audit.record(&AuditRecord::LocalWriteSettled {
             op,
             record_id: record_id.to_owned(),
-            ok: result.is_ok(),
+            ok,
             wall_ms: self.clock.now().wall_ms,
-        })?;
-        Ok(result)
+        })
     }
 
     /// Check that `origin` may perform `effect` without a capsule.
