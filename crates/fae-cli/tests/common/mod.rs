@@ -67,6 +67,8 @@ struct StoredDm {
     direction: &'static str,
     received_at_ms: Option<u64>,
     payload: Vec<u8>,
+    /// `None` if `x0xd` gives it none.
+    id: Option<String>,
 }
 
 /// How `/direct/events` goes on after the stored DMs.
@@ -143,12 +145,21 @@ impl FakeDaemon {
     }
 
     fn store(&self, peer: AgentId, direction: &'static str, ms: Option<u64>, payload: &[u8]) {
-        self.state.lock().unwrap().stored.push(StoredDm {
+        let stored = &mut self.state.lock().unwrap().stored;
+        // Every signed DM has its own id, which reading it again does not change.
+        let id = Some(dm_id(stored.len()));
+        stored.push(StoredDm {
             peer,
             direction,
             received_at_ms: ms,
             payload: payload.to_vec(),
+            id,
         });
+    }
+
+    /// Give the DM in place `index` this id from now on.
+    pub fn set_id(&self, index: usize, id: Option<String>) {
+        self.state.lock().unwrap().stored[index].id = id;
     }
 
     pub fn end_events_with(&self, ending: Ending) {
@@ -161,7 +172,7 @@ impl FakeDaemon {
     }
 }
 
-/// The `msg_id` of the DM stored in place `index`.
+/// The `msg_id` of the DM stored in place `index`, unless it was changed.
 pub fn dm_id(index: usize) -> String {
     format!("{index:08x}{}", "d1c2b3a4".repeat(7))
 }
@@ -225,16 +236,15 @@ fn serve(sock: TcpStream, state: &Mutex<DaemonState>) {
         let mut events = String::new();
         let state = state.lock().unwrap();
         let first = state.stored.len().saturating_sub(backfill.min(500));
-        for (i, dm) in state.stored.iter().enumerate().skip(first) {
+        for dm in state.stored.iter().skip(first) {
             let mut event = serde_json::json!({
                 "sender": dm.peer.to_hex(),
                 "verified": true,
                 "direction": dm.direction,
                 "payload": BASE64.encode(&dm.payload),
             });
-            // Every signed DM has its own id, which reading it again does not change.
-            if !state.no_ids {
-                event["msg_id"] = dm_id(i).into();
+            if let Some(id) = dm.id.as_ref().filter(|_| !state.no_ids) {
+                event["msg_id"] = id.as_str().into();
             }
             if let Some(ms) = dm.received_at_ms {
                 event["received_at"] = ms.into();

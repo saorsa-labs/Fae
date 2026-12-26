@@ -23,9 +23,9 @@ pub use audit::{
     IntentState, LocalWriteOp, MutationReceipt, Outcome, PreImage, Reconciliation, TailRepair,
 };
 pub use capsule::{
-    compute_shown_sha256, Action, ActionCapsule, AuthorisedAction, CapsuleVerifier,
-    Ed25519Verifier, Gate, Pending, PendingId, MAX_ISSUED_NONCES, MAX_PENDING_APPROVALS,
-    MAX_SHOWN_BYTES,
+    compute_shown_sha256, Action, ActionCapsule, AuthorisedAction, CapsuleVerifier, Deletion,
+    Ed25519Verifier, Gate, Pending, PendingDelete, PendingId, MAX_ISSUED_NONCES,
+    MAX_PENDING_APPROVALS, MAX_SHOWN_BYTES,
 };
 pub use clock::{Clock, ClockReading, ManualClock, SystemClock};
 pub use envelope::{
@@ -49,6 +49,8 @@ mod tests {
     use super::*;
 
     // ── Compile-time capability invariants ──────────────────────────────────────
+
+    assert_not_impl_any!(PendingDelete: Clone, Copy, Default);
 
     assert_not_impl_any!(
         AuthorisedAction: Clone,
@@ -972,6 +974,177 @@ mod tests {
             ),
             Err(GateError::CapsuleRequired)
         ));
+    }
+
+    const SHOWN: &str = "Delete this note for good? tea";
+
+    fn propose_delete(gate: &Gate) -> PendingDelete {
+        gate.propose_delete(&Origin::OwnerTyped, Taint::Clean, "id", SHOWN)
+            .expect("propose")
+    }
+
+    #[test]
+    fn an_approved_deletion_is_audited_before_and_after_it_runs() {
+        let (audit, handle) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        for result in [Ok(()), Err("disk full")] {
+            let before = handle.lines().len();
+            let pending = propose_delete(&gate);
+            let hash = pending.shown_sha256();
+            assert_eq!(hash, compute_shown_sha256(SHOWN));
+            assert_eq!(handle.lines().len(), before, "asking changes nothing");
+            let done = gate.delete_approved(pending, &Origin::OwnerTyped, hash, || {
+                let lines = handle.lines();
+                assert_eq!(lines.len(), before + 1);
+                assert!(lines[before].contains(r#""local_write_started","op":"forget""#));
+                result
+            });
+            assert_eq!(
+                done,
+                Ok(Deletion {
+                    result,
+                    recorded: Ok(())
+                })
+            );
+            let settled = handle.lines().pop().expect("settled");
+            assert!(settled.contains(r#""local_write_settled","op":"forget""#));
+            assert!(settled.contains(&format!(r#""ok":{}"#, result.is_ok())));
+        }
+        assert!(!handle.lines().join("\n").contains("tea"));
+    }
+
+    #[test]
+    fn a_deletion_needs_a_typed_and_timely_approval_of_what_was_shown() {
+        let (audit, handle) = AuditLog::in_memory();
+        let clock = Arc::new(ManualClock::new(10_000, 100));
+        let gate = Gate::open(audit, Box::new(clock.clone()))
+            .expect("gate")
+            .with_pending_ttl_ms(1_000);
+        let must_not_run = || -> Result<(), ()> { panic!("must not run") };
+
+        // Speech and peers cannot even ask.
+        for (origin, reason) in [
+            (Origin::OwnerSpeech, MatrixDenyReason::SpeechCannotCommit),
+            (Origin::Peer(agent(9)), MatrixDenyReason::PeerOriginDenied),
+        ] {
+            assert_eq!(
+                gate.propose_delete(&origin, Taint::Clean, "id", SHOWN)
+                    .unwrap_err(),
+                GateError::MatrixDenied(reason)
+            );
+            let pending = propose_delete(&gate);
+            let hash = pending.shown_sha256();
+            assert_eq!(
+                gate.delete_approved(pending, &origin, hash, must_not_run),
+                Err(GateError::MatrixDenied(reason))
+            );
+        }
+        let pending = propose_delete(&gate);
+        let hash = pending.shown_sha256();
+        assert_eq!(
+            gate.delete_approved(pending, &Origin::Model, hash, must_not_run),
+            Err(GateError::ApproverMustBeOwner)
+        );
+        let other = compute_shown_sha256("Delete this note for good? coffee");
+        assert_eq!(
+            gate.delete_approved(
+                propose_delete(&gate),
+                &Origin::OwnerTyped,
+                other,
+                must_not_run
+            ),
+            Err(GateError::ShownHashMismatch)
+        );
+        for (wall_ms, mono_ms, error) in [
+            (11_000, 100, GateError::PendingExpired),
+            (10_000, 1_100, GateError::PendingExpired),
+            (9_999, 100, GateError::ClockRollback),
+            (10_000, 99, GateError::ClockRollback),
+        ] {
+            clock.set(10_000, 100);
+            let pending = propose_delete(&gate);
+            clock.set(wall_ms, mono_ms);
+            assert_eq!(
+                gate.delete_approved(pending, &Origin::OwnerTyped, hash, must_not_run),
+                Err(error)
+            );
+        }
+        let long = "x".repeat(MAX_SHOWN_BYTES + 1);
+        assert!(matches!(
+            gate.propose_delete(&Origin::OwnerTyped, Taint::Clean, "id", &long),
+            Err(GateError::ShownTextTooLarge { .. })
+        ));
+        assert!(handle.lines().is_empty());
+    }
+
+    #[test]
+    fn deletion_cannot_pass_as_a_reversible_write() {
+        let (audit, handle) = AuditLog::in_memory();
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        for origin in [Origin::OwnerTyped, Origin::Model] {
+            assert_eq!(
+                gate.local_write(
+                    &origin,
+                    Taint::Clean,
+                    LocalWriteOp::Forget,
+                    "id",
+                    |_| -> Result<(), ()> { panic!("must not run") },
+                ),
+                Err(GateError::CapsuleRequired)
+            );
+        }
+        assert!(handle.lines().is_empty());
+        for op in [
+            LocalWriteOp::Remember,
+            LocalWriteOp::OpenLoop,
+            LocalWriteOp::ResolveLoop,
+            LocalWriteOp::CancelLoop,
+        ] {
+            let done = gate.local_write(&Origin::OwnerTyped, Taint::Clean, op, "id", |_| {
+                Ok::<(), ()>(())
+            });
+            assert_eq!(done, Ok(Ok(())), "{op:?}");
+        }
+    }
+
+    /// Accepts one line, and then fails.
+    struct FullAfterOne {
+        full: bool,
+    }
+    impl AuditSink for FullAfterOne {
+        fn append_line(&mut self, _line: &[u8]) -> Result<(), GateError> {
+            if self.full {
+                return Err(GateError::AuditIo("disk full".to_owned()));
+            }
+            self.full = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nothing_is_deleted_unless_the_attempt_was_audited() {
+        let audit = AuditLog::new(Box::new(FailingAuditSink));
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        let pending = propose_delete(&gate);
+        let hash = pending.shown_sha256();
+        let done =
+            gate.delete_approved(pending, &Origin::OwnerTyped, hash, || -> Result<(), ()> {
+                panic!("must not run")
+            });
+        assert!(matches!(done, Err(GateError::AuditIo(_))));
+    }
+
+    #[test]
+    fn a_deletion_whose_result_was_not_audited_is_still_reported_as_done() {
+        let audit = AuditLog::new(Box::new(FullAfterOne { full: false }));
+        let gate = Gate::open(audit, Box::new(ManualClock::new(10_000, 0))).expect("gate");
+        let pending = propose_delete(&gate);
+        let hash = pending.shown_sha256();
+        let done = gate
+            .delete_approved(pending, &Origin::OwnerTyped, hash, || Ok::<(), ()>(()))
+            .expect("it ran");
+        assert_eq!(done.result, Ok(()));
+        assert!(matches!(done.recorded, Err(GateError::AuditIo(_))));
     }
 
     #[cfg(unix)]

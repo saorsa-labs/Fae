@@ -561,7 +561,8 @@ mod tests {
         assert_eq!(all.end, DrainEnd::Live);
         let texts: Vec<_> = all.dms.iter().map(shown).collect();
         assert_eq!(texts, ["4", "5", "6"]);
-        assert_eq!((all.evicted, all.stored), (4, 7));
+        assert_eq!((all.evicted_unidentified, all.stored), (4, 7));
+        assert!(all.evicted_ids.is_empty());
 
         // Only DMs that were received can be left out, but every stored one is counted.
         let sent = event(b"out").replace("true", r#"true,"direction":"outbound""#);
@@ -570,7 +571,9 @@ mod tests {
         let large = event(&vec![b'x'; MAX_SSE_EVENT_BYTES]);
         let mixed = [&sent, &event(b"in"), &sent, &live_dm, other, &large, LIVE].concat();
         let mixed = drain(mixed, 2);
-        assert_eq!((mixed.evicted, mixed.stored, mixed.oversized), (0, 4, 1));
+        assert!(mixed.evicted_ids.is_empty());
+        let counts = (mixed.evicted_unidentified, mixed.stored, mixed.oversized);
+        assert_eq!(counts, (0, 4, 1));
 
         let closed = drain(numbered.clone(), 10);
         assert_eq!((closed.end, closed.dms.len()), (DrainEnd::Closed, 7));
@@ -579,6 +582,27 @@ mod tests {
         // Cut off in the middle of a DM.
         let cut = drain(numbered[..numbered.len() - 9].to_owned(), 10);
         assert_eq!((cut.end, cut.dms.len()), (DrainEnd::Closed, 6));
+    }
+
+    #[test]
+    fn a_drain_says_which_dms_it_left_out_as_far_as_it_can() {
+        let id = |n: usize| AgentId::from_bytes([u8::try_from(n % 251).expect("byte"); 32]);
+        let with_id = |n| {
+            let field = format!(r#""verified":true,"msg_id":"{}""#, id(n));
+            event(b"hi").replace(r#""verified":true"#, &field)
+        };
+        // The first is there twice, and once more among those that are kept.
+        let events = [with_id(1), with_id(1), event(b"hi"), with_id(2), with_id(1)];
+        let some = drain(events.concat() + LIVE, 1);
+        assert_eq!(some.evicted_ids, [1, 1, 2].map(|n| *id(n).as_bytes()));
+        assert_eq!(some.evicted_unidentified, 1);
+        assert_eq!(some.dms.len(), 1);
+
+        // However much `x0xd` sends, the list stays short, and nothing goes uncounted.
+        let many: String = (0..MAX_SSE_BACKFILL + 8).map(with_id).collect();
+        let many = drain(many + LIVE, 1);
+        assert_eq!(many.evicted_ids.len(), MAX_SSE_BACKFILL);
+        assert_eq!(many.evicted_unidentified, 7);
     }
 
     #[test]

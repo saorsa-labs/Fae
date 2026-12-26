@@ -13,7 +13,7 @@ use fae_membrane::{AgentId, UntrustedText};
 use serde::{Deserialize, Serialize};
 
 use crate::http::read_line_guarded;
-use crate::types::{WireRequest, X0xError, X0xTransport, MAX_SSE_EVENT_BYTES};
+use crate::types::{WireRequest, X0xError, X0xTransport, MAX_SSE_BACKFILL, MAX_SSE_EVENT_BYTES};
 
 /// Response from `GET /health` matching `x0xd` (`src/server/routes/status.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -226,8 +226,13 @@ pub enum DrainEnd {
 pub struct Drain {
     /// The newest verified inbound DMs, oldest first.
     pub dms: Vec<InboundDm>,
-    /// How many older verified inbound DMs were left out, because there were too many.
-    pub evicted: usize,
+    /// The ids of older verified inbound DMs that were left out, because there were too many.
+    /// Oldest first, and at most [`MAX_SSE_BACKFILL`]. An id can be there more than once, and
+    /// in `dms` as well, if `x0xd` replayed its DM more than once.
+    pub evicted_ids: Vec<[u8; 32]>,
+    /// How many more were left out whose id is not in `evicted_ids`, because they have none or
+    /// there were too many. Nobody can tell which ones they were.
+    pub evicted_unidentified: usize,
     /// How many stored DMs `x0xd` replayed, whether received or sent, and readable or not. If
     /// that is as many as were asked for, it may have older ones.
     pub stored: usize,
@@ -257,8 +262,9 @@ impl DmStream {
     /// [`DrainEnd::Live`] proves that there is nothing else.
     pub fn collect_bounded(&mut self, max_dms: usize, deadline: Duration) -> Drain {
         let deadline = Instant::now() + deadline;
-        let mut dms = VecDeque::new();
-        let (mut evicted, mut stored, mut oversized) = (0, 0, 0);
+        let mut dms: VecDeque<InboundDm> = VecDeque::new();
+        let mut evicted_ids = Vec::new();
+        let (mut evicted_unidentified, mut stored, mut oversized) = (0, 0, 0);
         let end = loop {
             let (event, is_stored) = self.read_event(deadline);
             stored += usize::from(is_stored);
@@ -266,8 +272,12 @@ impl DmStream {
                 SseEvent::Dm(dm) => {
                     dms.push_back(dm);
                     if dms.len() > max_dms {
-                        dms.pop_front();
-                        evicted += 1;
+                        match dms.pop_front().and_then(|oldest| oldest.msg_id) {
+                            Some(id) if evicted_ids.len() < MAX_SSE_BACKFILL => {
+                                evicted_ids.push(id);
+                            }
+                            _ => evicted_unidentified += 1,
+                        }
                     }
                 }
                 SseEvent::Oversized => oversized += 1,
@@ -277,7 +287,8 @@ impl DmStream {
         };
         Drain {
             dms: dms.into(),
-            evicted,
+            evicted_ids,
+            evicted_unidentified,
             stored,
             oversized,
             end,

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::GateError;
+use crate::matrix::Effect;
 use crate::replay::{InMemoryReplayStore, ReplayStore, ReplayVerdict, Reserved};
 
 /// Longest audit line accepted when reading a log back. Real records stay far below
@@ -202,13 +203,13 @@ pub enum AuditRecord {
         sender_hex: String,
         reason: String,
     },
-    /// A local vault write is about to be attempted.
+    /// A local vault write, or a deletion, is about to be attempted.
     LocalWriteStarted {
         op: LocalWriteOp,
         record_id: String,
         wall_ms: u64,
     },
-    /// The matching local vault write finished.
+    /// The matching attempt finished.
     LocalWriteSettled {
         op: LocalWriteOp,
         record_id: String,
@@ -222,11 +223,33 @@ pub enum AuditRecord {
     },
 }
 
-/// Kind of audited, reversible, local-only write.
+/// Kind of audited, local-only write. A log that has one of the later kinds is refused by
+/// versions of Fae that do not know it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalWriteOp {
+    /// Store a note.
     Remember,
+    /// Store an open loop.
+    OpenLoop,
+    /// Mark an open loop as done.
+    ResolveLoop,
+    /// Mark an open loop as cancelled.
+    CancelLoop,
+    /// Delete a note or an open loop.
+    Forget,
+}
+
+impl LocalWriteOp {
+    /// Like that of an `Action`, the effect follows from the kind and is never chosen by the
+    /// caller. What cannot be undone needs the owner's approval, see
+    /// [`Gate::delete_approved`](crate::Gate::delete_approved).
+    pub const fn effect(self) -> Effect {
+        match self {
+            Self::Remember | Self::OpenLoop | Self::ResolveLoop | Self::CancelLoop => Effect::Draft,
+            Self::Forget => Effect::IrreversibleCommit,
+        }
+    }
 }
 
 /// What reopening an audit log did to an unterminated final line.
@@ -859,6 +882,49 @@ mod tests {
         );
         let outcomes = AuditLog::reconcile_outcomes(&old).expect("old log");
         assert_eq!(outcomes["fae-1"], Outcome::Unknown);
+    }
+
+    /// Written by the binary built from 81fef10: a note, a DM that was sent, and one that was
+    /// declined.
+    const LOG_OF_81FEF10: &str = r#"{"event":"local_write_started","op":"remember","record_id":"9f131fa45058ab965062adf80e9bc9ea","wall_ms":1798320262885}
+{"event":"local_write_settled","op":"remember","record_id":"9f131fa45058ab965062adf80e9bc9ea","ok":true,"wall_ms":1798320262896}
+{"event":"intent","logical_id":"fae-1-628ebac9ea3f28f8","capsule_digest_hex":"954252fb9b18b2268f74cf18b21248fd53044e8ab83c9360f9294b6ca2064da7","pre_image":{"kind":"external_no_prior_state"},"wall_ms":1798320262902,"recipient":"4242424242424242424242424242424242424242424242424242424242424242"}
+{"event":"settlement","logical_id":"fae-1-628ebac9ea3f28f8","capsule_digest_hex":"954252fb9b18b2268f74cf18b21248fd53044e8ab83c9360f9294b6ca2064da7","outcome":"committed","wall_ms":1798320262909}
+{"event":"pending_declined","pending_id":"ask-2-6c0f59adf2a1fbe7","wall_ms":1798320262915}
+"#;
+
+    #[test]
+    fn a_log_from_before_loops_and_deletion_still_opens_and_can_go_on() {
+        let log = TempLog::new("81fef10");
+        log.append(LOG_OF_81FEF10.as_bytes());
+        let (audit, rec) = AuditLog::open_file_and_reconcile(&log.0).expect("old log");
+        assert_eq!(rec.tail, TailRepair::None);
+        assert_eq!(rec.intents.len(), 1);
+        assert_eq!(
+            rec.intents["fae-1-628ebac9ea3f28f8"].outcome(),
+            Outcome::Committed
+        );
+        assert_eq!(log.read(), LOG_OF_81FEF10);
+
+        let names = [
+            (LocalWriteOp::OpenLoop, "open_loop"),
+            (LocalWriteOp::ResolveLoop, "resolve_loop"),
+            (LocalWriteOp::CancelLoop, "cancel_loop"),
+            (LocalWriteOp::Forget, "forget"),
+        ];
+        for (op, name) in names {
+            let started = AuditRecord::LocalWriteStarted {
+                op,
+                record_id: "id".to_owned(),
+                wall_ms: 1,
+            };
+            assert!(line(&started).contains(&format!(r#""op":"{name}""#)));
+            audit.record(&started).expect("record");
+        }
+        drop(audit);
+        let (_, again) = AuditLog::open_file_and_reconcile(&log.0).expect("reopen");
+        assert_eq!(again, rec);
+        assert!(log.read().starts_with(LOG_OF_81FEF10));
     }
 
     #[cfg(unix)]

@@ -18,6 +18,8 @@ const SCHEMA_VERSION: u16 = 1;
 pub struct Peers {
     pub book: PeerBook,
     pub keys: PinnedKeys,
+    /// Those in the file without a name, whether or not they have a key.
+    pub unnamed: Vec<AgentId>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +72,8 @@ impl Peers {
                     .book
                     .insert(name, entry.agent_id)
                     .map_err(|e| fail(&e))?;
+            } else {
+                peers.unnamed.push(entry.agent_id);
             }
             if let Some(hex) = &entry.envelope_key {
                 // Same encoding as an agent id: 32 bytes as 64 hex digits.
@@ -102,10 +106,12 @@ mod tests {
             r#"{{"schema_version":1,"peers":[
                 {{"agent_id":"{a}","envelope_key":"{k}","name":"Ann"}},
                 {{"agent_id":"{b}","name":"Bob"}},
-                {{"agent_id":"{c}","envelope_key":"{k}"}}]}}"#,
+                {{"agent_id":"{c}","envelope_key":"{k}"}},
+                {{"agent_id":"{d}"}}]}}"#,
             a = hex([1; 32]),
             b = hex([2; 32]),
             c = hex([4; 32]),
+            d = hex([5; 32]),
             k = hex(key.to_bytes()),
         );
         let peers = Peers::parse(json.as_bytes()).expect("valid");
@@ -115,6 +121,7 @@ mod tests {
         assert_eq!(peers.keys.get(&id(1)), Some(&key));
         assert_eq!(peers.keys.get(&id(2)), None);
         assert_eq!(peers.keys.get(&id(4)), Some(&key));
+        assert_eq!(peers.unnamed, [id(4), id(5)]);
     }
 
     #[test]

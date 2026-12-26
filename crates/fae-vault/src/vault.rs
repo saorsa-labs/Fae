@@ -264,13 +264,26 @@ impl Vault {
     }
 
     /// Loops in `scope` that are still open, oldest first. `T0Secret` loops are left
-    /// out, as in [`Self::search`].
+    /// out, as in [`Self::search`]; see [`Self::list_secret_open_loops`].
     pub fn list_open_loops(&self, scope: &Compartment) -> Result<Vec<Record>, VaultError> {
+        self.open_loops(|record| may_list(record, scope))
+    }
+
+    /// The ids of the `T0Secret` loops in `scope` that are still open, oldest first. With
+    /// them the owner can close or delete a loop whose text is never listed.
+    pub fn list_secret_open_loops(&self, scope: &Compartment) -> Result<Vec<RecordId>, VaultError> {
+        let loops = self.open_loops(|record| {
+            record.label.tier == DataTier::T0Secret && record.label.compartment == *scope
+        })?;
+        Ok(loops.iter().map(|record| record.id).collect())
+    }
+
+    fn open_loops(&self, listed: impl Fn(&Record) -> bool) -> Result<Vec<Record>, VaultError> {
         let _state = self.lock()?;
         let mut loops = Vec::new();
         for_each_row(&self.begin_read()?, RECORDS, |id, row| {
             let record = open_record(self.sealer(), id, row)?;
-            if record.kind == RecordKind::OpenLoop(LoopStatus::Open) && may_list(&record, scope) {
+            if record.kind == RecordKind::OpenLoop(LoopStatus::Open) && listed(&record) {
                 loops.push(record);
             }
             Ok(())

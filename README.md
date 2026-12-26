@@ -57,7 +57,8 @@ cargo run -p fae-cli -- --transport x0x --token-file PATH --audit fae.audit.json
 
 Supported commands:
 
-- `/status` — inspect `x0xd` health and status
+- `/status` — inspect `x0xd` health and status, with your own agent id, which others need to reach you
+- `/peers` — list everyone in [your peers file](#peers-and-signed-envelopes) with their whole agent id, and whether an envelope key is pinned for them. If there is nobody, it says how to write the file. Fae never changes it
 - `/inbox` — read your unread direct messages in full, newest first, and open signed envelopes among them. A few that you read earlier follow, cut short. See [Reading messages](#reading-messages)
 - `/inbox <name|64-hex-agent-id>` — read the recent messages of one peer in full, whether read before or not
 - `/brief` — list what may need you: sends with an unknown outcome, waiting confirmations, open loops, and DMs that `/inbox` has not shown yet. Works without the butler
@@ -65,6 +66,22 @@ Supported commands:
 - `/receipt <logical_id> [<name|64-hex-agent-id>]` — look up a delivery receipt. The recipient comes from the audit log unless given. A matching delivered receipt settles an unknown send as committed; a missing or expired one never marks it failed
 - `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt; `--jsonl` asks only with `--confirm-notes`. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
+- `/loop <text>` — save an open loop, something that you still have to follow up. Confirmed, and stored as a secret if need be, just as with `/remember`
+- `/loops` — list the open loops with their ids. Of a secret one it shows only the id. Works without the butler
+- `/done <id>`, `/cancel <id>` — close an open loop, which then leaves `/loops` and `/brief`. Confirmed like `/remember`. `/recall` still finds it
+- `/forget <id>` — delete a note or a loop, open or closed. See [Deleting](#deleting)
+
+An `<id>` is all 32 characters that `/loops` and `/recall` show in brackets, and that saving reports.
+
+### Deleting
+
+`/forget` is final, so unlike saving it **always asks first**, also in `--jsonl` without `--confirm-notes`:
+
+- The confirmation shows the id, when it was saved, and the text, which is cut off if it is very long. Of a secret, or text that [looks like a credential](#credentials), it shows `(secret; not shown)`. It can be deleted all the same.
+- In the REPL, approving takes `approve` and the code from the prompt, as for a send. The code alone is not enough. Speech and pasted text can neither ask for it nor approve it.
+- If the note has changed since it was shown, or anything else is said before you approve, nothing is deleted.
+- The attempt is recorded in the audit log first. If that fails, nothing is deleted. The log holds the id, never the text.
+- **It deletes the note from the vault, and not from copies of it**, such as backups. The file may also keep the encrypted bytes until it reuses the space.
 
 ## Fae's folder
 
@@ -146,7 +163,7 @@ How it stays safe:
 At a terminal, the REPL turns on [bracketed paste](https://en.wikipedia.org/wiki/Bracketed-paste), with which most terminals mark what was pasted. Pasted text can then supply words, but not act:
 
 - **A pasted slash command is not run, and pasted plain language cannot send or save anything**, on one line or several. Type the command yourself; pasting its arguments is fine, as in `/send ` followed by a pasted agent id. Right after another paste, Fae shows such a command and asks `run it? [y]`, because pasted text with marks of its own can leave a line that looks the same. Only a typed `y` or `yes` runs it.
-- **Sending and saving always need a random code**, also for `/send` and `/remember`. It appears only in the prompt of that confirmation, and has to be typed, not pasted: `approve 3fa91c` to send, and `3fa91c` or `approve 3fa91c` to save. A plain `yes`, a wrong code, a pasted answer or any other text declines; an empty line does nothing. A note that looks like a credential is not repeated in its confirmation.
+- **Sending, saving and deleting always need a random code**, also for slash commands. It appears only in the prompt of that confirmation, and has to be typed, not pasted: `approve 3fa91c` to send or delete, and `3fa91c` or `approve 3fa91c` to save a note or loop, or to close a loop. A plain `yes`, a wrong code, a pasted answer or any other text declines; an empty line does nothing. A note that looks like a credential is not repeated in its confirmation.
 - **Several lines that arrive together are read as one pasted text**, so masking sees all of it. The line right after them counts as pasted too, unless the terminal marked the end of the paste and you pressed Enter there. Pressing Enter on an empty line also settles it.
 - **A marked paste lasts until its end mark.** If it stalls, Fae says that it is waiting; press Enter to finish it. If you erased the end mark, an empty line gets you a prompt back, but what you enter still counts as pasted until you type the code in that prompt: `end 3fa91c`.
 
@@ -155,18 +172,18 @@ A paste can still look typed:
 - Some terminals pass on control characters from the clipboard. A Ctrl-U, Ctrl-W or backspace among them can erase the mark at the start of the paste before Fae sees the line.
 - Some terminals do not mark pastes, and with `TERM=dumb` or redirected output Fae does not ask them to. Lines that arrive together are still recognised there, but a single line looks typed. So does the last line of a paste of two, because only one line arrives before you press Enter.
 
-Such a line cannot send or save anything without the code. It can look something up, as `/recall` and `/inbox` do (what `/inbox` shows then counts as read), end the session, or bring up a confirmation. So read what a confirmation shows before you type its code.
+Such a line cannot send, save or delete anything without the code. It can look something up, as `/recall` and `/inbox` do (what `/inbox` shows then counts as read), end the session, or bring up a confirmation. So read what a confirmation shows before you type its code.
 
-When stdin is not a terminal, plain language cannot send or save anything. Slash commands and answers are taken line by line, except that a slash command directly after plain text is part of that text. `/remember` saves without a confirmation there. `/send` still needs the code, so only a program that reads the prompt can approve it.
+When stdin is not a terminal, plain language cannot send or save anything. Slash commands and answers are taken line by line, except that a slash command directly after plain text is part of that text. `/remember` and `/loop` save, and `/done` and `/cancel` close, without a confirmation there. `/send` and `/forget` still need the code, so only a program that reads the prompt can approve them.
 
 Leaving with `/quit` or Ctrl-D turns bracketed paste off again. After Ctrl-C it stays on until your shell resets it, which most shells do at their next prompt.
 
 `--jsonl` is meant for programs, which have to say what was pasted:
 
 - `{"type":"say","via":"typed","text":"…"}` is one text that the owner typed.
-- `{"type":"pasted","text":"…"}` is one that the owner may not have written. As at a terminal, it runs no slash command and cannot send, save or approve anything, but it can look things up. A typed command with pasted arguments is a `say`.
+- `{"type":"pasted","text":"…"}` is one that the owner may not have written. As at a terminal, it runs no slash command and cannot send, save, delete or approve anything, but it can look things up. A typed command with pasted arguments is a `say`.
 - Approving takes a `decide` with the `ask_id` and `shown_sha256` of the confirmation. A `decide` that claims to be pasted is not valid input.
-- **Notes are saved without a confirmation unless you pass `--confirm-notes`.** With it, `/remember` and its plain-language form ask first, as a send does, and the note is dropped if anything else is said before it is approved. It is a flag and not the default because existing scripts may have nobody to ask. Pass it from any program with a person at it; `fae-ui` always does.
+- **Notes are saved without a confirmation unless you pass `--confirm-notes`.** With it, `/remember`, its plain-language form, `/loop`, `/done` and `/cancel` ask first, as `/send` and `/forget` always do, and the note or change is dropped if anything else is said before it is approved. It is a flag and not the default because existing scripts may have nobody to ask. Pass it from any program with a person at it; `fae-ui` always does.
 
 After changing masks, prompts or the model, re-run the held-out evaluation by hand:
 
@@ -202,9 +219,9 @@ Other lookalikes, such as superscripts and letters with a built-in accent, are n
 
 What Fae does with such text:
 
-- `/send` refuses such text, and `/remember` stores it as a secret.
+- `/send` refuses such text, and `/remember` and `/loop` store it as a secret.
 - In text from peers a plain credential is replaced by a marker. If it was disguised, the whole text is withheld, because cutting out only the visible part could leave the rest.
-- A note saved before Fae could recognise its credential stays in the vault, but `/recall` and `/brief` show `(hidden: this looks like a credential)` instead.
+- A note saved before Fae could recognise its credential stays in the vault until you delete it, but `/recall`, `/loops` and `/brief` show `(hidden: this looks like a credential)` instead.
 
 This is a safety net and not a guarantee: a secret that does not look like one is not recognised.
 
@@ -245,10 +262,10 @@ Every line of a message begins with `[untrusted peer …]`, with the time your `
 
 `/inbox` and `/brief` look at the newest 100 DMs that you received, among the newest 500 that `x0xd` has stored in either direction. Older ones are not listed, and Fae cannot show them, even if you never read them. So it says that the list may be incomplete whenever
 
-- you have received more than 100 DMs among those 500, with the number of the older ones, or
+- you have received more than 100 DMs among those 500, and some of the older ones may be unread, with their number, or
 - `x0xd` sent all 500, because it may have more.
 
-It says so even if you read the older ones when they were new, and `/brief` then never says that nothing needs your attention.
+`/brief` then never says that nothing needs your attention. An older DM is not reported if Fae has shown it to you, as far as it [remembers](#read-state). Those without a `msg_id` always are, and so are all of them if Fae cannot load what you have read. If you had more than 100 DMs before you first used Fae, it never showed you the older ones, so it reports those.
 
 Besides that:
 
@@ -265,7 +282,7 @@ With a vault this survives restarts, for the latest 1,024 DMs; without one, for 
 
 ## Vault
 
-- `--vault` and `--vault-key-file` are optional but must be given together. Without them `/remember` and `/recall` are unavailable, and envelope replay protection lasts only as long as the process.
+- `--vault` and `--vault-key-file` are optional but must be given together. Without them notes and open loops are unavailable, and envelope replay protection lasts only as long as the process.
 - The key file holds 64 hex characters (optional trailing newline) or exactly 32 raw bytes. Key and vault must be regular files, not symlinks, with no group or other permissions.
 - **Back up the key file.** Without it the vault cannot be read, and there is no key rotation yet.
 - A missing vault is an error without `--init-vault`: starting a new one would discard replay history.
@@ -275,6 +292,8 @@ With a vault this survives restarts, for the latest 1,024 DMs; without one, for 
 ## Startup reconciliation
 
 Every start replays the audit log: `audit.jsonl` in Fae's folder, or the one given with `--audit`. Sends that were authorised but never settled are reported as unknown, after `Ready` in `--jsonl` mode and before the first prompt otherwise. An interrupted final line is removed and noted in the log; any other damage aborts startup. Use one audit log per running process, because the log itself is not locked.
+
+A log that records a `/loop`, `/done`, `/cancel` or `/forget` cannot be read by versions of Fae from before those commands: they refuse to start. Logs from those versions work here.
 
 ## Verification
 
