@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{BufRead, ErrorKind};
 use std::time::{Duration, Instant};
@@ -12,10 +13,7 @@ use fae_membrane::{AgentId, UntrustedText};
 use serde::{Deserialize, Serialize};
 
 use crate::http::read_line_guarded;
-use crate::types::{WireRequest, X0xError, X0xTransport, MAX_SSE_LINE_BYTES};
-
-/// Maximum accumulated bytes across multi-line `data:` lines of one SSE event.
-const MAX_SSE_EVENT_BYTES: usize = MAX_SSE_LINE_BYTES;
+use crate::types::{WireRequest, X0xError, X0xTransport, MAX_SSE_EVENT_BYTES};
 
 /// Response from `GET /health` matching `x0xd` (`src/server/routes/status.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -118,6 +116,10 @@ pub struct InboundDm {
     /// `None` if `x0xd` is too old to give one, did not record the DM, or sent a malformed
     /// one.
     pub msg_id: Option<[u8; 32]>,
+    /// When the receiving `x0xd` got the DM by its own clock, in milliseconds since 1970.
+    ///
+    /// `None` if `x0xd` gave no sensible time.
+    pub received_at_ms: Option<u64>,
     pub body: InboundBody,
 }
 
@@ -144,6 +146,17 @@ impl SealedEnvelope {
         self.0.is_empty()
     }
 
+    /// The id that the envelope gives itself, if it can be read. None of it is verified, so
+    /// this is only for deciding which of several to open first.
+    pub fn claimed_id(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Claim {
+            envelope_id: String,
+        }
+        let claim: Claim = serde_json::from_slice(&self.0).ok()?;
+        Some(claim.envelope_id)
+    }
+
     /// Verify and open this envelope strictly via `fae_gate::gate_envelope`.
     pub fn open(
         self,
@@ -168,18 +181,59 @@ struct WireSseDmEvent {
     /// Any JSON, so that an unexpected id does not hide the DM.
     #[serde(default)]
     msg_id: serde_json::Value,
+    /// Any JSON, for the same reason.
+    #[serde(default)]
+    received_at: serde_json::Value,
 }
 
-enum SseLineRead {
-    Line(String),
-    Eof,
-    Timeout,
+/// The `event:` that `x0xd` gives a DM from its history.
+const STORED_DM_EVENT: &str = "history_direct_message";
+
+enum SseLine {
+    /// Of a comment that is too long, only the colon it begins with.
+    Text(String),
+    /// Longer than [`MAX_SSE_EVENT_BYTES`]. All of it was read, and dropped.
+    TooLong,
+    End(DrainEnd),
 }
 
-enum SseFrameResult {
+enum SseEvent {
     Dm(InboundDm),
-    LiveMarker,
-    Ignore,
+    /// Too large to keep, and possibly a DM.
+    Oversized,
+    /// Nothing to show, such as a DM that was sent, or one that `x0xd` could not verify.
+    Ignored,
+    End(DrainEnd),
+}
+
+/// Why [`DmStream::collect_bounded`] stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainEnd {
+    /// `x0xd` said that all of the backfill has been sent.
+    Live,
+    /// The deadline passed first.
+    Deadline,
+    /// Nothing arrived for as long as the transport waits for data.
+    Stalled,
+    /// The stream ended first.
+    Closed,
+    /// The stream could not be read any further.
+    Failed(X0xError),
+}
+
+/// What [`DmStream::collect_bounded`] got.
+#[derive(Debug, Clone)]
+pub struct Drain {
+    /// The newest verified inbound DMs, oldest first.
+    pub dms: Vec<InboundDm>,
+    /// How many older verified inbound DMs were left out, because there were too many.
+    pub evicted: usize,
+    /// How many stored DMs `x0xd` replayed, whether received or sent, and readable or not. If
+    /// that is as many as were asked for, it may have older ones.
+    pub stored: usize,
+    /// How many events were too large to read. Any of them may have been a DM.
+    pub oversized: usize,
+    pub end: DrainEnd,
 }
 
 /// Bounded SSE reader for `GET /direct/events` matching `x0xd`'s SSE contract.
@@ -189,186 +243,132 @@ enum SseFrameResult {
 /// `payload` decoding, and bounded draining with deadline/timeout tolerance.
 pub struct DmStream {
     reader: Box<dyn BufRead + Send>,
-    seen_live: bool,
 }
 
 impl DmStream {
-    /// Read the next verified inbound direct message.
+    /// Read up to the `event: live` marker that ends the backfill, and keep the newest
+    /// `max_dms` verified inbound DMs.
     ///
-    /// Returns `Ok(None)` on EOF, read timeout, or `event: live` when draining.
-    pub fn next_dm(&mut self) -> Result<Option<InboundDm>, X0xError> {
-        match self.read_next_event(false, None)? {
-            Some(SseFrameResult::Dm(dm)) => Ok(Some(dm)),
-            Some(SseFrameResult::LiveMarker | SseFrameResult::Ignore) | None => Ok(None),
-        }
-    }
-
-    /// Drain up to `max_events` verified inbound DMs, stopping cleanly at the
-    /// `event: live` backfill boundary, EOF, `max_events`, or `deadline` (returning
-    /// any messages already collected on timeout rather than discarding them).
-    pub fn collect_bounded(
-        &mut self,
-        max_events: usize,
-        deadline: Duration,
-    ) -> Result<Vec<InboundDm>, X0xError> {
-        let mut out = Vec::new();
-        if max_events == 0 {
-            return Ok(out);
-        }
-        let end = Instant::now() + deadline;
-        while out.len() < max_events {
-            if Instant::now() >= end {
-                break;
-            }
-            match self.read_next_event(true, Some(end)) {
-                Ok(Some(SseFrameResult::Dm(dm))) => out.push(dm),
-                Ok(Some(SseFrameResult::LiveMarker)) | Ok(None) => break,
-                Ok(Some(SseFrameResult::Ignore)) => continue,
-                Err(e) => {
-                    if !out.is_empty() {
-                        break;
+    /// Stops early at `deadline`, or if the stream stalls, ends or fails. What had arrived by
+    /// then is kept, and [`Drain::end`] says why there may be more. An event that is too
+    /// large is skipped and counted, and so are DMs older than the newest `max_dms`.
+    ///
+    /// `x0xd` also sends the marker if it could not read its own history, so not even
+    /// [`DrainEnd::Live`] proves that there is nothing else.
+    pub fn collect_bounded(&mut self, max_dms: usize, deadline: Duration) -> Drain {
+        let deadline = Instant::now() + deadline;
+        let mut dms = VecDeque::new();
+        let (mut evicted, mut stored, mut oversized) = (0, 0, 0);
+        let end = loop {
+            let (event, is_stored) = self.read_event(deadline);
+            stored += usize::from(is_stored);
+            match event {
+                SseEvent::Dm(dm) => {
+                    dms.push_back(dm);
+                    if dms.len() > max_dms {
+                        dms.pop_front();
+                        evicted += 1;
                     }
-                    return Err(e);
                 }
+                SseEvent::Oversized => oversized += 1,
+                SseEvent::Ignored => {}
+                SseEvent::End(end) => break end,
             }
+        };
+        Drain {
+            dms: dms.into(),
+            evicted,
+            stored,
+            oversized,
+            end,
         }
-        Ok(out)
     }
 
-    /// Collect available verified inbound direct messages using a bounded default
-    /// drain (up to 1000 events, 5 s deadline, stopping at `event: live` or EOF).
-    pub fn collect_all(&mut self) -> Result<Vec<InboundDm>, X0xError> {
+    /// [`Self::collect_bounded`] with a default of 1000 DMs and 5 s.
+    pub fn collect_all(&mut self) -> Drain {
         self.collect_bounded(1000, Duration::from_secs(5))
     }
 
-    /// Read lines until a frame completes. `deadline` is checked before every refill
-    /// so keepalive comments, never-terminated frames, or dripped bytes cannot outlast
-    /// it.
-    fn read_next_event(
-        &mut self,
-        stop_on_live: bool,
-        deadline: Option<Instant>,
-    ) -> Result<Option<SseFrameResult>, X0xError> {
-        let mut event_name: Option<String> = None;
-        let mut data_buf = String::new();
-        let mut has_data = false;
-
+    /// Read lines until an event is complete, or the stream ends. Also says whether the event
+    /// was a stored DM, whatever became of it.
+    ///
+    /// `deadline` is checked before every refill so keepalive comments, never-terminated
+    /// events, or dripped bytes cannot outlast it.
+    fn read_event(&mut self, deadline: Instant) -> (SseEvent, bool) {
+        let mut name: Option<String> = None;
+        let mut data: Option<String> = None;
+        let mut oversized = false;
         loop {
-            if let Some(end) = deadline {
-                if Instant::now() >= end {
-                    return Ok(None);
+            let pending = oversized || name.is_some() || data.is_some();
+            let line = match read_sse_line(&mut self.reader, deadline) {
+                SseLine::Text(line) => line,
+                SseLine::TooLong => {
+                    oversized = true;
+                    data = None;
+                    continue;
                 }
-            }
-            match read_bounded_sse_line(&mut self.reader, MAX_SSE_LINE_BYTES, deadline)? {
-                SseLineRead::Line(line) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        if has_data || event_name.is_some() {
-                            let res = decode_sse_frame(event_name.take(), &data_buf, has_data);
-                            data_buf.clear();
-                            has_data = false;
-                            match res {
-                                SseFrameResult::Dm(dm) => return Ok(Some(SseFrameResult::Dm(dm))),
-                                SseFrameResult::LiveMarker => {
-                                    self.seen_live = true;
-                                    if stop_on_live {
-                                        return Ok(Some(SseFrameResult::LiveMarker));
-                                    }
-                                }
-                                SseFrameResult::Ignore => {}
-                            }
-                        }
-                        continue;
-                    }
-                    // SSE comment / keepalive (e.g. `: ping`).
-                    if trimmed.starts_with(':') {
-                        continue;
-                    }
-                    if let Some(rest) = trimmed.strip_prefix("event:") {
-                        let ev = rest.strip_prefix(' ').unwrap_or(rest).trim();
-                        event_name = Some(ev.to_owned());
-                    } else if let Some(rest) = trimmed.strip_prefix("data:") {
-                        let piece = rest.strip_prefix(' ').unwrap_or(rest);
-                        let added = piece.len() + usize::from(has_data);
-                        if data_buf.len().saturating_add(added) > MAX_SSE_EVENT_BYTES {
-                            return Err(X0xError::SseLineTooLarge {
-                                max: MAX_SSE_EVENT_BYTES,
-                            });
-                        }
-                        if has_data {
-                            data_buf.push('\n');
-                        }
-                        data_buf.push_str(piece);
-                        has_data = true;
-                    }
+                // An event that lacks only the blank line after it is complete enough. The
+                // next read reports the end.
+                SseLine::End(DrainEnd::Closed) if pending => String::new(),
+                SseLine::End(end) => return (SseEvent::End(end), false),
+            };
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if pending {
+                    let event = decode_event(name.as_deref(), data.as_deref(), oversized);
+                    return (event, name.as_deref() == Some(STORED_DM_EVENT));
                 }
-                SseLineRead::Eof => {
-                    if has_data || event_name.is_some() {
-                        let res = decode_sse_frame(event_name.take(), &data_buf, has_data);
-                        return match res {
-                            SseFrameResult::Dm(dm) => Ok(Some(SseFrameResult::Dm(dm))),
-                            SseFrameResult::LiveMarker => {
-                                self.seen_live = true;
-                                if stop_on_live {
-                                    Ok(Some(SseFrameResult::LiveMarker))
-                                } else {
-                                    Ok(None)
-                                }
-                            }
-                            SseFrameResult::Ignore => Ok(None),
-                        };
-                    }
-                    return Ok(None);
-                }
-                SseLineRead::Timeout => {
-                    return Ok(None);
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                name = Some(rest.trim().to_owned());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                let piece = rest.strip_prefix(' ').unwrap_or(rest);
+                let len = data.as_ref().map_or(0, |data| data.len() + 1);
+                if oversized || len + piece.len() > MAX_SSE_EVENT_BYTES {
+                    oversized = true;
+                    data = None;
+                } else if let Some(data) = &mut data {
+                    data.push('\n');
+                    data.push_str(piece);
+                } else {
+                    data = Some(piece.to_owned());
                 }
             }
         }
     }
 }
 
-fn decode_sse_frame(event_name: Option<String>, data: &str, has_data: bool) -> SseFrameResult {
-    match event_name.as_deref() {
-        Some("live") => return SseFrameResult::LiveMarker,
-        Some("direct_message") | Some("history_direct_message") | None => {}
-        Some(_) => return SseFrameResult::Ignore,
-    }
-    if !has_data {
-        return SseFrameResult::Ignore;
-    }
-    let payload_json = data.trim();
-    if payload_json.is_empty() {
-        return SseFrameResult::Ignore;
-    }
-    // Skip undecodable/non-DM frames instead of aborting the entire stream.
-    let Ok(event) = serde_json::from_str::<WireSseDmEvent>(payload_json) else {
-        return SseFrameResult::Ignore;
-    };
-    if !event.verified {
-        return SseFrameResult::Ignore;
-    }
-    let Some(sender) = event.sender else {
-        return SseFrameResult::Ignore;
-    };
-    if let Some(ref dir) = event.direction {
-        if dir != "inbound" {
-            return SseFrameResult::Ignore;
+fn decode_event(name: Option<&str>, data: Option<&str>, oversized: bool) -> SseEvent {
+    match name {
+        Some("live") => SseEvent::End(DrainEnd::Live),
+        Some("direct_message" | STORED_DM_EVENT) | None => {
+            if oversized {
+                return SseEvent::Oversized;
+            }
+            // Skip an undecodable one instead of giving up on the entire stream.
+            data.and_then(decode_dm)
+                .map_or(SseEvent::Ignored, SseEvent::Dm)
         }
+        Some(_) => SseEvent::Ignored,
     }
-    let Ok(decoded_bytes) = BASE64_STANDARD.decode(event.payload.as_bytes()) else {
-        return SseFrameResult::Ignore;
-    };
+}
+
+/// The DM in the `data` of an event, if it is inbound and verified.
+fn decode_dm(data: &str) -> Option<InboundDm> {
+    let event: WireSseDmEvent = serde_json::from_str(data).ok()?;
+    if !event.verified || event.direction.is_some_and(|dir| dir != "inbound") {
+        return None;
+    }
+    let sender = event.sender?;
+    let payload = BASE64_STANDARD.decode(event.payload).ok()?;
     // Checked before UTF-8, so a damaged envelope is still handled as an envelope.
-    let body = if let Some(raw) = decoded_bytes.strip_prefix(ENVELOPE_DM_PREFIX) {
+    let body = if let Some(raw) = payload.strip_prefix(ENVELOPE_DM_PREFIX) {
         InboundBody::Envelope(SealedEnvelope::from_bytes(raw.to_vec()))
     } else {
-        let Ok(text) = String::from_utf8(decoded_bytes) else {
-            return SseFrameResult::Ignore;
-        };
-        InboundBody::Text(UntrustedText::from_external(text))
+        InboundBody::Text(UntrustedText::from_external(
+            String::from_utf8(payload).ok()?,
+        ))
     };
-    SseFrameResult::Dm(InboundDm {
+    Some(InboundDm {
         sender,
         verified: true,
         // 64 hex characters, like an agent id.
@@ -377,35 +377,53 @@ fn decode_sse_frame(event_name: Option<String>, data: &str, has_data: bool) -> S
             .as_str()
             .and_then(|hex| AgentId::parse(hex).ok())
             .map(|id| *id.as_bytes()),
+        received_at_ms: event.received_at.as_u64(),
         body,
     })
 }
 
-/// Read one SSE line. `deadline` is checked before every refill; the wait inside one
-/// refill is bounded by the transport's stream read timeout.
-fn read_bounded_sse_line<R: BufRead + ?Sized>(
-    reader: &mut R,
-    max_bytes: usize,
-    deadline: Option<Instant>,
-) -> Result<SseLineRead, X0xError> {
+/// Read one SSE line, dropping one that is too long. `deadline` is checked before every
+/// refill; the wait inside one refill is bounded by the transport's stream read timeout.
+fn read_sse_line<R: BufRead + ?Sized>(reader: &mut R, deadline: Instant) -> SseLine {
     let mut raw = Vec::new();
-    let in_time = |_: &R| Ok(deadline.is_none_or(|end| Instant::now() < end));
-    match read_line_guarded(reader, max_bytes, &mut raw, in_time) {
-        Ok(true) => {}
-        Ok(false) => return Ok(SseLineRead::Timeout),
-        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-            return Ok(SseLineRead::Timeout);
+    let mut too_long = false;
+    let mut comment = false;
+    loop {
+        let in_time = |_: &R| Ok(Instant::now() < deadline);
+        match read_line_guarded(reader, MAX_SSE_EVENT_BYTES, &mut raw, in_time) {
+            Ok(true) => {}
+            Ok(false) => return SseLine::End(DrainEnd::Deadline),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return SseLine::End(DrainEnd::Stalled);
+            }
+            Err(e) => return SseLine::End(DrainEnd::Failed(X0xError::Io(e.to_string()))),
         }
-        Err(e) => return Err(X0xError::Io(e.to_string())),
+        if raw.len() <= MAX_SSE_EVENT_BYTES {
+            break;
+        }
+        if !too_long {
+            too_long = true;
+            comment = raw.starts_with(b":");
+        }
+        if raw.ends_with(b"\n") {
+            break;
+        }
+        raw.clear();
     }
-    if raw.is_empty() {
-        return Ok(SseLineRead::Eof);
+    if comment {
+        SseLine::Text(":".to_owned())
+    } else if too_long {
+        SseLine::TooLong
+    } else if raw.is_empty() {
+        SseLine::End(DrainEnd::Closed)
+    } else {
+        String::from_utf8(raw).map_or(
+            SseLine::End(DrainEnd::Failed(X0xError::MalformedHttp(
+                "non-utf8 SSE line",
+            ))),
+            SseLine::Text,
+        )
     }
-    if raw.len() > max_bytes {
-        return Err(X0xError::SseLineTooLarge { max: max_bytes });
-    }
-    let s = String::from_utf8(raw).map_err(|_| X0xError::MalformedHttp("non-utf8 SSE line"))?;
-    Ok(SseLineRead::Line(s))
 }
 
 /// Request body for `POST /direct/send` matching `x0xd`'s `DirectSendRequest`.
@@ -425,6 +443,19 @@ struct DirectSendResponse {
     outcome: Option<String>,
     #[serde(default)]
     path: Option<String>,
+}
+
+/// What `x0xd` answers if it refuses a request.
+#[derive(Debug, Deserialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+/// Why `x0xd` refused a request, given the body of a 403, if it says so. It is never about a
+/// token that it does not know, which gets a 401.
+fn refusal(body: &[u8]) -> Option<String> {
+    let ErrorResponse { error } = serde_json::from_slice(body).ok()?;
+    Some(error)
 }
 
 /// High-level `x0xd` client restricted to the 6 allowlisted routes.
@@ -478,10 +509,7 @@ impl<T: X0xTransport> X0xClient<T> {
     /// `GET /direct/events` (live SSE stream)
     pub fn dm_events(&self) -> Result<DmStream, X0xError> {
         let reader = self.transport.stream(&WireRequest::direct_events(None))?;
-        Ok(DmStream {
-            reader,
-            seen_live: false,
-        })
+        Ok(DmStream { reader })
     }
 
     /// `GET /direct/events?backfill=<limit>` (bounded backfill replay + `live` marker)
@@ -489,22 +517,21 @@ impl<T: X0xTransport> X0xClient<T> {
         let reader = self
             .transport
             .stream(&WireRequest::direct_events(Some(limit)))?;
-        Ok(DmStream {
-            reader,
-            seen_live: false,
-        })
+        Ok(DmStream { reader })
     }
 
     /// `GET /direct/receipts/{logical_id}?agent_id=<hex>`
     pub fn dm_receipt(&self, logical_id: &str, to: &AgentId) -> Result<Receipt, X0xError> {
         let req = WireRequest::direct_receipt(logical_id, *to)?;
         let resp = self.transport.call(&req)?;
-        if resp.status != 200 {
-            return Err(X0xError::HttpStatus {
-                status: resp.status,
-            });
+        match resp.status {
+            200 => serde_json::from_slice(&resp.body).map_err(|e| X0xError::from_serde_json(&e)),
+            403 => {
+                Err(refusal(&resp.body)
+                    .map_or(X0xError::HttpStatus { status: 403 }, X0xError::Refused))
+            }
+            status => Err(X0xError::HttpStatus { status }),
         }
-        serde_json::from_slice(&resp.body).map_err(|e| X0xError::from_serde_json(&e))
     }
 
     /// `POST /direct/send`
@@ -563,6 +590,14 @@ impl<T: X0xTransport> X0xClient<T> {
                 logical_id,
                 http_status: 202,
             }),
+            403 => match refusal(&resp.body) {
+                Some(reason) => Ok(SendOutcome::Failed {
+                    logical_id,
+                    http_status: 403,
+                    reason,
+                }),
+                None => Err(X0xError::HttpStatus { status: 403 }),
+            },
             status => Err(X0xError::HttpStatus { status }),
         }
     }
@@ -594,22 +629,26 @@ mod tests {
 
     #[test]
     fn collect_bounded_deadline_holds_against_endless_pings_and_incomplete_frames() {
-        for line in [&b": ping\n"[..], &b"event: direct_message\n"[..]] {
+        for line in [
+            &b": ping\n"[..],
+            b"event: direct_message\n",
+            b"endless line",
+        ] {
             let (tx, rx) = mpsc::channel();
             // Run off-thread so a regression fails the test instead of hanging it.
             thread::spawn(move || {
                 let mut stream = DmStream {
                     reader: Box::new(BufReader::new(RepeatLine { line, pos: 0 })),
-                    seen_live: false,
                 };
                 let start = Instant::now();
-                let msgs = stream.collect_bounded(10, Duration::from_millis(100));
-                let _ = tx.send((msgs.map(|m| m.len()), start.elapsed()));
+                let drain = stream.collect_bounded(10, Duration::from_millis(100));
+                let _ = tx.send((drain, start.elapsed()));
             });
-            let (count, elapsed) = rx
+            let (drain, elapsed) = rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("collect_bounded must return at its deadline");
-            assert_eq!(count.expect("no error"), 0);
+            assert_eq!(drain.end, DrainEnd::Deadline);
+            assert!(drain.dms.is_empty());
             assert!(elapsed >= Duration::from_millis(100));
             assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
         }

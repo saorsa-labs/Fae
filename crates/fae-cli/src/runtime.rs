@@ -41,7 +41,11 @@ pub fn open(config: &CliConfig) -> Result<Runtime, String> {
                 .to_owned(),
         );
     }
-    let vault = config.vault.as_ref().map(open_vault).transpose()?;
+    let vault = config
+        .vault
+        .as_ref()
+        .map(|vault| open_vault(vault, config.live))
+        .transpose()?;
     let (audit, reconciliation) = match &config.audit_path {
         Some(path) => AuditLog::open_file_and_reconcile(path)
             .map_err(|e| format!("reconcile audit log: {e}"))?,
@@ -68,7 +72,7 @@ pub fn open(config: &CliConfig) -> Result<Runtime, String> {
     })
 }
 
-fn open_vault(config: &VaultConfig) -> Result<Vault, String> {
+fn open_vault(config: &VaultConfig, live: bool) -> Result<Vault, String> {
     // `symlink_metadata` so that a dangling symlink counts as existing, and is refused.
     let vault_exists = std::fs::symlink_metadata(&config.path).is_ok();
     let key = match VaultKey::load_from_file(&config.key_file) {
@@ -80,7 +84,8 @@ fn open_vault(config: &VaultConfig) -> Result<Vault, String> {
     .map_err(|e| format!("vault key file: {e}"))?;
     match Vault::open(&config.path, &key) {
         Err(VaultError::NotFound) if config.init => Vault::create(&config.path, &key),
-        Err(VaultError::NotFound) => {
+        // `--live` excludes `--init-vault`, so it gets the plain error below.
+        Err(VaultError::NotFound) if !live => {
             return Err("open vault: file not found (use --init-vault to create one)".to_owned());
         }
         Err(VaultError::Locked) => {
@@ -89,4 +94,29 @@ fn open_vault(config: &VaultConfig) -> Result<Vault, String> {
         other => other,
     }
     .map_err(|e| format!("open vault: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_vault_suggests_only_what_the_mode_allows() {
+        let dir = std::env::temp_dir().join(format!("fae-no-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("dir");
+        let config = VaultConfig {
+            path: dir.join("vault"),
+            key_file: dir.join("key"),
+            init: false,
+        };
+        drop(VaultKey::generate_to_file(&config.key_file).expect("key"));
+        for live in [false, true] {
+            let err = open_vault(&config, live).map(|_| ()).expect_err("no vault");
+            assert!(err.contains("file not found"), "{err}");
+            assert_eq!(err.contains("--init-vault"), !live, "{err}");
+        }
+        assert!(!config.path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

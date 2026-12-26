@@ -179,7 +179,7 @@ impl Smoke {
         );
         let Some(ask) = ask else { return };
         let shown = self.fae.decide(ask, choice);
-        let exact = format!("Send DM to {ANN} (compartment: dm): {body}");
+        let exact = format!("Send DM to \"Ann\", agent {ANN} (compartment: dm): {body}");
         self.check(shown == exact, "it shows Ann and the exact words");
         if choice == Choice::Approve {
             let reply = self.fae.next_reply();
@@ -356,8 +356,8 @@ fn natural_language_works_with_the_real_model() {
     let mut expected = [
         "- 1 confirmation(s) waiting for you".to_owned(),
         format!("- {OPEN_LOOP}"),
-        "- Recent DM from [untrusted peer Ann]: Dinner is not at 19:00".to_owned(),
-        "- Recent DM from [untrusted peer Ann]: Can you sign off the £420 invoice today?"
+        "- Recent DM from [untrusted peer \"Ann\", agent 42424242...]: Dinner is not at 19:00".to_owned(),
+        "- Recent DM from [untrusted peer \"Ann\", agent 42424242...]: Can you sign off the £420 invoice today?"
             .to_owned(),
     ];
     expected.sort_unstable();

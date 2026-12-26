@@ -22,11 +22,16 @@ pub fn step_roundtrip(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_u
         }
         2 => {
             run.expect("/status is answered in place of the notices", a.m.replies.len() == 1 && replied(a, "health=healthy") && a.m.outstanding.is_empty())
-            type_send(mut r, "hello from the Bar")
+            let to = if run.named { PEER_NAME } else { PEER }
+            type_line(mut r, "/send $to hello from the Bar")
             wait_ms(mut a, 900)
         }
         3 => {
             run.expect("the ask replaces the Bar and arms", a.m.face is .Stage && a.m.is_armed())
+            if run.named {
+                let shown = "Send DM to \"$PEER_NAME\", agent $PEER (compartment: dm): hello from the Bar"
+                run.expect("the Stage names the recipient beside the whole id", a.m.cards.len() == 1 && a.m.cards[0].shown == shown && text_top(r.window_handle(.Panel), shown) != 0)
+            }
             run.expect("the glyph says that an approval is waiting", glyph_says("Fae, approval waiting"))
             post_key(mut r, RETURN, false)
             wait_ms(mut a, 400)

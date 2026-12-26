@@ -37,6 +37,8 @@ pub struct Run {
     script: Script
     /// The two startup notices a prepared audit log should cause.
     notices: bool = false
+    /// `fae` knows [`PEER`] by the name [`PEER_NAME`].
+    named: bool = false
     voiceover: bool = false
     gap_ms: u64 = 100
     samples: u64 = 30
@@ -124,6 +126,8 @@ pub fn write_backlog() -> bool needs { fae_ui.Native } {
 }
 
 pub const PEER: str = "0000000000000000000000000000000000000000000000000000000000000001"
+
+pub const PEER_NAME: str = "Ann Smith"
 
 /// Asks real `fae` for an approval, as the user would.
 pub fn type_send(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, text: str) needs { ui.WindowHost } {

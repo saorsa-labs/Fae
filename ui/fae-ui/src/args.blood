@@ -1,5 +1,6 @@
 /// `fae-ui [options] [-- <fae arguments>]`. What follows `--` goes to `fae` untouched, so a new `fae`
-/// flag needs no change here. Without `--`, as when opened from the Finder, it is `--live`.
+/// flag needs no change here, except that one with a value belongs in `takes_value`. Without `--`, as
+/// when opened from the Finder, it is `--live`.
 namespace fae_ui
 
 pub struct Config {
@@ -24,16 +25,33 @@ usage: fae-ui [--fae PATH] [--start-hidden] [--log PATH] [-- --live | --transpor
   fae-ui -- --transport x0x --token-file PATH --audit PATH
 """
 
+/// Whether this flag of `fae`, other than `--transport`, takes a value. A value is never a flag,
+/// whatever it looks like.
+priv fn takes_value(flag: str) -> bool {
+    match flag {
+        "--api" | "--token-file" | "--audit" | "--vault" | "--vault-key-file" | "--pinned-keys" | "--butler-url" => true
+        _ => false
+    }
+}
+
 /// Whoever passes arguments to `fae` has to say what it should talk to, as `fae --jsonl` demands. `fae`
 /// itself refuses `--live` together with a transport.
 priv fn require_transport(fae_args: Vec<str>) fails { UsageError } {
     let given = false
-    for i in 0..fae_args.len() {
-        if fae_args[i] == "--live" { given = true }
-        if fae_args[i] != "--transport" { continue }
-        let value = if i + 1 < fae_args.len() { fae_args[i + 1].clone() } else { "" }
-        if value != "mock" && value != "x0x" { fail UsageError { why: "--transport wants mock or x0x, not '$value'" } }
-        given = true
+    let i: u64 = 0
+    while i < fae_args.len() {
+        let name = fae_args[i].clone()
+        i += 1
+        if name == "--live" {
+            given = true
+        } else if takes_value(name) {
+            i += 1
+        } else if name == "--transport" {
+            let value = if i < fae_args.len() { fae_args[i].clone() } else { "" }
+            i += 1
+            if value != "mock" && value != "x0x" { fail UsageError { why: "--transport wants mock or x0x, not '$value'" } }
+            given = true
+        }
     }
     if !given {
         fail UsageError { why: "-- must be followed by --live or an explicit --transport mock|x0x (refusing implicit live transport)" }

@@ -58,10 +58,11 @@ cargo run -p fae-cli -- --transport x0x --token-file PATH --audit fae.audit.json
 Supported commands:
 
 - `/status` — inspect `x0xd` health and status
-- `/inbox` — read the last 100 verified inbound direct messages (rendered as escaped `UntrustedText`), and open signed envelopes among them
+- `/inbox` — read your unread direct messages in full, newest first, and open signed envelopes among them. A few that you read earlier follow, cut short. See [Reading messages](#reading-messages)
+- `/inbox <name|64-hex-agent-id>` — read the recent messages of one peer in full, whether read before or not
 - `/brief` — list what may need you: sends with an unknown outcome, waiting confirmations, open loops, and DMs that `/inbox` has not shown yet. Works without the butler
-- `/send <64-hex-agent-id> <text>` — propose a DM, review the escaped confirmation prompt and `shown_sha256`, then approve or decline. In the REPL, approving means typing `approve` and the code shown in that prompt
-- `/receipt <logical_id> [<64-hex-agent-id>]` — look up a delivery receipt. The recipient comes from the audit log unless given. A matching delivered receipt settles an unknown send as committed; a missing or expired one never marks it failed
+- `/send <name|64-hex-agent-id> <text>` — propose a DM to an agent id, or to a name from [your peers file](#peers-and-signed-envelopes). Review the escaped confirmation prompt and `shown_sha256`, then approve or decline. In the REPL, approving means typing `approve` and the code shown in that prompt
+- `/receipt <logical_id> [<name|64-hex-agent-id>]` — look up a delivery receipt. The recipient comes from the audit log unless given. A matching delivered receipt settles an unknown send as committed; a missing or expired one never marks it failed
 - `/remember <text>` — store a note in the vault's `notes` compartment. At a terminal, Fae shows the note first and saves it once you type the code in the prompt; `--jsonl` asks only with `--confirm-notes`. Text that [looks like a credential](#credentials) is stored as `T0Secret` and never appears in `/recall`
 - `/recall <query>` — search the `notes` compartment. All words must match; text from peers is redacted and marked `[untrusted]`
 
@@ -84,7 +85,7 @@ Supported commands:
 - **Back up `vault.key`, and keep the copy somewhere else.** Without it nobody can read the vault.
 - **The key lies beside the vault.** That protects a copy of `vault.redb` alone, such as one in a backup that leaves out the key. It does not protect a copy of the whole folder, nor against programs that run as you.
 - The folder must have mode `0700` and the files `0600`, and none may be a symbolic link. Otherwise Fae does not start.
-- If `vault.redb` is missing but `vault.key` or `audit.jsonl` is there, Fae does not start either. A new vault would forget which messages were already received. Restore it from a backup, or move the folder away to start afresh.
+- If `vault.redb` is missing but `vault.key` or `audit.jsonl` is there, Fae does not start either, even if a `setup` folder was left behind. A new vault would forget which messages were already received. Restore it from a backup, or move the folder away to start afresh.
 - A first start that was interrupted is finished, or done again, by the next one.
 - Only one Fae can use the folder at a time.
 
@@ -92,7 +93,7 @@ Supported commands:
 
 `x0xd` writes its address to `api.port` and its API token to `api-token`. Fae reads both when it starts, so restart it if they change.
 
-- Without `api.port`, Fae tries `127.0.0.1:12700`. An address that is not a loopback one stops it from starting, and so does a token file that others can read.
+- Without `api.port`, Fae tries `127.0.0.1:12700`. An address that is not a loopback one stops it from starting. So does an `api.port` that group or others can change, because whoever writes it could collect the token, and a token file that others can read.
 - If `x0xd` is not running or has no token yet, Fae starts anyway. Notes work, and `/status` says what is wrong. Fae never starts `x0xd` itself.
 - **The token gives Fae every right that `x0xd` gives its owner**, although Fae uses only the few routes listed above and asks before it sends. `x0xd` has no narrower token yet.
 
@@ -191,7 +192,7 @@ Text is scanned for API keys, private keys, seed phrases, passwords and the like
 - unusual spaces, hyphens, colons and equals signs
 - terminal (ANSI) escape sequences, such as those for colors, titles and links. The text is scanned both with and without them, and so is text inside them, which a terminal does not show
 - fullwidth, mathematical, circled and squared letters and digits, and small capitals
-- the Cyrillic and Greek letters that look most like Latin ones, Armenian `օ`, Latin `ɑ` and `ɡ`, dotless `ı`, and single-letter Roman numerals such as `ⅰ`
+- the Cyrillic, Greek and Armenian letters that look most like Latin ones, Latin `ɑ` and `ɡ`, dotless `ı` and `ȷ`, and single-letter Roman numerals such as `ⅰ`
 
 Other lookalikes, such as superscripts and letters with a built-in accent, are not recognised. `ОТР` written wholly in lookalikes is also the name of a broadcaster. So in text with real Russian or Greek in it, that counts as a one-time code only if a number of at least 5 digits follows, directly or after up to three words:
 
@@ -217,20 +218,48 @@ This is a safety net and not a guarantee: a secret that does not look like one i
 ]}
 ```
 
-The file must be a regular file with no group or other permissions, at most 256 KiB. Unknown fields, duplicate ids or names, and unusable keys stop startup. Envelope keys require `--vault` on the live transport, because replay protection would otherwise end with the process.
+The file must be a regular file with no group or other permissions, at most 256 KiB. Unknown fields, duplicate ids or names, a name that is itself an agent id, and unusable keys stop startup. Envelope keys require `--vault` on the live transport, because replay protection would otherwise end with the process.
 
 A DM whose payload is `fae-envelope/1`, a newline, and `PeerEnvelope` JSON is a signed envelope. `/inbox` opens it only if the sender verified by `x0xd` matches the envelope, the signature matches that sender's pinned key, and its id was never accepted before, including in earlier runs.
 
-- An accepted envelope is shown once, in full except for redacted secrets, and marked untrusted. `/inbox` re-reads the last 100 DMs, so later it appears as already received.
+- An accepted envelope is shown once, in full except for redacted secrets, and marked untrusted. Later it appears as already received.
+- Envelopes are opened oldest first, and only if `/inbox` is about to show them. Of two unread DMs with the same envelope the older counts, and the newer is the replay. If the older one has to wait for the next `/inbox`, the newer waits too. (Only a DM without a `msg_id` is not waited for, because it may never be shown.)
 - It counts as received only after it was written out. If Fae is stopped before that is recorded, the next `/inbox` shows it again, and the audit log then has two `envelope_accepted` records for it, but no `replayed_envelope`.
 - Opening an envelope is recorded in the audit log before anything is shown. If that fails, it is not shown and can be opened later.
 - An envelope that arrives again in a new DM is recorded as `replayed_envelope`. Reading the same DM again is not. If Fae cannot load what you have read, it says so, and records a replay only once it can tell. If that list is damaged, Fae starts a new one, and replays that are already in the inbox are not recorded. Either way they are refused.
 - A rejected envelope is reported without its content, and never shown as a plain DM. Without `--pinned-keys` every envelope is rejected.
-- `x0xd` event lines are capped at 64 KiB, which limits an envelope sent by DM to roughly 48 KiB.
+- An envelope sent by DM is limited to roughly 48 KiB, the most that `x0xd` accepts in a DM.
+
+### Names
+
+A name is only your label for an agent id, and nothing is decided by it:
+
+- `/send` takes a 64-hex agent id, or else the longest name that the text begins with, as whole words and in any case: `/send Ann Smith hi` goes to "Ann Smith" and not to "Ann". A name that is unknown, or leaves no message, sends nothing. `/receipt` and `/inbox` need the whole name.
+- **The confirmation shows the name beside the whole agent id**, `Send DM to "Ann", agent <64 hex> (compartment: dm): hi`, and both are part of the text that `shown_sha256` covers. What you approve, what is logged and what is sent is bound to the id.
+- Characters in a name that could pass for others, or for the end of the name, are shown escaped, such as `\u{410}` for a Cyrillic А among Latin letters.
+- `/inbox` and `/brief` show known peers as `"Ann", agent 41414141...`, going by the sender that `x0xd` verified. For others it shows the whole id, which you need to reply.
+
+### Reading messages
+
+Every line of a message begins with `[untrusted peer …]`, with the time your `x0xd` received it. Control and invisible characters are escaped, and [credentials](#credentials) are redacted.
+
+`/inbox` and `/brief` look at the newest 100 DMs that you received, among the newest 500 that `x0xd` has stored in either direction. Older ones are not listed, and Fae cannot show them, even if you never read them. So it says that the list may be incomplete whenever
+
+- you have received more than 100 DMs among those 500, with the number of the older ones, or
+- `x0xd` sent all 500, because it may have more.
+
+It says so even if you read the older ones when they were new, and `/brief` then never says that nothing needs your attention.
+
+Besides that:
+
+- One `/inbox` shows about 64 KiB of messages, but always at least one, however long. It says how many unread ones did not fit. They stay unread, and their envelopes unopened, until you run it again. (From an `x0xd` that sends no `msg_id`, those that do not fit cannot be reached, and Fae says so.)
+- An event over 96 KiB is skipped, and Fae says how many were. The largest DM that `x0xd` accepts, 49,152 bytes, takes about 66 KiB, so this should never be a message.
+- If `x0xd` stops, disconnects or takes longer than 5 seconds before it has sent everything, Fae shows what it got and says that the list is incomplete. `/brief` then never says that nothing needs your attention.
+- **Fae cannot see every gap.** `x0xd` leaves some stored messages out, such as those of a revoked sender, and does not say so. Fewer than 500 can then arrive although there are older ones. And if `x0xd` fails to read its own history, it only logs that, and tells Fae that everything was sent. An empty inbox can therefore also mean trouble in `x0xd`; its log shows that.
 
 ### Read state
 
-`/inbox` always lists the last 100 DMs. What it has written out counts as read, and `/brief` leaves it out from then on. Reading a brief marks nothing as read.
+A message counts as read once `/inbox` has shown it in full and written it out, and `/brief` leaves it out from then on. Reading a brief, or a message cut short, marks nothing as read.
 
 With a vault this survives restarts, for the latest 1,024 DMs; without one, for as many until Fae exits. It relies on the `msg_id` of each DM, a hash of the signed DM that your `x0xd` computes, so a sender cannot choose it; a message that its sender signs and sends again has a new one and counts as unread. From an `x0xd` that sends none, every DM stays unread, and rereading an envelope is recorded as a replay each time.
 

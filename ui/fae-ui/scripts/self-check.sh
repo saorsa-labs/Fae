@@ -186,8 +186,10 @@ run sending 0 20 build/fae-ui-check sending --fae "$PWD/scripts/fake-fae.py" &
 sleep 3
 FAKE_FAE_SENT=$out/logout.sent run logout 0 20 build/fae-ui-check logout --fae "$PWD/scripts/fake-fae.py" &
 sleep 3
+# The same peer as in src/check/run.blood.
+(umask 077 && printf '{"schema_version":1,"peers":[{"agent_id":"%064d","name":"Ann Smith"}]}' 1 >"$out/peers.json")
 if scripts/seed-audit.py "$fae" "$out/audit.jsonl"; then
-    run roundtrip 0 30 build/fae-ui-check roundtrip --fae "$fae" --audit "$out/audit.jsonl"
+    run roundtrip 0 30 build/fae-ui-check roundtrip --fae "$fae" --audit "$out/audit.jsonl" --peers "$out/peers.json"
 else
     verdict roundtrip "cannot prepare an audit log" false
 fi

@@ -17,7 +17,8 @@ mod types;
 pub use egress::{check_egress, DenyReason, EgressDecision};
 pub use ledger::{ObserverEvent, ObserverLedger};
 pub use scanner::{
-    redact_for_storage, scan, should_block_remote_egress, Redacted, ScanResult, Severity,
+    looks_latin, redact_for_storage, scan, should_block_remote_egress, Redacted, ScanResult,
+    Severity,
 };
 pub use taint::{
     escape_for_display, is_invisible_format_char, narrow_fullwidth, OwnerInputCap, OwnerText,

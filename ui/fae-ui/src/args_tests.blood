@@ -27,6 +27,10 @@ test "fae arguments have to name what fae talks to" {
     assert why(["--", "-psn_0_1"]).contains("refusing implicit live transport")
     assert why(["--"]).contains("refusing implicit live transport")
     assert why(["--", "--audit", "a"]).contains("refusing implicit live transport")
+    assert why(["--", "--audit", "--live"]).contains("refusing implicit live transport")
+    assert why(["--", "--vault", "--transport", "mock"]).contains("refusing implicit live transport")
+    assert why(["--", "--audit", "--live", "--transport", "mock"]) == ""
+    assert why(["--", "--audit"]).contains("refusing implicit live transport")
     assert why(["--", "--transport"]).contains("wants mock or x0x")
     assert why(["--", "--transport", "live"]).contains("wants mock or x0x")
     assert why(["--", "--transport", "mock"]) == ""

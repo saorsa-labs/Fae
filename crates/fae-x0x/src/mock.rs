@@ -34,7 +34,8 @@ impl MockTransport {
                 send_status: 200,
                 send_body_override: None,
                 send_error: None,
-                sse_payload: String::new(),
+                // No stored DMs.
+                sse_payload: "event: live\ndata: {}\n\n".to_owned(),
                 agent_id_hex: "11".repeat(32),
             })),
         }

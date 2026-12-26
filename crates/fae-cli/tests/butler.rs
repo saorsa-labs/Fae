@@ -51,17 +51,6 @@ impl Setup {
     }
 }
 
-/// Split off the confirmation that follows a reply naming the recipient.
-fn ask_after_name(frames: Vec<Output>) -> Output {
-    let [Output::Reply { text }, ask @ Output::Ask { .. }] =
-        <[Output; 2]>::try_from(frames).expect("a reply and an ask")
-    else {
-        panic!("expected a reply, then an ask");
-    };
-    assert_eq!(text.as_str(), format!("\"Ann\" is {ANN}."));
-    ask
-}
-
 #[test]
 fn remember_and_recall_in_plain_language() {
     let s = setup("nl-memory");
@@ -141,11 +130,11 @@ fn send_in_plain_language_is_confirmed_audited_and_receipted() {
     s.llama.classify("send");
 
     // Declined: nothing leaves.
-    let ask = ask_after_name(fae.say_all("Text Ann that I'm running late"));
+    let ask = fae.say("Text Ann that I'm running late");
     let shown = fae.decide(ask, Choice::Decline);
     assert_eq!(
         shown,
-        format!("Send DM to {ANN} (compartment: dm): I'm running late")
+        format!("Send DM to \"Ann\", agent {ANN} (compartment: dm): I'm running late")
     );
     assert!(matches!(fae.next(), Output::Retract { .. }));
     assert_eq!(fae.next_reply(), "Declined.");
@@ -153,11 +142,13 @@ fn send_in_plain_language_is_confirmed_audited_and_receipted() {
 
     // Approved, although the model missed it.
     s.llama.classify("none");
-    let ask = ask_after_name(fae.say_all("Text Ann that I'm running late"));
+    let ask = fae.say("Text Ann that I'm running late");
     assert_eq!(s.daemon.delivered(), 0, "nothing is sent before approval");
     fae.decide(ask, Choice::Approve);
     assert!(fae.next_reply().contains("outcome=committed"));
     assert_eq!(s.daemon.delivered(), 1);
+    let sent = (ANN.to_hex(), "I'm running late".to_owned());
+    assert_eq!(s.daemon.last_sent(), Some(sent));
     let outcomes = s.outcomes();
     let [(id, Outcome::Committed)] = outcomes.as_slice() else {
         panic!("{outcomes:?}");
@@ -171,7 +162,7 @@ fn send_in_plain_language_is_confirmed_audited_and_receipted() {
     assert_eq!(s.llama.calls(), calls);
 
     // Quoted messages are marked in the confirmation.
-    let ask = ask_after_name(fae.say_all("Text Ann \"the parcel is on the porch\""));
+    let ask = fae.say("Text Ann \"the parcel is on the porch\"");
     let shown = fae.decide(ask, Choice::Decline);
     assert!(shown.starts_with("[TAINTED"), "{shown}");
     assert!(shown.ends_with(": the parcel is on the porch"), "{shown}");
@@ -350,7 +341,9 @@ fn brief_shows_only_source_lines() {
     let envelope = [ENVELOPE_DM_PREFIX, b"{}"].concat();
     s.daemon.receive(ANN, b"Dinner is not at 19:00");
     s.daemon.receive(ANN, &envelope);
-    let line = |text: &str| format!("- Recent DM from [untrusted peer Ann]: {text}");
+    let line = |text: &str| {
+        format!("- Recent DM from [untrusted peer \"Ann\", agent 42424242...]: {text}")
+    };
     let sealed = "- 1 unread signed envelope(s); read with /inbox";
 
     // A grounded reply changes the order, and the owner still sees the whole line.

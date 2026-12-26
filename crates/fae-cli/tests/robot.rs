@@ -187,7 +187,16 @@ fn accepted(id: &str, body: &str) -> String {
 }
 
 fn replayed() -> String {
-    format!("[envelope from {SENDER} was already received; not shown again]")
+    format!("[untrusted peer {SENDER}, signed envelope that was already received; not shown again]")
+}
+
+/// Comes before what was read earlier, in short.
+const ALREADY_READ: &str = "Already read, cut short:";
+const NO_UNREAD: &str = "No unread messages.";
+
+/// What `/inbox` shows if everything in it was read before.
+fn all_read(lines: &[String]) -> Vec<String> {
+    [&[NO_UNREAD.to_owned(), ALREADY_READ.to_owned()], lines].concat()
 }
 
 #[test]
@@ -199,8 +208,8 @@ fn inbox_envelope_replay_is_rejected_across_restarts_and_a_crash() {
     // Run 1: accepted once, and refused when the same stored DM is read again.
     daemon.receive(SENDER, &genuine("env-1", "hello once"));
     let mut fae = Robot::start(&with_init(&args));
-    assert_eq!(fae.replies("/inbox"), [accepted("env-1", "hello once")]);
-    assert_eq!(fae.replies("/inbox"), [replayed()]);
+    assert_eq!(fae.lines("/inbox"), [accepted("env-1", "hello once")]);
+    assert_eq!(fae.lines("/inbox"), all_read(&[replayed()]));
     fae.stop();
 
     // Run 2: a new process still refuses it, whoever delivers it again, and accepts a
@@ -209,15 +218,20 @@ fn inbox_envelope_replay_is_rejected_across_restarts_and_a_crash() {
     daemon.receive(SENDER, &genuine("env-2", "hello twice"));
     let mut fae = Robot::start(&args);
     assert_eq!(
-        fae.replies("/inbox"),
-        [replayed(), replayed(), accepted("env-2", "hello twice")]
+        fae.lines("/inbox"),
+        [
+            accepted("env-2", "hello twice"),
+            replayed(),
+            ALREADY_READ.to_owned(),
+            replayed()
+        ]
     );
     fae.kill();
 
     // Run 3: the crash lost nothing.
     let mut fae = Robot::start(&args);
     for _ in 0..3 {
-        assert_eq!(fae.replies("/inbox"), [replayed(), replayed(), replayed()]);
+        assert_eq!(fae.lines("/inbox"), all_read(&vec![replayed(); 3]));
     }
 
     // The second delivery of env-1 is the only real replay. Reading it, or anything else,
@@ -229,7 +243,7 @@ fn inbox_envelope_replay_is_rejected_across_restarts_and_a_crash() {
 
     // An `x0xd` that gives no ids: still refused, and every rejection is audited.
     daemon.leave_out_ids();
-    assert_eq!(fae.replies("/inbox"), [replayed(), replayed(), replayed()]);
+    assert_eq!(fae.lines("/inbox"), vec![replayed(); 3]);
     assert_eq!(audit().matches("replayed_envelope").count(), 4);
     fae.stop();
 }
@@ -237,12 +251,13 @@ fn inbox_envelope_replay_is_rejected_across_restarts_and_a_crash() {
 #[test]
 fn an_envelope_whose_display_was_interrupted_is_shown_again() {
     use std::process::{Command, Stdio};
-    const COUNT: usize = 8;
+    const COUNT: usize = 3;
     let dir = TempDir::new("interrupted");
     let daemon = FakeDaemon::start();
     let args = with_pinned_sender(&dir, &args(&dir, &daemon.addr));
-    // More than a pipe holds, so fae cannot finish writing while nobody reads.
-    let body = |i: usize| format!("body {i} ").repeat(2_500);
+    // More than a pipe holds, so fae cannot finish writing while nobody reads. Within what one
+    // `/inbox` shows, that takes characters that the protocol has to escape.
+    let body = |i: usize| format!("body {i} \\ ").repeat(2_100);
     for i in 0..COUNT {
         daemon.receive(SENDER, &genuine(&format!("env-{i}"), &body(i)));
     }
@@ -276,17 +291,18 @@ fn an_envelope_whose_display_was_interrupted_is_shown_again() {
     // Nothing was lost, and nothing counts as read.
     let mut fae = Robot::start(&args);
     let brief = fae.command("/brief");
-    assert!(brief.contains("8 unread signed envelope(s)"), "{brief}");
+    assert!(brief.contains("3 unread signed envelope(s)"), "{brief}");
     let shown: String = fae
-        .replies("/inbox")
+        .lines("/inbox")
         .iter()
-        .map(|r| r.split_once("]: ").expect("label").1.to_owned())
+        .map(|line| line.split_once("]: ").expect("label").1.to_owned())
         .collect();
-    assert_eq!(shown, (0..COUNT).map(body).collect::<String>());
+    let bodies: String = (0..COUNT).rev().map(body).collect();
+    assert_eq!(shown, bodies.replace('\\', "\\\\"));
     // Killed right after `Ready`: by then it is recorded.
     fae.kill();
     let mut fae = Robot::start(&args);
-    assert_eq!(fae.replies("/inbox"), vec![replayed(); COUNT]);
+    assert_eq!(fae.lines("/inbox"), all_read(&vec![replayed(); COUNT]));
     assert_eq!(fae.command("/brief"), "Nothing needs your attention.");
     fae.stop();
     // Two records for one id are the trace of the interruption, not of a replay.
@@ -312,7 +328,7 @@ fn brief_lists_only_what_inbox_has_not_shown() {
     for _ in 0..2 {
         assert_eq!(fae.command("/brief"), brief);
     }
-    let inbox = fae.replies("/inbox");
+    let inbox = fae.lines("/inbox");
     assert_eq!(inbox.len(), 3);
     assert_eq!(fae.command("/brief"), NOTHING);
     fae.stop();
@@ -322,9 +338,11 @@ fn brief_lists_only_what_inbox_has_not_shown() {
     assert_eq!(fae.command("/brief"), NOTHING);
     daemon.receive(SENDER, b"second");
     assert_eq!(fae.command("/brief"), format!("Brief:\n{}", line("second")));
-    // `/inbox` still lists everything, rejections included, without auditing them again.
-    let again = fae.replies("/inbox");
-    assert_eq!((again.len(), &again[2]), (4, &inbox[2]));
+    // `/inbox` lists what was read after it, rejections included, without auditing them again.
+    let again = fae.lines("/inbox");
+    assert_eq!(again[0], format!("[untrusted peer {SENDER}]: second"));
+    assert_eq!(again[1], ALREADY_READ);
+    assert_eq!(again[2..], [inbox[0].clone(), replayed(), inbox[2].clone()]);
     assert_eq!(fae.command("/brief"), NOTHING);
     let audit = std::fs::read_to_string(dir.path("robot.audit.jsonl")).expect("audit");
     assert_eq!(audit.matches("invalid_json").count(), 1);
@@ -375,9 +393,9 @@ fn inbox_never_shows_a_rejected_envelope() {
     daemon.receive(SENDER, &genuine("env-1", "the real one"));
 
     let mut fae = Robot::start(&with_init(&args));
-    let replies = fae.replies("/inbox");
-    let rejected = |who, why| format!("[envelope from {who} rejected: {why}");
-    for (reply, expected) in replies.iter().zip([
+    let lines = fae.lines("/inbox");
+    let rejected = |who, why| format!("[untrusted peer {who}, envelope rejected: {why}");
+    for (line, expected) in lines.iter().rev().zip([
         rejected(SENDER, "invalid Ed25519 signature]"),
         rejected(SENDER, "invalid Ed25519 signature]"),
         rejected(stranger, "envelope sender does not match transport sender]"),
@@ -386,22 +404,23 @@ fn inbox_never_shows_a_rejected_envelope() {
         format!("[untrusted peer {SENDER}]: just a plain message"),
         accepted("env-1", "the real one"),
     ]) {
-        assert!(reply.starts_with(&expected), "{reply}");
+        assert!(line.starts_with(&expected), "{line}");
     }
-    assert_eq!(replies.len(), 7);
-    assert!(!replies.concat().contains("SECRETBOD"));
+    assert_eq!(lines.len(), 7);
+    assert!(!lines.concat().contains("SECRETBOD"));
     fae.stop();
 
     // Without pinned keys, plain DMs still work and every envelope is refused.
+    daemon.leave_out_ids();
     let mut fae = Robot::start(&plain_args);
-    let replies = fae.replies("/inbox");
-    assert_eq!(replies.len(), 7);
-    let unpinned = replies
+    let lines = fae.lines("/inbox");
+    assert_eq!(lines.len(), 7);
+    let unpinned = lines
         .iter()
         .filter(|r| r.contains("no pinned verification key"));
     assert_eq!(unpinned.count(), 4);
-    assert!(replies.iter().any(|r| r.ends_with("just a plain message")));
-    assert!(!replies.concat().contains("the real one"));
+    assert!(lines.iter().any(|r| r.ends_with("just a plain message")));
+    assert!(!lines.concat().contains("the real one"));
     fae.stop();
 }
 
@@ -420,23 +439,23 @@ fn a_long_envelope_is_shown_in_full() {
     let mut fae = Robot::start(&with_init(&args));
 
     let replies = fae.replies("/inbox");
-    let (envelope, plain): (Vec<_>, Vec<_>) = replies
-        .iter()
-        .partition(|r| r.contains("signed envelope env-long"));
-    assert!(plain.len() > 1);
-    let lines: Vec<&str> = plain.iter().flat_map(|r| r.lines()).collect();
+    assert!(replies.len() > 3);
+    assert!(replies.iter().all(|r| r.len() <= 4096));
+    let lines = replies.iter().flat_map(|r| r.lines());
+    let (envelope, plain): (Vec<&str>, Vec<&str>) =
+        lines.partition(|line| line.contains("signed envelope env-long"));
     let all: Vec<String> = (0..30)
+        .rev()
         .map(|i| format!("[untrusted peer {SENDER}]: {}", chatter(i)))
         .collect();
-    assert_eq!(lines, all, "every plain DM, in order and unbroken");
+    assert_eq!(plain, all, "every plain DM, newest first and unbroken");
     let shown: String = envelope
         .iter()
-        .map(|r| {
-            assert!(r.len() <= 4096);
-            assert!(r.starts_with(&format!(
+        .map(|line| {
+            assert!(line.starts_with(&format!(
                 "[untrusted peer {SENDER}, signed envelope env-long, "
             )));
-            r.split_once("]: ").expect("label").1
+            line.split_once("]: ").expect("label").1
         })
         .collect();
     assert_eq!(shown, body);

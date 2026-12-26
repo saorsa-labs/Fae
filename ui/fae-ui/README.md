@@ -27,7 +27,14 @@ scripts/bundle.sh
 open "build/Fae.app"
 ```
 
-This builds a menu bar app without a Dock icon, with `fae-ui` and a release build of `fae` inside, checks what both link to, and signs it ad hoc. That is enough for this Mac, but not for others: it is not notarized. Nothing is installed; copy the app to `~/Applications` if you want to keep it. It is separate from the older `Fae.app`, which has the same name: if you have that one, do not copy this over it.
+This builds a menu bar app without a Dock icon, with `fae-ui` and a release build of `fae` inside, checks what both link to, and signs it ad hoc. That is enough for this Mac, but not for others: it is not notarized. Nothing is installed; run it from `build/`.
+
+**If you have the older `Fae.app`, leave this one in `build/`.** The two are different programs with the same file name and the same bundle identifier, `com.saorsalabs.fae`:
+
+- macOS takes them for one app. `open -b com.saorsalabs.fae`, a login item or a link may start either, and they share one preferences domain and whatever permissions macOS keeps by identifier.
+- They share no data. This one uses `~/Library/Application Support/saorsa-fae`, and the older one `~/Library/Application Support/fae`.
+- To install this one, first quit the older app and move it out of `~/Applications` and `/Applications`.
+- Never `cp -R` onto a `.app` that is already there, this one's earlier version included. That puts the new app inside the old one, or mixes the files of both, which breaks the signature. Move the old one away first.
 
 ## Run
 
@@ -110,7 +117,7 @@ Quit, Cmd+Q, Ctrl+C, `SIGTERM` and `SIGHUP` ask `fae` to stop, wait 2 s, then ki
 - **4,096 bytes per message**, a limit of `fae-io-v1`.
 - **Approvals expire.** `fae` drops them after 120 s. From 115 s on, `fae-ui` declines one instead of opening or approving it. No timer runs for this, so the Glyph keeps asking until you look.
 - **Quitting right after approving hides the outcome.** It is in the audit log, if there is one, and `fae` reports an unknown one the next time it starts.
-- **One `fae-ui` per user**, whatever `TMPDIR` says. Its lock is `~/Library/Application Support/saorsa-fae.lock`, beside Fae's folder and not in it, because only `fae` creates and checks that folder.
+- **One `fae-ui` per home folder**, whatever `TMPDIR` says. Its lock is `~/Library/Application Support/saorsa-fae.lock`, beside Fae's folder and not in it, because only `fae` creates and checks that folder.
 - **One `fae` per folder.** While a terminal `fae` uses Fae's folder, the Bar says that Fae is already running. Nothing guards an audit file that you name with `--audit`; do not share it.
 - **Ctrl+Opt are also VoiceOver's own keys.** If it takes the shortcut, use the Glyph.
 - **Blood is pinned to 0.0.22.** The shim changes the behaviour of classes inside Blood's `ui` package. If one is missing, the Bar says so and `fae-ui` prints `not available: …` when it starts. Run the self-check after any upgrade.
@@ -138,7 +145,7 @@ If a focus check fails, look at its `front_lost` lines. `"to_fae_ui":true` is a 
 | `life-*` | `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGKILL` and the quit event that a logout sends all end `fae-ui` and leave no `fae` behind |
 | `closed-stdio` | Started without standard streams, `fae-ui` still reaches `fae` |
 | `per-user-lock` | A second copy with another `TMPDIR` does not start |
-| `roundtrip` | Real `fae`: startup notices, `/status`, approve, decline, not now, the size limit, Cmd+H and Cmd+Q |
+| `roundtrip` | Real `fae`: startup notices, `/status`, a send by name whose approval shows that name beside the whole agent id, approve, decline, not now, the size limit, Cmd+H and Cmd+Q |
 | `dwell` | Early, repeated and doubled Return cannot approve |
 | `a11y`, `a11y-voiceover` | Focus, labels, parents, the disabled Approve, its one announcement, and which app is in front |
 | `faults` | A stand-in `fae` sends many replies and a forged approval, dies, stops, and stops listening |
