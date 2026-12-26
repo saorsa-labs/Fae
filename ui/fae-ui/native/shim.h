@@ -34,6 +34,16 @@ uint32_t fae_ui_panel_install(uint64_t host);
 // Off while the panel is hidden, on from the message that reveals it.
 void     fae_ui_sync_presents(uint32_t on);
 
+// ---- Appearance ----
+// Follows macOS between light and dark, without polling: each change posts hotkey event `event_id`.
+// 0 if it cannot, and then it stays light.
+uint32_t fae_ui_appearance_install(uint64_t host, uint32_t event_id);
+// 1 if macOS is dark, as last heard.
+uint32_t fae_ui_appearance_dark(void);
+// Takes note of what macOS now is. 1 if that is a change.
+uint32_t fae_ui_appearance_flips(uint32_t dark);
+void     fae_ui_appearance_remove(void);
+
 // ---- Glyph ----
 // Left click posts hotkey event `click_id`; the menu posts `open_id` and `quit_id`.
 uint32_t fae_ui_glyph_install(uint64_t host, uint32_t click_id, uint32_t open_id, uint32_t quit_id);

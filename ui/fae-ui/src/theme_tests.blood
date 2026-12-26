@@ -1,0 +1,78 @@
+/// The palettes against the scheme, and the light and dark logic that needs no window.
+namespace fae_ui.theme_tests
+
+const THEMES: [ui.tokens.Theme; 2] = [.Light, .Dark]
+
+test "every token has the scheme's value in light and in dark" {
+    assert fae_ui.palette(.Light) == fae_ui.Palette {
+        bg: 0xF7F4EE
+        surface: 0xFCFBF8
+        surface_hover: 0xEEF3F2
+        ink: 0x213034
+        muted: 0x415358
+        heather: 0x8C4E51
+        line_ui: 0x68787A
+        btn_bg: 0x245B5E
+        btn_bg_hover: 0x1B474A
+        btn_ink: 0xF9F7F3
+        focus_ring: 0x8C4E51
+    }
+    assert fae_ui.palette(.Dark) == fae_ui.Palette {
+        bg: 0x172225
+        surface: 0x233337
+        surface_hover: 0x2A3D42
+        ink: 0xF2F1EC
+        muted: 0xC4D2D3
+        heather: 0xE3B2A8
+        line_ui: 0x7D979A
+        btn_bg: 0x8CC7C5
+        btn_bg_hover: 0xA6D8D6
+        btn_ink: 0x162326
+        focus_ring: 0xE3B2A8
+    }
+}
+
+test "text is at least 4.5:1 on what it is drawn on" {
+    for theme in THEMES {
+        let p = fae_ui.palette(theme)
+        // On the panel: title, approval text and replies; hint, status and locked Approve; alerts and warnings.
+        for fg in [p.ink, p.muted, p.heather] { assert ui.tokens.contrast_ratio(fg, p.bg) >= 4.5 }
+        // In a field: what was typed, and the hint.
+        for fg in [p.ink, p.muted] { assert ui.tokens.contrast_ratio(fg, p.surface) >= 4.5 }
+        // Not now and Decline, at rest and hovered.
+        for fg in [p.ink, p.heather] {
+            for bg in [p.surface, p.surface_hover] { assert ui.tokens.contrast_ratio(fg, bg) >= 4.5 }
+        }
+        for bg in [p.btn_bg, p.btn_bg_hover] { assert ui.tokens.contrast_ratio(p.btn_ink, bg) >= 4.5 }
+    }
+}
+
+test "borders are at least 3:1 against both sides, and so is live Approve against the panel" {
+    for theme in THEMES {
+        let p = fae_ui.palette(theme)
+        for border in [p.line_ui, p.heather, p.focus_ring] {
+            for side in [p.bg, p.surface, p.surface_hover] { assert ui.tokens.contrast_ratio(border, side) >= 3.0 }
+        }
+        for fill in [p.btn_bg, p.btn_bg_hover] { assert ui.tokens.contrast_ratio(fill, p.bg) >= 3.0 }
+    }
+}
+
+test "light is the default, and only a known dark is dark" {
+    assert fae_ui.App {}.theme is .Light
+    assert fae_ui.theme_for(0) is .Light
+    assert fae_ui.theme_for(1) is .Dark
+    assert fae_ui.theme_for(2) is .Light
+}
+
+// `fae-ui-check appearance` covers the observer that calls this.
+test "the shim starts light, and reports a change only when there is one" {
+    provide { fae_ui.Native } {
+        assert fae_ui.Native.appearance_dark() == 0
+        assert fae_ui.Native.appearance_flips(0) == 0
+        assert fae_ui.Native.appearance_flips(1) == 1
+        assert fae_ui.Native.appearance_flips(1) == 0
+        assert fae_ui.Native.appearance_dark() == 1
+        assert fae_ui.Native.appearance_flips(0) == 1
+        assert fae_ui.Native.appearance_dark() == 0
+    }
+}

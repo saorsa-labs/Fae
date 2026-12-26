@@ -126,10 +126,26 @@ pub fn step_dwell(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.Ap
         8 => {
             run.expect("no and Return declines without waiting", a.m.decided == 1 && a.m.face is .Bar)
             type_send(mut r, "hello")
-            wait_ms(mut a, 800)
+            wait_ms(mut a, 150)
         }
         9 => {
+            run.expect("the second card dwells", a.m.arm is .Dwelling)
+            run.gen = a.m.gen
+            run.dark = a.theme is .Dark
+            Probe.set_appearance(if run.dark { 1 } else { 2 })
+            wait_ms(mut a, 100)
+        }
+        10 => {
+            run.expect("a change between light and dark does not disturb the dwell", (a.theme is .Dark) != run.dark && a.m.arm is .Dwelling && a.m.gen == run.gen)
+            wait_ms(mut a, 600)
+        }
+        11 => {
             run.expect("the second card arms", a.m.is_armed())
+            Probe.set_appearance(if run.dark { 2 } else { 1 })
+            wait_ms(mut a, 100)
+        }
+        12 => {
+            run.expect("the change back does not lock it again", (a.theme is .Dark) == run.dark && a.m.can_approve() && a.m.gen == run.gen && a.m.decided == 1)
             post_key(mut r, RETURN, false)
             // The other half of a double press must not reach anything.
             post_key(mut r, RETURN, false)
@@ -622,4 +638,46 @@ pub fn step_logout(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.A
             run.done = true
         }
     }
+}
+
+/// macOS changing between light and dark, with the panel hidden throughout. Only this process sees it.
+pub fn step_appearance(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mut run: Run) needs { ui.WindowHost, fae_ui.Native, Probe, std.sys.Stdio } {
+    let host = r.window_handle(.Panel)
+    let dark = a.theme is .Dark
+    run.expect("the panel's own appearance follows", (Probe.panel_dark(host) == 1) == dark)
+    run.expect("the panel is hidden, and the approval state is as it was", a.m.face is .Hidden && Probe.panel_visible(host) == 0 && (run.step == 0 || a.m.gen == run.gen))
+    match run.step {
+        0 => {
+            run.expect("it starts as macOS is", dark == (Probe.system_dark() == 1))
+            run.gen = a.m.gen
+            Probe.set_appearance(1)
+        }
+        1 => {
+            run.expect("light", !dark)
+            Probe.set_appearance(2)
+        }
+        2 => {
+            run.expect("dark", dark)
+            run.idle.turns = a.turns
+        }
+        3 => {
+            // What a step without any change takes. The next one compares.
+            run.turns = a.turns - run.idle.turns
+            run.idle.turns = a.turns
+            Probe.set_appearance(3)
+        }
+        4 => {
+            run.expect("another dark appearance wakes nothing", dark && a.turns - run.idle.turns == run.turns)
+            Probe.set_appearance(1)
+        }
+        5 => {
+            run.expect("light again", !dark)
+            Probe.set_appearance(0)
+        }
+        _ => {
+            run.expect("and back to what macOS is", dark == (Probe.system_dark() == 1))
+            run.done = true
+        }
+    }
+    wait_ms(mut a, 150)
 }

@@ -15,6 +15,8 @@ pub const HOTKEY_ID: u32 = 1
 pub const GLYPH_CLICK_ID: u32 = 2
 pub const OPEN_BAR_ID: u32 = 3
 pub const QUIT_ID: u32 = 4
+/// macOS changed between light and dark.
+pub const APPEARANCE_ID: u32 = 5
 
 @derive(Copy, Eq, Show)
 pub enum Face {
@@ -96,6 +98,7 @@ pub enum Msg {
     DwellDone { gen: u64 }
     /// For the loop. The model ignores them.
     Page { down: bool }
+    Appearance
     ChildReadable
     Tick
 }
@@ -396,7 +399,7 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 if m.can_approve() { m.unlocks += 1 }
             }
         }
-        .Page { .. } | .ChildReadable | .Tick => {}
+        .Page { .. } | .Appearance | .ChildReadable | .Tick => {}
     }
 }
 

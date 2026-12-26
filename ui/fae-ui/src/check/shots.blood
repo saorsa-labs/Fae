@@ -1,0 +1,194 @@
+/// Pictures of the real Bar and Stage, light and dark, and what colour their pixels are. Blood draws them
+/// without a window, so nothing shows on the screen and nothing takes the keyboard.
+namespace fae_ui.check
+
+@derive(Copy, Eq)
+priv enum Scene {
+    BarEmpty
+    BarFull
+    StageLocked
+    StageLive
+    /// Live, with the keyboard on Approve.
+    StageLiveFocused
+    /// More text than fits. The dwell is over, but the end has not been seen.
+    StageLong
+}
+
+const SCENES: [Scene; 6] = [.BarEmpty, .BarFull, .StageLocked, .StageLive, .StageLiveFocused, .StageLong]
+
+priv fn scene_name(s: Scene) -> str {
+    match s {
+        .BarEmpty => "bar-empty"
+        .BarFull => "bar-replies-alert"
+        .StageLocked => "stage-locked"
+        .StageLive => "stage-live"
+        .StageLiveFocused => "stage-live-focused"
+        .StageLong => "stage-long"
+    }
+}
+
+priv fn is_bar(s: Scene) -> bool { s is .BarEmpty || s is .BarFull }
+
+priv fn is_live(s: Scene) -> bool { s is .StageLive || s is .StageLiveFocused }
+
+priv const SHORT_TEXT: str = "Send DM to \"Ann Smith\", agent $PEER (compartment: dm): On my way, there in ten minutes."
+
+priv fn model_for(s: Scene) -> fae_ui.Model {
+    let m = fae_ui.Model { down: false }
+    match s {
+        .BarEmpty => {}
+        .BarFull => {
+            m.alerts = ["Sent DM to \"Ann Smith\"."]
+            m.replies = [
+                "health=healthy peers=3 unread=1",
+                "Ann Smith wrote: Shall we meet at the loch at ten? Bring the map, and something warm to drink.",
+            ]
+        }
+        _ => {
+            let shown = if s is .StageLong { "$SHORT_TEXT\n${"One more line of the message.\n".repeat(40)}" } else { SHORT_TEXT.clone() }
+            let sink = ui.Cmds.new<fae_ui.Msg>()
+            fae_ui.receive(mut m, .Ask { ask_id: "a", shown, shown_sha256: "s" }, mut sink)
+        }
+    }
+    m
+}
+
+priv fn turn_once(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App) needs { ui.WindowHost } {
+    let edit: fae_ui.Edit = .Typed { inserted: 0 }
+    r.invalidate(.Panel)
+    r.wake_now()
+    let _ = r.next(
+        mut a,
+        fae_ui.shell,
+        { _id, a, mut v => fae_ui.draw_panel(a.m, fae_ui.palette(a.theme), mut edit, mut v) },
+        { mut a, move msg, mut cmds => fae_ui.update(mut a.m, move msg, mut cmds) },
+    )
+}
+
+/// Applies `msg` and draws. `focus` then moves the keyboard to that element.
+priv fn tell(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, move msg: fae_ui.Msg, focus: Option<ui.Id> = .None) needs { ui.WindowHost } {
+    let _ = r.send(mut a, .Panel, move msg) { mut a, move msg, mut cmds =>
+        fae_ui.update(mut a.m, move msg, mut cmds)
+        if focus is .Some(id) { cmds.focus(id) }
+    }
+    turn_once(mut r, mut a)
+}
+
+priv fn approve_id() -> ui.Id { ui.key("stage").child("choices").child("approve") }
+
+/// Where `id` was drawn, in points.
+priv fn rect_of(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = r.find_slot(.Panel) else { return ui.Rect.zero() }
+    let leased = r.take_slot(ix)
+    let .Some(slot) = move leased else { return ui.Rect.zero() }
+    defer r.restore_slot(ix, move slot)
+    slot.session.scene.rect_of(id).unwrap_or(ui.Rect.zero())
+}
+
+/// The last frame, as Blood hands it out: BGRA, without padding.
+priv struct Frame {
+    w: u64 = 0
+    h: u64 = 0
+    /// Pixels to a point.
+    scale: f32 = 1.0
+    bgra: Vec<u8> = []
+}
+
+priv fn Frame.at(f: Frame, x: f32, y: f32) -> u32 {
+    let i = ((y * f.scale).to_u64() * f.w + (x * f.scale).to_u64()) * 4
+    if i + 3 >= f.bgra.len() { return 0 }
+    f.bgra[i + 2].to_u32() << 16 | f.bgra[i + 1].to_u32() << 8 | f.bgra[i].to_u32()
+}
+
+priv fn grab(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, path: str) -> Frame needs { ui.WindowHost } {
+    let f = Frame {}
+    let _ = r.with_window(.Panel) { mut sh =>
+        let size = sh.pixel_size()
+        f.w = size.w.to_u64()
+        f.h = size.h.to_u64()
+        f.scale = size.w.to_f32() / fae_ui.BAR_W
+        f.bgra = std.Vec.zeroed_u8(f.w * f.h * 4)
+        if sh.read_pixels(mut f.bgra) == 0 || !sh.screenshot(path) { f.w = 0 }
+    }
+    f
+}
+
+priv fn hex(rgb: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let text = "#"
+    for i in 0..6 {
+        let d = (rgb >> (20 - 4 * i.to_u32()) & 15).to_u64()
+        text = "$text${digits[d..d + 1]}"
+    }
+    text
+}
+
+priv fn expect_pixel(mut failures: u64, shot: str, what: str, got: u32, want: u32) needs { std.sys.Stdio } {
+    if got != want { failures += 1 }
+    let l = fae_ui.LogLine.new("pixel")
+    l.text("shot", shot)
+    l.text("what", what)
+    l.text("got", hex(got))
+    l.text("want", hex(want))
+    l.flag("ok", got == want)
+    report(move l)
+}
+
+priv fn shoot(s: Scene, theme: ui.tokens.Theme, dir: str, mut failures: u64) needs { ui.WindowHost, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<fae_ui.Win, fae_ui.Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    let a = fae_ui.App { m: model_for(s), theme }
+    turn_once(mut r, mut a)
+    tell(mut r, mut a, .GlyphClick)
+    // Only now has the field been drawn, so only now can it take the keyboard.
+    tell(mut r, mut a, .Focus { on: true }, .Some(if is_bar(s) { fae_ui.bar_field_id() } else { fae_ui.stage_field_id() }))
+    if !is_bar(s) && !(s is .StageLocked) {
+        let (gen, rev) = (a.m.gen, a.m.shown_rev)
+        if is_live(s) { tell(mut r, mut a, .StageEnd { rev }) }
+        tell(mut r, mut a, .StageShown { gen })
+        tell(mut r, mut a, .DwellDone { gen })
+    }
+    // The model ignores this message. It only carries the focus.
+    if s is .StageLiveFocused { tell(mut r, mut a, .Appearance, .Some(approve_id())) }
+
+    let name = "${scene_name(s)}-${if theme is .Dark { "dark" } else { "light" }}"
+    let f = grab(mut r, "$dir/$name.png")
+    if f.w == 0 || a.m.can_approve() != is_live(s) {
+        failures += 1
+        std.sys.Stdio.eprintln("fae-ui-check: no picture of $name, or of something else")
+        return
+    }
+    let p = fae_ui.palette(theme)
+    let (w, h) = (fae_ui.BAR_W, fae_ui.panel_h(a.m))
+    expect_pixel(mut failures, name, "panel, top left", f.at(5.0, 5.0), p.bg)
+    expect_pixel(mut failures, name, "panel, bottom right", f.at(w - 5.0, h - 5.0), p.bg)
+    if is_bar(s) {
+        let field = rect_of(mut r, fae_ui.bar_field_id())
+        expect_pixel(mut failures, name, "field", f.at(field.x + 5.0, field.y + field.h / 2.0), p.surface)
+        return
+    }
+    let text = rect_of(mut r, fae_ui.stage_scroll_id(a.m))
+    expect_pixel(mut failures, name, "behind the approval text", f.at(text.x + text.w - 2.0, text.y + 2.0), p.bg)
+    let button = rect_of(mut r, approve_id())
+    let fill = match s {
+        .StageLive => p.btn_bg
+        .StageLiveFocused => p.btn_bg_hover
+        _ => p.bg
+    }
+    expect_pixel(mut failures, name, "Approve", f.at(button.x + 6.0, button.y + button.h / 2.0), fill)
+}
+
+/// Writes a PNG of every scene in light and in dark to `dir`, which has to exist. Returns the exit status.
+pub fn take_shots(dir: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let failures: u64 = 0
+    for s in SCENES {
+        for theme in [ui.tokens.Theme.Light, ui.tokens.Theme.Dark] { shoot(s, theme, dir, mut failures) }
+    }
+    let l = fae_ui.LogLine.new("done")
+    l.text("check", "shots")
+    l.num("failures", failures)
+    report(move l)
+    if failures == 0 { 0 } else { 1 }
+}

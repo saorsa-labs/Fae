@@ -141,6 +141,63 @@ uint32_t fae_ui_panel_install(uint64_t host) {
 
 void fae_ui_sync_presents(uint32_t on) { g_sync_presents = on != 0; }
 
+// ---- Appearance --------------------------------------------------------------------------------
+
+// Watches the app and not the panel: pkg/ui gives its window a fixed appearance.
+@interface FaeAppearance : NSObject
+@property(nonatomic) uint64_t host;
+@property(nonatomic) uint32_t eventId;
+@end
+
+static FaeAppearance *g_appearance;
+static char g_appearance_context;
+static bool g_dark;
+
+static bool app_is_dark(void) {
+    // High contrast has names of its own; this maps them to the plain ones.
+    NSAppearanceName name = [NSApp.effectiveAppearance
+        bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [name isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+uint32_t fae_ui_appearance_dark(void) { return g_dark; }
+
+uint32_t fae_ui_appearance_flips(uint32_t dark) {
+    bool was = g_dark;
+    g_dark = dark != 0;
+    return g_dark != was;
+}
+
+@implementation FaeAppearance
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context != &g_appearance_context) {
+        [super observeValueForKeyPath:path ofObject:object change:change context:context];
+        return;
+    }
+    // Also reported when only the contrast changes.
+    if (fae_ui_appearance_flips(app_is_dark())) post_hotkey(self.host, self.eventId);
+}
+@end
+
+uint32_t fae_ui_appearance_install(uint64_t host, uint32_t event_id) {
+    if (!NSThread.isMainThread || !NSApp || g_appearance) return 0;
+    @autoreleasepool {
+        g_appearance = [FaeAppearance new];
+        g_appearance.host = host;
+        g_appearance.eventId = event_id;
+        [NSApp addObserver:g_appearance forKeyPath:@"effectiveAppearance" options:0 context:&g_appearance_context];
+        // The caller reads this first value itself, so it needs no event.
+        g_dark = app_is_dark();
+    }
+    return 1;
+}
+
+void fae_ui_appearance_remove(void) {
+    if (!g_appearance) return;
+    [NSApp removeObserver:g_appearance forKeyPath:@"effectiveAppearance" context:&g_appearance_context];
+    g_appearance = nil;
+}
+
 // ---- Glyph -------------------------------------------------------------------------------------
 
 @interface FaeGlyph : NSObject

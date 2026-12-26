@@ -78,11 +78,15 @@ Everything after `--` goes to `fae` unchanged, with `--jsonl --confirm-notes` ad
 
 The panel takes the keyboard without making `fae-ui` the active app. If VoiceOver is running, it does become active, so that VoiceOver follows, and hands back to the app you were in.
 
+### Light and dark
+
+The panel uses the Loch & Sandstone colours. It is light unless macOS is dark, and changes with macOS while it runs, also with an approval open, which stays exactly as it was. There is no setting for it. The Glyph takes its colour from the menu bar.
+
 ### Approving
 
 The Stage shows exactly the text that `fae` hashed. If the text and its digest do not match, `fae-ui` declines without showing it and tells you.
 
-- **Approve** is locked until the Stage has been on screen with the keyboard for 400 ms, and until you have scrolled to the end of a text that does not fit. Losing the keyboard or a change of text locks it again, and a held-down key never counts. Then click it or press Return.
+- **Approve** is locked until the Stage has been on screen with the keyboard for 400 ms, and until you have scrolled to the end of a text that does not fit. It is an outline while locked and filled once it is not. Losing the keyboard or a change of text locks it again, and a held-down key never counts. Then click it or press Return.
 - **Decline** works at any time, as does typing `no` and Return.
 - **Not now**, or Esc, tells `fae` nothing. The Glyph keeps asking.
 
@@ -121,6 +125,7 @@ Quit, Cmd+Q, Ctrl+C, `SIGTERM` and `SIGHUP` ask `fae` to stop, wait 2 s, then ki
 - **One `fae` per folder.** While a terminal `fae` uses Fae's folder, the Bar says that Fae is already running. Nothing guards an audit file that you name with `--audit`; do not share it.
 - **Ctrl+Opt are also VoiceOver's own keys.** If it takes the shortcut, use the Glyph.
 - **Blood is pinned to 0.0.22.** The shim changes the behaviour of classes inside Blood's `ui` package. If one is missing, the Bar says so and `fae-ui` prints `not available: …` when it starts. Run the self-check after any upgrade.
+- **The keyboard focus is faint on an unlocked Approve and on Decline.** Only the fill changes, and only a little. Return in the field approves too, and `no` declines.
 - **CI does not cover this directory.** It runs on Linux.
 
 ## Verify
@@ -143,10 +148,12 @@ If a focus check fails, look at its `front_lost` lines. `"to_fae_ui":true` is a 
 | `lock-dir-*` | An empty or relative `FAE_UI_LOCK_DIR` is refused with status 2 |
 | `first-run-lock`, `first-run` | The lock is beside Fae's folder. Without arguments, `fae-ui` still sets that folder up |
 | `life-*` | `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGKILL` and the quit event that a logout sends all end `fae-ui` and leave no `fae` behind |
+| `appearance` | `fae-ui` starts as macOS is, light or dark, and follows a change with the panel hidden. Only the check itself sees that change, not your Mac |
+| `shots` | The colours of the panel, a field and Approve in pictures of the Bar and the Stage, light and dark. They are drawn without a window, and kept in `shots` beside the logs |
 | `closed-stdio` | Started without standard streams, `fae-ui` still reaches `fae` |
 | `per-user-lock` | A second copy with another `TMPDIR` does not start |
 | `roundtrip` | Real `fae`: startup notices, `/status`, a send by name whose approval shows that name beside the whole agent id, approve, decline, not now, the size limit, Cmd+H and Cmd+Q |
-| `dwell` | Early, repeated and doubled Return cannot approve |
+| `dwell` | Early, repeated and doubled Return cannot approve, and a change between light and dark neither restarts nor ends the wait |
 | `a11y`, `a11y-voiceover` | Focus, labels, parents, the disabled Approve, its one announcement, and which app is in front |
 | `faults` | A stand-in `fae` sends many replies and a forged approval, dies, stops, and stops listening |
 | `notes` | Real `fae`: a note is shown first and saved only if approved, and a pasted command is not run |
@@ -166,7 +173,7 @@ By hand, because no script can judge them:
 
 - `src/model.blood`: the state machine and the approval guard. No window, clock or process.
 - `src/wire.blood`: the client half of `fae-io-v1`.
-- `src/view.blood`: Bar and Stage.
+- `src/view.blood`: Bar and Stage. `src/theme.blood`: their colours, light and dark.
 - `src/app.blood`: the event loop. `src/child.blood`: the `fae` process.
-- `native/shim.m`: the Glyph, quitting, `fae`'s pipes, accessibility and VoiceOver.
+- `native/shim.m`: the Glyph, light and dark, quitting, `fae`'s pipes, accessibility and VoiceOver.
 - `src/check/`, `native/probe.m`: the self-check. The linker leaves both out of `fae-ui`.

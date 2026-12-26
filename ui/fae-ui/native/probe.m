@@ -177,6 +177,22 @@ uint32_t fae_ui_probe_take_hotkey(void) {
                                kEventHotKeyExclusive, &ref) == noErr;
 }
 
+void fae_ui_probe_set_appearance(uint32_t which) {
+    NSAppearanceName names[] = {nil, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark};
+    NSAppearanceName name = which < sizeof names / sizeof *names ? names[which] : nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        NSApp.appearance = name ? [NSAppearance appearanceNamed:name] : nil;
+    });
+}
+
+uint32_t fae_ui_probe_system_dark(void) {
+    return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
+}
+
+uint32_t fae_ui_probe_panel_dark(uint64_t host) {
+    return [panel_of(host).appearance.name isEqualToString:NSAppearanceNameDarkAqua];
+}
+
 void fae_ui_probe_terminate(void) { [NSApp terminate:nil]; }
 
 void fae_ui_probe_command_key(uint64_t host, uint8_t key) {

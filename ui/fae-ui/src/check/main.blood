@@ -3,8 +3,9 @@
 namespace fae_ui.check
 
 const USAGE: str = """
-usage: fae-ui-check roundtrip|dwell|a11y|focus|idle|faults|sending|notes|long|startup|logout --fae PATH
+usage: fae-ui-check roundtrip|dwell|a11y|focus|idle|faults|sending|notes|long|startup|logout|appearance --fae PATH
                     [--audit PATH] [--peers PATH] [--new-vault PATH] [--voiceover-mode] [--gap-ms N] [--samples N] [--idle-ms N]
+       fae-ui-check shots EXISTING_FOLDER
 """
 
 priv fn number(s: str) -> Option<u64> {
@@ -36,6 +37,7 @@ priv fn turn(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mu
             .Long => step_long(mut r, mut a, mut run)
             .Startup => step_startup(mut r, mut a, mut run)
             .Logout => step_logout(mut r, mut a, mut run)
+            .Appearance => step_appearance(mut r, mut a, mut run)
         }
         run.step += 1
         // The step may have set a new deadline, which only the next `shell` pass declares.
@@ -49,6 +51,9 @@ priv fn turn(mut r: ui.app.Runner<fae_ui.Win, fae_ui.Msg>, mut a: fae_ui.App, mu
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "shots" {
+        return provide { ui.WindowHost, ui.MacUnsafeHost } { take_shots(args[1]) }
+    }
     let script = if args.is_empty() { Option<Script>.None } else { script_named(args[0]) }
     let .Some(script) = script else {
         std.sys.Stdio.eprintln(USAGE)

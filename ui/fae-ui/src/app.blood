@@ -16,6 +16,8 @@ pub const MS_NS: u64 = 1_000_000
 /// Everything one `Runner` turn reads or changes.
 pub struct App {
     m: Model = Model {}
+    /// What macOS shows, as last heard. Not part of `m`: no change of it may touch an approval.
+    theme: ui.tokens.Theme = .Light
     /// The command line that starts `fae`.
     argv: Vec<str> = []
     /// `fae`'s stdout and stderr, or -1.
@@ -35,7 +37,7 @@ pub struct App {
     ticked: bool = false
 }
 
-priv fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
+pub fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
     sh.window_with(.Panel, if a.m.face is .Stage { "Fae approval" } else { "Fae" }, ui.app.WindowSpec {
         kind: .FloatingPanel {
             size: ui.app.Size.new(BAR_W, panel_h(a.m))
@@ -43,6 +45,8 @@ priv fn shell(a: App, mut sh: ui.app.Shell<Win, Msg>) {
             close: .Hide
             visible: !(a.m.face is .Hidden)
         }
+        // Blood's default is dark. This sets the window's own appearance and what lies behind the drawing.
+        theme: a.theme
     })
     // Cmd+W would otherwise hide the panel without telling the model.
     sh.on_close(.Dismiss)
@@ -97,6 +101,7 @@ priv fn drain_child(mut a: App, mut cmds: ui.Cmds<Msg>) needs { Native } {
 priv fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Native } {
     a.m.now_ms = Native.now_ns() / MS_NS
     if msg is .Page { down } { a.pages += if down { 1 } else { -1 } }
+    if msg is .Appearance { a.theme = theme_for(Native.appearance_dark()) }
     if msg is .ChildReadable { drain_child(mut a, mut cmds) }
     if msg is .Tick {
         a.tick_due_ns = 0
@@ -219,6 +224,7 @@ priv fn install(mut r: ui.app.Runner<Win, Msg>, voiceover: bool) -> Vec<str> nee
     if Native.panel_install(host) != 1 { failed.push("panel layer") }
     if Native.ax_dialog_label(std.bytes.of_str(STAGE_LABEL).view_of()) != 1 { failed.push("dialog label") }
     if Native.ax_fix_parents() != 1 { failed.push("accessibility parents") }
+    if Native.appearance_install(host, APPEARANCE_ID) != 1 { failed.push("dark mode") }
     if Native.glyph_install(host, GLYPH_CLICK_ID, OPEN_BAR_ID, QUIT_ID) != 1 { failed.push("menu bar item") }
     if !accessory { failed.push("accessory policy") }
     if !hotkey { failed.push(HOTKEY.clone()) }
@@ -250,7 +256,7 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
         if !r.next(
             mut a,
             shell,
-            { _id, a, mut v => { draws += 1; draw_panel(a.m, mut edit, mut v) } },
+            { _id, a, mut v => { draws += 1; draw_panel(a.m, palette(a.theme), mut edit, mut v) } },
             { mut a, move msg, mut cmds => on(mut a, move msg, mut cmds) },
         ) { break }
         a.turns += 1
@@ -263,6 +269,8 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
             }
             Native.startup_ok()
             let failed = install(mut r, cfg.voiceover)
+            // Before the panel is first shown.
+            a.theme = theme_for(Native.appearance_dark())
             if !failed.is_empty() { std.sys.Stdio.eprintln("fae-ui: not available: ${std.text.join(failed, ", ")}") }
             Native.sync_presents(0)
             a.m.missing = move failed
@@ -326,6 +334,7 @@ pub fn run_panel(cfg: Config, each_turn: (mut ui.app.Runner<Win, Msg>, mut App) 
         if each_turn(mut r, mut a) is .Some(code) { exit = code; break }
     }
     Native.vo_remove()
+    Native.appearance_remove()
     Native.glyph_remove()
     r.close()
     // Last, with nothing left on screen: this can take a while if a message is being sent.
