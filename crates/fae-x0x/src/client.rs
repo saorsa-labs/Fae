@@ -417,12 +417,10 @@ fn read_sse_line<R: BufRead + ?Sized>(reader: &mut R, deadline: Instant) -> SseL
     } else if raw.is_empty() {
         SseLine::End(DrainEnd::Closed)
     } else {
-        String::from_utf8(raw).map_or_else(
-            |_| {
-                SseLine::End(DrainEnd::Failed(X0xError::MalformedHttp(
-                    "non-utf8 SSE line",
-                )))
-            },
+        String::from_utf8(raw).map_or(
+            SseLine::End(DrainEnd::Failed(X0xError::MalformedHttp(
+                "non-utf8 SSE line",
+            ))),
             SseLine::Text,
         )
     }
