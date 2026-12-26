@@ -14,6 +14,7 @@ pub enum Script {
     Long
     Startup
     Logout
+    Appearance
 }
 
 pub fn script_named(name: str) -> Option<Script> {
@@ -29,6 +30,7 @@ pub fn script_named(name: str) -> Option<Script> {
         "long" => .Some(.Long)
         "startup" => .Some(.Startup)
         "logout" => .Some(.Logout)
+        "appearance" => .Some(.Appearance)
         _ => .None
     }
 }
@@ -57,6 +59,12 @@ pub struct Run {
     /// Where a text was before it was scrolled.
     top: i64 = 0
     idle: IdleBase
+    /// The model's `gen`, to compare with a later one.
+    gen: u64 = 0
+    /// Turns that a step without any change took.
+    turns: u64 = 0
+    /// The UI was dark before this check changed it.
+    dark: bool = false
     /// Frames drawn before this turn.
     draws: u64 = 0
 }

@@ -168,6 +168,9 @@ lifecycle quit-event 0 quit_event &
 closed_stdio &
 { one_per_user; first_run; } &
 wait
+run appearance 0 20 build/fae-ui-check appearance --fae "$fae"
+mkdir -p "$out/shots"
+run shots 0 30 build/fae-ui-check shots "$out/shots"
 
 finish() {
     echo

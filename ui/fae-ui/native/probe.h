@@ -37,6 +37,14 @@ uint32_t fae_ui_probe_glyph_changed(void);
 uint32_t fae_ui_probe_clipboard(const uint8_t *text, size_t n);
 // Takes Ctrl+Opt+Cmd+F first, so that fae-ui finds it in use. 1 if it was free.
 uint32_t fae_ui_probe_take_hotkey(void);
+// What NSApp shows from here on, in this process only: 0 whatever macOS does, 1 light, 2 dark, 3 another dark
+// one. Takes effect 20 ms later, once the loop is asleep: a change wakes it, and one that comes earlier would
+// not add a turn.
+void     fae_ui_probe_set_appearance(uint32_t which);
+// The setting of macOS itself, read without AppKit's appearances.
+uint32_t fae_ui_probe_system_dark(void);
+// Whether the panel itself is set to dark.
+uint32_t fae_ui_probe_panel_dark(uint64_t host);
 // What a logout does. Does not return.
 void     fae_ui_probe_terminate(void);
 // Queues Cmd and `key` (h, q or v), as the window server would.
