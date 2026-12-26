@@ -259,6 +259,8 @@ cargo +1.88 check --workspace --all-targets --all-features --locked
 cargo deny check
 ```
 
+Technologies we are watching but have not adopted are listed in [docs/WATCHLIST.md](docs/WATCHLIST.md).
+
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0`.
