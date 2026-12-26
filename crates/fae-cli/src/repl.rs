@@ -8,8 +8,8 @@
 //! - Approving needs a random code that is shown only in the prompt for that confirmation.
 //!   Text written before the prompt cannot contain it. At a terminal the code must also be
 //!   typed. Any other answer declines.
-//! - At a terminal, sending and saving both need such an approval. So a paste that Fae takes
-//!   for typed text still cannot do either.
+//! - At a terminal, sending, saving and deleting all need such an approval. So a paste that Fae
+//!   takes for typed text still cannot do any of them.
 //! - Pasted input is handled as one text, so that the masks see all of it. It is never run
 //!   as a command, and can never send or save anything. See [`run`].
 
@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fae_cli::{is_note_ask, preview, Session, COMMANDS};
+use fae_cli::{is_close_ask, is_note_ask, preview, Session, COMMANDS};
 use fae_io_v1::{
     read_bounded_line, AskId, BoundedText, Choice, Input, IoError, Output, Sha256Hex, Via,
     MAX_LINE_BYTES,
@@ -143,17 +143,28 @@ struct Pending {
 }
 
 impl Pending {
-    /// For a note, which is not final, the code alone will do.
+    /// For what is not final, the code alone will do.
     fn is_approved_by(&self, answer: &str) -> bool {
         let words: Vec<String> = answer
             .split_whitespace()
             .map(str::to_ascii_lowercase)
             .collect();
-        words == ["approve", &self.code] || (self.is_note() && words == [self.code.as_str()])
+        words == ["approve", &self.code] || (!self.is_final() && words == [self.code.as_str()])
     }
 
-    fn is_note(&self) -> bool {
-        is_note_ask(&self.ask_id)
+    fn is_final(&self) -> bool {
+        is_final_ask(&self.ask_id)
+    }
+
+    /// What the owner is asked to do.
+    fn verb(&self) -> &'static str {
+        if is_note_ask(&self.ask_id) {
+            "save"
+        } else if is_close_ask(&self.ask_id) {
+            "close"
+        } else {
+            "confirm"
+        }
     }
 
     fn decide(self, choice: Choice) -> Input {
@@ -164,6 +175,11 @@ impl Pending {
             shown_sha256: self.shown_sha256,
         }
     }
+}
+
+/// Whether approving `ask_id` cannot be undone: all but saving a note and closing a loop.
+fn is_final_ask(ask_id: &AskId) -> bool {
+    !is_note_ask(ask_id) && !is_close_ask(ask_id)
 }
 
 /// A code that text written before it was shown cannot contain.
@@ -366,8 +382,10 @@ pub fn run<T: X0xTransport, W: Write>(
         // An answer would count as pasted while a paste is open, so that has to end first.
         match (&open_paste, &pending) {
             (Some(code), _) => write!(writer, "still pasting [end {code}]> "),
-            (None, Some(ask)) if ask.is_note() => write!(writer, "save [{} / no]> ", ask.code),
-            (None, Some(ask)) => write!(writer, "confirm [approve {} / decline]> ", ask.code),
+            (None, Some(ask)) if ask.is_final() => {
+                write!(writer, "{} [approve {} / decline]> ", ask.verb(), ask.code)
+            }
+            (None, Some(ask)) => write!(writer, "{} [{} / no]> ", ask.verb(), ask.code),
             (None, None) if unsure.is_some() => write!(writer, "run it? [y]> "),
             (None, None) => write!(writer, "fae> "),
         }
@@ -479,7 +497,11 @@ pub fn run<T: X0xTransport, W: Write>(
                 session.handle_input(ask.decide(Choice::Approve))
             } else {
                 if approved || is_any(trimmed, &["approve", "yes", "y"]) {
-                    let what = if ask.is_note() { "saving" } else { "approving" };
+                    let what = match ask.verb() {
+                        "save" => "saving",
+                        "close" => "closing",
+                        _ => "approving",
+                    };
                     writeln!(
                         writer,
                         "Not approved: {what} needs the code shown in the prompt, typed and not pasted."
@@ -544,7 +566,7 @@ fn preview_command(command: &str) -> String {
 
 /// Print `outputs`, and return the confirmation among them, if any.
 ///
-/// Its id and digest say nothing to the owner of a note, who has just typed it.
+/// Its id and digest are left out if it is about something that is not final.
 fn show<W: Write>(
     outputs: Vec<Output>,
     writer: &mut W,
@@ -558,18 +580,18 @@ fn show<W: Write>(
                 shown,
                 shown_sha256,
             } => {
-                let printed = if is_note_ask(&ask_id) {
-                    writeln!(writer, "{shown}")
-                } else {
+                let printed = if is_final_ask(&ask_id) {
                     writeln!(
                         writer,
                         "CONFIRM ({ask_id}): {shown}\nsha256: {shown_sha256}"
                     )
+                } else {
+                    writeln!(writer, "{shown}")
                 };
                 ask = Some((ask_id, shown_sha256));
                 printed
             }
-            Output::Retract { ask_id } if is_note_ask(&ask_id) => Ok(()),
+            Output::Retract { ask_id } if !is_final_ask(&ask_id) => Ok(()),
             Output::Retract { ask_id } => writeln!(writer, "[retracted {ask_id}]"),
             Output::Status { .. } => Ok(()),
         }
@@ -718,11 +740,16 @@ mod tests {
                 return Ok(());
             };
             // What the owner types is not echoed here, so a line can hold several prompts.
-            let code = ["confirm [approve ", "save [", "still pasting [end "]
-                .iter()
-                .filter_map(|start| Some(prompt.rfind(start)? + start.len()))
-                .max()
-                .map_or("", |at| &prompt[at..at + 6]);
+            let code = [
+                "confirm [approve ",
+                "save [",
+                "close [",
+                "still pasting [end ",
+            ]
+            .iter()
+            .filter_map(|start| Some(prompt.rfind(start)? + start.len()))
+            .max()
+            .map_or("", |at| &prompt[at..at + 6]);
             while let Some((text, arrives)) = self.script.next() {
                 let text = text
                     .replace("{code}", code)
@@ -809,7 +836,9 @@ mod tests {
             let out = drive(&mut session, stdin, script);
             let saved = out.matches("Remembered").count();
             let lines = handle.lines();
-            assert_eq!(lines.len(), 2 * saved, "{lines:?}: {out}");
+            let remembered = |l: &&String| l.contains(r#""op":"remember""#);
+            let count = lines.iter().filter(remembered).count();
+            assert_eq!(count, 2 * saved, "{lines:?}: {out}");
             (out, saved)
         }
 
@@ -1372,6 +1401,64 @@ mod tests {
                 assert_eq!(notes.found("oolong"), before);
             }
         }
+    }
+
+    #[test]
+    fn deleting_takes_approve_and_the_code_and_loops_only_the_code() {
+        let notes = Notes::new("forget");
+        let (out, _) = notes.at(
+            TERMINAL,
+            "none",
+            vec![("/loop call Ann", Typed), ("{code}", Typed)],
+        );
+        assert!(
+            out.contains("Save this open loop? call Ann\nsave ["),
+            "{out}"
+        );
+        let (_, rest) = out.split_once("Open loop saved (id ").expect("saved");
+        let id = &rest[..32];
+        let forget = format!("/forget {id}");
+
+        for (bad, arrives) in [
+            ("{code}", Typed),
+            ("approve", Typed),
+            ("yes", Typed),
+            ("approve zzzzzz", Typed),
+            ("no", Typed),
+            ("<<approve {code}>>", Typed),
+            ("approve {code}\nmore", Typed),
+        ] {
+            let (out, _) = notes.at(TERMINAL, "none", vec![(&forget[..], Typed), (bad, arrives)]);
+            assert!(out.contains("CONFIRM (forget-"), "{out}");
+            assert!(out.contains("] call Ann\nsha256: "), "{out}");
+            assert!(out.contains("Nothing was deleted."), "{bad}: {out}");
+            assert_eq!(notes.found("Ann"), 1, "{bad}");
+        }
+        // Nor can a paste ask for it, and piped answers need the code as well.
+        let (out, _) = notes.at(TERMINAL, "none", vec![(format!("<<{forget}>>"), Typed)]);
+        assert!(!out.contains("CONFIRM"), "{out}");
+        let script = vec![(&forget[..], Typed), ("yes", Together)];
+        let (out, _) = notes.at(Stdin::Piped, "none", script);
+        assert!(out.contains("Nothing was deleted."), "{out}");
+        assert_eq!(notes.found("Ann"), 1);
+
+        // Closing is not final, so the code is enough. A closed loop can be deleted too.
+        let done = format!("/done {id}");
+        let script = vec![
+            (&done[..], Typed),
+            ("no", Typed),
+            (&done[..], Typed),
+            ("{code}", Typed),
+            (&forget[..], Typed),
+            ("approve {code}", Typed),
+        ];
+        let (out, _) = notes.at(TERMINAL, "none", script);
+        assert!(out.contains("] call Ann\nclose ["), "{out}");
+        assert!(out.contains("Not changed."), "{out}");
+        assert!(out.contains(&format!("Done (id {id}).")), "{out}");
+        assert!(out.contains("Delete this closed loop for good?"), "{out}");
+        assert!(out.contains(&format!("Deleted (id {id}).")), "{out}");
+        assert_eq!(notes.found("Ann"), 0);
     }
 
     /// What arrives if the terminal passes on a Ctrl-U in the clipboard, which erases the

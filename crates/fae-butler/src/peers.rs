@@ -47,6 +47,11 @@ impl PeerBook {
         Ok(())
     }
 
+    /// Every name with its agent, in the order they were added.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &AgentId)> {
+        self.entries.iter().map(|(name, id)| (name.as_str(), id))
+    }
+
     pub fn name_of(&self, id: &AgentId) -> Option<&str> {
         self.entries
             .iter()
@@ -136,6 +141,9 @@ mod tests {
         }
         assert_eq!(book.name_of(&id(2)), Some("Ann Smith"));
         assert_eq!(book.name_of(&id(9)), None);
+        assert!(book
+            .entries()
+            .eq([("Ann", &id(1)), ("Ann Smith", &id(2)), ("Zoë", &id(3))]));
 
         // Lowercasing a whole word gives its last sigma another form. Names are compared
         // letter by letter, so these two are the same one, whichever comes first.

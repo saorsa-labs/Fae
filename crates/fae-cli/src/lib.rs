@@ -28,7 +28,8 @@ use fae_butler::{
 };
 use fae_gate::{
     quoted_name, AcceptedEnvelope, Action, Delivery, Effect, EnvelopeKind, Gate, GateError,
-    IntentState, LocalWriteOp, Origin, Outcome, PendingId, Reconciliation, TailRepair, Taint,
+    IntentState, LocalWriteOp, Origin, Outcome, PendingDelete, PendingId, Reconciliation,
+    TailRepair, Taint,
 };
 use fae_io_v1::{
     encode_output_line, parse_input_line, read_bounded_line, shown_sha256, AskId, BoundedText,
@@ -39,7 +40,8 @@ use fae_membrane::{
     MembraneError, OwnerInputCap, OwnerText, Recipient, RecipientSet, UntrustedText,
 };
 use fae_vault::{
-    LoadedText, NewRecord, NewText, Record, RecordId, RecordKind, Vault, VaultError, MAX_READ_DMS,
+    LoadedText, LoopStatus, NewRecord, NewText, Record, RecordId, RecordKind, Vault, VaultError,
+    MAX_READ_DMS,
 };
 use fae_x0x::{
     Drain, DrainEnd, InboundBody, InboundDm, LoopbackAddr, SendOutcome, X0xClient, X0xError,
@@ -77,8 +79,18 @@ const RECALL_PREVIEW_CHARS: usize = 300;
 /// Most bytes shown by [`preview`].
 const PREVIEW_BYTES: usize = 2000;
 
-/// Begins the ids of confirmations for notes. Those of the gate begin with `ask-`.
+/// Begins the ids of confirmations for saving a note or an open loop. Those of the gate begin
+/// with `ask-`.
 const NOTE_ASK_PREFIX: &str = "note-";
+
+/// Begins the ids of confirmations for closing an open loop.
+const CLOSE_ASK_PREFIX: &str = "close-";
+
+/// Begins the ids of confirmations for deleting, which unlike the two above is final.
+const FORGET_ASK_PREFIX: &str = "forget-";
+
+/// Shown instead of the text of a stored secret.
+const SECRET_TEXT: &str = "(secret; not shown)";
 
 /// Most unresolved sends listed individually at startup.
 const STARTUP_UNKNOWN_LIMIT: usize = 10;
@@ -90,7 +102,7 @@ const BRIEF_LIMIT: usize = 5;
 const BRIEF_DM_LIMIT: usize = 20;
 
 /// Command summary shown to the owner.
-pub const COMMANDS: &str = "/status, /inbox [<name|64-hex-agent-id>], /brief, /send <name|64-hex-agent-id> <text>, /receipt <logical_id> [<name|64-hex-agent-id>], /remember <text>, /recall <query>";
+pub const COMMANDS: &str = "/status, /peers, /inbox [<name|64-hex-agent-id>], /brief, /send <name|64-hex-agent-id> <text>, /receipt <logical_id> [<name|64-hex-agent-id>], /remember <text>, /recall <query>, /loop <text>, /loops, /done <id>, /cancel <id>, /forget <id>";
 
 const RECEIPT_USAGE: &str = "Usage: /receipt <logical_id> [<name|64-hex-agent-id>]";
 
@@ -106,6 +118,8 @@ const UNKNOWN_PEER: &str =
 
 const NO_VAULT: &str =
     "No vault configured, so notes can be neither saved nor found. Started without options, Fae uses a vault of its own.";
+
+const NO_PEERS: &str = r#"No peers are set up. To name the agents you know, write a file such as {"schema_version": 1, "peers": [{"agent_id": "<64 hex>", "name": "Ann", "envelope_key": "<64 hex>"}]}, where "name" and "envelope_key" are optional. Save it as peers.json in Fae's folder, which is ~/Library/Application Support/saorsa-fae on macOS and ${XDG_DATA_HOME:-~/.local/share}/saorsa-fae on Linux, or give it with --pinned-keys. Only you may have access to it (chmod 600). Then restart Fae."#;
 
 const PASTED_WRITE: &str = "Pasted or piped text, including the line right after a paste, cannot send or save anything. Type the request again, or use a slash command. Nothing was done.";
 
@@ -379,16 +393,65 @@ enum OpenAsk {
         note: HeldNote,
         shown_sha256: Sha256Hex,
     },
+    CloseLoop {
+        close: HeldClose,
+        shown_sha256: Sha256Hex,
+    },
+    Forget {
+        id: RecordId,
+        /// That of the record when it was shown.
+        revision: u64,
+        pending: PendingDelete,
+    },
 }
 
-/// A note that is not stored yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteKind {
+    Note,
+    OpenLoop,
+}
+
+/// A note or an open loop that is not stored yet.
 struct HeldNote {
+    kind: NoteKind,
     id: RecordId,
     origin: Origin,
     taint: Taint,
     /// It looks like a credential.
     secret: bool,
     text: OwnerText,
+}
+
+/// How an open loop ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    Done,
+    Cancelled,
+}
+
+impl Closing {
+    const fn op(self) -> LocalWriteOp {
+        match self {
+            Self::Done => LocalWriteOp::ResolveLoop,
+            Self::Cancelled => LocalWriteOp::CancelLoop,
+        }
+    }
+
+    const fn status(self) -> LoopStatus {
+        match self {
+            Self::Done => LoopStatus::Resolved,
+            Self::Cancelled => LoopStatus::Cancelled,
+        }
+    }
+}
+
+/// An open loop that is not closed yet.
+struct HeldClose {
+    id: RecordId,
+    /// That of the loop when it was looked up, or shown.
+    revision: u64,
+    closing: Closing,
+    origin: Origin,
 }
 
 /// What is known about which DMs the owner has been shown before.
@@ -467,15 +530,16 @@ impl<T: X0xTransport> Session<T> {
         }
     }
 
-    /// Enable `/remember` and `/recall`.
+    /// Enable notes and open loops.
     pub fn with_vault(mut self, vault: Option<Vault>) -> Self {
         self.vault = vault;
         self
     }
 
-    /// Whether the owner has to confirm each note before it is stored. Off by default.
+    /// Whether the owner has to confirm each note or open loop before it is stored, and before
+    /// a loop is closed. Off by default. Deleting one always has to be confirmed.
     ///
-    /// A note is a reversible draft that needs no capsule from the gate, so this proves only
+    /// These are reversible drafts that need no capsule from the gate, so this proves only
     /// that the owner is there. It is for a terminal or a desktop client, where a pasted
     /// `/remember` can look typed. If on, a note is dropped if anything else is said before
     /// it is approved.
@@ -605,7 +669,7 @@ impl<T: X0xTransport> Session<T> {
                 state: State::Stopped,
             }];
         }
-        let mut out = self.drop_held_notes();
+        let mut out = self.drop_held_changes();
         if text.as_str().trim_start().starts_with('/') {
             out.push(reply_truncated(PASTED_COMMAND));
             return out;
@@ -622,8 +686,8 @@ impl<T: X0xTransport> Session<T> {
         out
     }
 
-    /// Forget the notes that wait for a confirmation, and retract it.
-    fn drop_held_notes(&mut self) -> Vec<Output> {
+    /// Forget the changes to notes and open loops that wait for a confirmation, and retract it.
+    fn drop_held_changes(&mut self) -> Vec<Output> {
         let mut out = Vec::new();
         self.open_asks.retain(|ask_id, ask| {
             let keep = matches!(ask, OpenAsk::Send(_));
@@ -655,17 +719,18 @@ impl<T: X0xTransport> Session<T> {
         let mut out = vec![Output::Status {
             state: State::Thinking,
         }];
-        out.extend(self.drop_held_notes());
+        out.extend(self.drop_held_changes());
         let owner_text = self.input_cap.admit(text.into_inner());
         let trimmed = owner_text.as_str().trim();
 
         if trimmed == "/status" {
             let msg = match (self.client.health(), self.client.status()) {
                 (Ok(h), Ok(s)) => format!(
-                    "x0xd health={} status={} version={} peers={} send_ready_peers={} warnings={}",
+                    "x0xd health={} status={} version={} agent_id={} peers={} send_ready_peers={} warnings={}",
                     escape_for_display(&h.status),
                     escape_for_display(&s.status),
                     escape_for_display(&s.version),
+                    s.agent_id,
                     s.peers,
                     s.send_ready_peers,
                     s.warnings.len()
@@ -673,6 +738,8 @@ impl<T: X0xTransport> Session<T> {
                 (Err(e), _) | (_, Err(e)) => format!("Status error: {}", self.x0xd_error(&e)),
             };
             out.push(reply_truncated(&msg));
+        } else if trimmed == "/peers" {
+            out.extend(self.list_peers(&origin_of(via)));
         } else if let Some(rest) = command_args(trimmed, "/inbox") {
             out.extend(self.handle_inbox_command(rest));
         } else if trimmed == "/brief" {
@@ -682,9 +749,19 @@ impl<T: X0xTransport> Session<T> {
         } else if let Some(rest) = command_args(trimmed, "/receipt") {
             out.push(reply_truncated(&self.handle_receipt_command(via, rest)));
         } else if let Some(rest) = command_args(trimmed, "/remember") {
-            out.push(self.handle_remember_command(via, rest));
+            out.push(self.handle_note_command(NoteKind::Note, via, rest));
         } else if let Some(rest) = command_args(trimmed, "/recall") {
             out.push(reply_truncated(&self.handle_recall_command(via, rest)));
+        } else if let Some(rest) = command_args(trimmed, "/loop") {
+            out.push(self.handle_note_command(NoteKind::OpenLoop, via, rest));
+        } else if trimmed == "/loops" {
+            out.extend(self.open_loops(&origin_of(via)));
+        } else if let Some(rest) = command_args(trimmed, "/done") {
+            out.push(self.handle_close_command(Closing::Done, via, rest));
+        } else if let Some(rest) = command_args(trimmed, "/cancel") {
+            out.push(self.handle_close_command(Closing::Cancelled, via, rest));
+        } else if let Some(rest) = command_args(trimmed, "/forget") {
+            out.push(self.handle_forget_command(via, rest));
         } else if let (Some(butler), false) = (&self.butler, trimmed.starts_with('/')) {
             let verdict = butler.turn(&owner_text, &self.peers.book);
             out.extend(self.handle_butler_verdict(via, verdict));
@@ -730,6 +807,30 @@ impl<T: X0xTransport> Session<T> {
             None => "Start x0xd if it is not running. If it is, restart Fae, which looks for it only when it starts.".to_owned(),
         };
         format!("cannot use x0xd at {}: {why}. {advice}", api.socket_addr())
+    }
+
+    /// Everyone in the peers file, those with a name first.
+    fn list_peers(&self, origin: &Origin) -> Vec<Output> {
+        if let Err(denied) = self.authorise_read(origin) {
+            return vec![reply_truncated(&denied)];
+        }
+        let line = |name: String, id: &AgentId| {
+            let key = match self.peers.keys.get(id) {
+                Some(_) => "envelope key pinned",
+                None => "no envelope key",
+            };
+            format!("{name}, agent {id} ({key})")
+        };
+        let named = self.peers.book.entries();
+        let unnamed = self.peers.unnamed.iter();
+        let lines: Vec<String> = named
+            .map(|(name, id)| line(quoted_name(name), id))
+            .chain(unnamed.map(|id| line("(no name)".to_owned(), id)))
+            .collect();
+        if lines.is_empty() {
+            return vec![reply_truncated(NO_PEERS)];
+        }
+        reply_lines(&lines)
     }
 
     /// Check that `origin` may read local data, or return the reply that refuses.
@@ -1024,14 +1125,22 @@ impl<T: X0xTransport> Session<T> {
         }
         if let Some(vault) = &self.vault {
             match open_loops_in(vault) {
-                Ok(loops) => items.extend(loops.iter().map(|r| match &r.text {
-                    LoadedText::Stored(text) => {
-                        BriefItem::local(BriefKind::OpenLoop, unless_credential(text.as_str()))
+                Ok((loops, secret)) => {
+                    items.extend(loops.iter().map(|r| match &r.text {
+                        LoadedText::Stored(text) => {
+                            BriefItem::local(BriefKind::OpenLoop, unless_credential(text.as_str()))
+                        }
+                        LoadedText::Untrusted(text) => {
+                            BriefItem::untrusted(BriefKind::OpenLoop, "[untrusted]", text)
+                        }
+                    }));
+                    if !secret.is_empty() {
+                        items.push(BriefItem::local(
+                            BriefKind::OpenLoop,
+                            &format!("{} secret open loop(s); see /loops", secret.len()),
+                        ));
                     }
-                    LoadedText::Untrusted(text) => {
-                        BriefItem::untrusted(BriefKind::OpenLoop, "[untrusted]", text)
-                    }
-                })),
+                }
                 Err(e) => problems.push(format!("Open loops not checked: {e}")),
             }
         }
@@ -1097,18 +1206,24 @@ impl<T: X0xTransport> Session<T> {
         reply_lines(&out)
     }
 
-    fn open_loops(&self, origin: &Origin) -> String {
+    /// List every open loop with its id, which it takes to close or delete it.
+    fn open_loops(&self, origin: &Origin) -> Vec<Output> {
         let Some(vault) = &self.vault else {
-            return NO_VAULT.to_owned();
+            return vec![reply_truncated(NO_VAULT)];
         };
         if let Err(denied) = self.authorise_read(origin) {
-            return denied;
+            return vec![reply_truncated(&denied)];
         }
-        match open_loops_in(vault) {
-            Ok(loops) if loops.is_empty() => "No open loops.".to_owned(),
-            Ok(loops) => loops.iter().map(recall_line).collect::<Vec<_>>().join("\n"),
-            Err(e) => format!("Open loops error: {e}"),
+        let (loops, secret) = match open_loops_in(vault) {
+            Ok(found) => found,
+            Err(e) => return vec![reply_truncated(&format!("Open loops error: {e}"))],
+        };
+        let secret = secret.iter().map(|id| format!("[{id}] {SECRET_TEXT}"));
+        let lines: Vec<String> = loops.iter().map(recall_line).chain(secret).collect();
+        if lines.is_empty() {
+            return vec![reply_truncated("No open loops.")];
         }
+        reply_lines(&lines)
     }
 
     /// Carry out what natural-language input asked for. The butler only decided what that
@@ -1126,7 +1241,8 @@ impl<T: X0xTransport> Session<T> {
             }
             TurnVerdict::Plan(ButlerPlan::Write(ActionProposal::Remember(note))) => {
                 let (taint, secret) = (note.taint(), note.is_secret());
-                return vec![self.remember(origin, taint, secret, note.into_fact().into_text())];
+                let text = note.into_fact().into_text();
+                return vec![self.save(NoteKind::Note, origin, taint, secret, text)];
             }
             TurnVerdict::Plan(ButlerPlan::Recall { query }) => {
                 self.recall(&origin, query.as_str())
@@ -1134,7 +1250,7 @@ impl<T: X0xTransport> Session<T> {
             TurnVerdict::Plan(ButlerPlan::Receipt { logical_id }) => {
                 self.receipt(&origin, logical_id.as_str(), None)
             }
-            TurnVerdict::Plan(ButlerPlan::OpenLoops) => self.open_loops(&origin),
+            TurnVerdict::Plan(ButlerPlan::OpenLoops) => return self.open_loops(&origin),
             TurnVerdict::Plan(ButlerPlan::Brief) => return self.brief(&origin),
             TurnVerdict::Escalate(dossier) => match dossier.reason() {
                 EscalationReason::MultipleRequests => {
@@ -1160,28 +1276,39 @@ impl<T: X0xTransport> Session<T> {
         vec![reply_truncated(&msg)]
     }
 
-    fn handle_remember_command(&mut self, via: Via, text: &str) -> Output {
+    fn handle_note_command(&mut self, kind: NoteKind, via: Via, text: &str) -> Output {
         if text.is_empty() {
-            return reply_truncated("Usage: /remember <text>");
+            return reply_truncated(match kind {
+                NoteKind::Note => "Usage: /remember <text>",
+                NoteKind::OpenLoop => "Usage: /loop <text>",
+            });
         }
         let text = self.input_cap.admit(text.to_owned());
-        self.remember(origin_of(via), Taint::Clean, false, text)
+        self.save(kind, origin_of(via), Taint::Clean, false, text)
     }
 
     /// Store owner text locally, or ask the owner first, see [`Self::set_confirm_notes`].
     /// This is a reversible draft, so it needs the matrix but no approval capsule. Tainted
     /// text is stored, and later shown, as untrusted. `secret` if it is known to be a
     /// credential, whatever `text` looks like by itself.
-    fn remember(&mut self, origin: Origin, taint: Taint, secret: bool, text: OwnerText) -> Output {
+    fn save(
+        &mut self,
+        kind: NoteKind,
+        origin: Origin,
+        taint: Taint,
+        secret: bool,
+        text: OwnerText,
+    ) -> Output {
         if self.vault.is_none() {
             return reply_truncated(NO_VAULT);
         }
         let id = match RecordId::random() {
             Ok(id) => id,
-            Err(e) => return reply_truncated(&format!("Not remembered: {}", escaped(&e))),
+            Err(e) => return reply_truncated(&format!("Not saved: {}", escaped(&e))),
         };
         let secret = secret || should_block_remote_egress(text.as_str());
         let note = HeldNote {
+            kind,
             id,
             origin,
             taint,
@@ -1202,17 +1329,32 @@ impl<T: X0xTransport> Session<T> {
             Taint::Clean => "",
             Taint::Untrusted => "[untrusted] ",
         };
+        let what = match kind {
+            NoteKind::Note => "note",
+            NoteKind::OpenLoop => "open loop",
+        };
         let shown = format!(
-            "Save this note? {mark}{}",
+            "Save this {what}? {mark}{}",
             preview(note.text.as_str(), secret)
         );
         let shown_sha256 = shown_sha256(&shown);
-        let name = format!("{NOTE_ASK_PREFIX}{id}");
-        let (Ok(ask_id), Ok(shown)) = (AskId::new(name.clone()), BoundedText::new(shown)) else {
-            return reply_truncated("Not remembered: the confirmation is too long.");
+        let ask = OpenAsk::Note { note, shown_sha256 };
+        self.ask(shown, shown_sha256, ask)
+    }
+
+    /// Ask the owner to confirm `ask`. The id follows from it, because the REPL goes by the id
+    /// to tell what is final.
+    fn ask(&mut self, shown: String, shown_sha256: Sha256Hex, ask: OpenAsk) -> Output {
+        let name = match &ask {
+            OpenAsk::Send(pending_id) => pending_id.as_str().to_owned(),
+            OpenAsk::Note { note, .. } => format!("{NOTE_ASK_PREFIX}{}", note.id),
+            OpenAsk::CloseLoop { close, .. } => format!("{CLOSE_ASK_PREFIX}{}", close.id),
+            OpenAsk::Forget { id, .. } => format!("{FORGET_ASK_PREFIX}{id}"),
         };
-        self.open_asks
-            .insert(name, OpenAsk::Note { note, shown_sha256 });
+        let (Ok(ask_id), Ok(shown)) = (AskId::new(name.clone()), BoundedText::new(shown)) else {
+            return reply_truncated("The confirmation is too long. Nothing was done.");
+        };
+        self.open_asks.insert(name, ask);
         Output::Ask {
             ask_id,
             shown,
@@ -1225,6 +1367,7 @@ impl<T: X0xTransport> Session<T> {
             return NO_VAULT.to_owned();
         };
         let HeldNote {
+            kind,
             id,
             origin,
             taint,
@@ -1238,39 +1381,211 @@ impl<T: X0xTransport> Session<T> {
         };
         let compartment = match notes_compartment() {
             Ok(compartment) => compartment,
-            Err(e) => return format!("Not remembered: {}", escaped(&e)),
+            Err(e) => return format!("Not saved: {}", escaped(&e)),
+        };
+        let (op, record_kind) = match kind {
+            NoteKind::Note => (LocalWriteOp::Remember, RecordKind::Memory),
+            NoteKind::OpenLoop => (
+                LocalWriteOp::OpenLoop,
+                RecordKind::OpenLoop(LoopStatus::Open),
+            ),
         };
         let text = match taint {
             Taint::Clean => NewText::Owner(text),
             Taint::Untrusted => NewText::Untrusted(UntrustedText::from_external(text.as_str())),
         };
-        let written = self.gate.local_write(
-            &origin,
-            taint,
-            LocalWriteOp::Remember,
-            &id.to_string(),
-            |now_ms| {
+        let written = self
+            .gate
+            .local_write(&origin, taint, op, &id.to_string(), |now_ms| {
                 vault.insert_record(NewRecord {
                     id,
-                    kind: RecordKind::Memory,
+                    kind: record_kind,
                     label: Label { tier, compartment },
                     text,
                     now_ms,
                 })
-            },
-        );
-        match written {
-            Ok(Ok(())) if secret => format!(
+            });
+        match (written, kind) {
+            (Ok(Ok(())), NoteKind::Note) if secret => format!(
                 "Remembered as a secret (id {id}). It looks like a credential, so it is stored encrypted and will not appear in /recall."
             ),
-            Ok(Ok(())) => format!("Remembered (id {id})."),
-            Ok(Err(e)) => format!("Not remembered: {}", escaped(&e)),
-            Err(e @ GateError::MatrixDenied(_)) => format!("Denied: {}", escaped(&e)),
-            Err(e) => format!(
-                "Audit error, so the note may not have been stored: {}",
+            (Ok(Ok(())), NoteKind::Note) => format!("Remembered (id {id})."),
+            (Ok(Ok(())), NoteKind::OpenLoop) if secret => format!(
+                "Open loop saved as a secret (id {id}). It looks like a credential, so it is stored encrypted and /loops will show only its id."
+            ),
+            (Ok(Ok(())), NoteKind::OpenLoop) => format!("Open loop saved (id {id})."),
+            (Ok(Err(e)), _) => format!("Not saved: {}", escaped(&e)),
+            (Err(e @ GateError::MatrixDenied(_)), _) => format!("Denied: {}", escaped(&e)),
+            (Err(e), _) => format!(
+                "Audit error, so it may not have been stored: {}",
                 escaped(&e)
             ),
         }
+    }
+
+    /// The note or open loop with the id `id`, or why there is none.
+    fn find_record(&self, id: &str) -> Result<Record, String> {
+        let Some(vault) = &self.vault else {
+            return Err(NO_VAULT.to_owned());
+        };
+        let id = RecordId::parse(id).map_err(|_| {
+            "That is not an id. It has 32 characters, 0-9 and a-f, and /loops and /recall show it in brackets.".to_owned()
+        })?;
+        let notes = notes_compartment().map_err(|e| sentence(escaped(&e)))?;
+        match vault.get_record(&id) {
+            Ok(Some(record)) if record.label.compartment == notes => Ok(record),
+            Ok(_) => Err(format!("There is no note or open loop with the id {id}.")),
+            Err(e) => Err(sentence(escaped(&e))),
+        }
+    }
+
+    /// Close an open loop, or ask the owner first, see [`Self::set_confirm_notes`].
+    fn handle_close_command(&mut self, closing: Closing, via: Via, id: &str) -> Output {
+        if id.is_empty() {
+            return reply_truncated(match closing {
+                Closing::Done => "Usage: /done <id>, with an id from /loops",
+                Closing::Cancelled => "Usage: /cancel <id>, with an id from /loops",
+            });
+        }
+        let origin = origin_of(via);
+        if let Err(e) = self
+            .gate
+            .authorise_local(&origin, closing.op().effect(), Taint::Clean)
+        {
+            return reply_truncated(&format!("Denied: {}", escaped(&e)));
+        }
+        let found = self.find_record(id).and_then(|record| match record.kind {
+            RecordKind::OpenLoop(LoopStatus::Open) => Ok(record),
+            RecordKind::OpenLoop(LoopStatus::Resolved) => Err("That loop is already done.".into()),
+            RecordKind::OpenLoop(LoopStatus::Cancelled) => {
+                Err("That loop was already cancelled.".into())
+            }
+            RecordKind::Memory => Err("That is a note and not an open loop.".into()),
+        });
+        let record = match found {
+            Ok(record) => record,
+            Err(why) => return reply_truncated(&format!("{why} Nothing was changed.")),
+        };
+        let close = HeldClose {
+            id: record.id,
+            revision: record.revision,
+            closing,
+            origin,
+        };
+        if !self.confirm_notes {
+            return reply_truncated(&self.close_loop(&close));
+        }
+        let question = match closing {
+            Closing::Done => "Mark this open loop as done?",
+            Closing::Cancelled => "Cancel this open loop?",
+        };
+        let shown = format!("{question} {}", describe(&record));
+        let shown_sha256 = shown_sha256(&shown);
+        let ask = OpenAsk::CloseLoop {
+            close,
+            shown_sha256,
+        };
+        self.ask(shown, shown_sha256, ask)
+    }
+
+    fn close_loop(&self, close: &HeldClose) -> String {
+        let Some(vault) = &self.vault else {
+            return NO_VAULT.to_owned();
+        };
+        let HeldClose {
+            id,
+            revision,
+            closing,
+            origin,
+        } = close;
+        let status = closing.status();
+        let written = self.gate.local_write(
+            origin,
+            Taint::Clean,
+            closing.op(),
+            &id.to_string(),
+            |now_ms| {
+                vault
+                    .set_loop_status(id, *revision, status, now_ms)
+                    .map(|_| ())
+            },
+        );
+        match (written, closing) {
+            (Ok(Ok(())), Closing::Done) => format!("Done (id {id})."),
+            (Ok(Ok(())), Closing::Cancelled) => format!("Cancelled (id {id})."),
+            (Ok(Err(e)), _) => format!("Not changed: {}", escaped(&e)),
+            (Err(e @ GateError::MatrixDenied(_)), _) => format!("Denied: {}", escaped(&e)),
+            (Err(e), _) => format!(
+                "Audit error, so the loop may not have been closed: {}",
+                escaped(&e)
+            ),
+        }
+    }
+
+    /// Ask the owner to confirm that a note or open loop is deleted. Unlike saving one, this
+    /// is final, so it always asks, and the gate checks the answer.
+    fn handle_forget_command(&mut self, via: Via, id: &str) -> Output {
+        if id.is_empty() {
+            return reply_truncated("Usage: /forget <id>, with an id from /loops or /recall");
+        }
+        let record = match self.find_record(id) {
+            Ok(record) => record,
+            Err(why) => return reply_truncated(&format!("{why} Nothing was deleted.")),
+        };
+        let what = match record.kind {
+            RecordKind::Memory => "note",
+            RecordKind::OpenLoop(LoopStatus::Open) => "open loop",
+            RecordKind::OpenLoop(_) => "closed loop",
+        };
+        let id = record.id;
+        let shown = format!("Delete this {what} for good? {}", describe(&record));
+        let pending =
+            match self
+                .gate
+                .propose_delete(&origin_of(via), Taint::Clean, &id.to_string(), &shown)
+            {
+                Ok(pending) => pending,
+                Err(e) => {
+                    return reply_truncated(&format!(
+                        "Denied: {}. Nothing was deleted.",
+                        escaped(&e)
+                    ))
+                }
+            };
+        let shown_sha256 = Sha256Hex::from_bytes(pending.shown_sha256());
+        let ask = OpenAsk::Forget {
+            id,
+            revision: record.revision,
+            pending,
+        };
+        self.ask(shown, shown_sha256, ask)
+    }
+
+    /// Delete a record for good. `Err` says why nothing was even attempted.
+    fn forget(
+        &self,
+        id: RecordId,
+        revision: u64,
+        pending: PendingDelete,
+        via: Via,
+        digest: &Sha256Hex,
+    ) -> Result<String, String> {
+        let vault = self.vault.as_ref().ok_or(NO_VAULT)?;
+        let approver = origin_of(via);
+        let deletion = self
+            .gate
+            .delete_approved(pending, &approver, *digest.as_bytes(), || {
+                vault.delete_record(&id, revision)
+            })
+            .map_err(|e| escaped(&e))?;
+        let mut msg = match deletion.result {
+            Ok(()) => format!("Deleted (id {id})."),
+            Err(e) => format!("Not deleted: {}", escaped(&e)),
+        };
+        if let Err(e) = deletion.recorded {
+            msg.push_str(&format!(" (warning: audit settle error: {})", escaped(&e)));
+        }
+        Ok(msg)
     }
 
     fn handle_recall_command(&self, via: Via, query: &str) -> String {
@@ -1458,20 +1773,37 @@ impl<T: X0xTransport> Session<T> {
         let pending_id = match self.open_asks.remove(ask_id.as_str()) {
             Some(OpenAsk::Send(pending_id)) => pending_id,
             Some(OpenAsk::Note { note, shown_sha256 }) => {
-                let reply = match (via, choice) {
-                    (Via::Typed, Choice::Approve) if digest == shown_sha256 => {
-                        return vec![reply_truncated(&self.store_note(note))];
-                    }
-                    (Via::Typed, Choice::Approve) => {
-                        "Not saved: that approves something other than what was shown."
-                    }
-                    (Via::Typed, Choice::Decline) => "Not saved.",
-                    (Via::Typed, Choice::Pick(_)) => {
-                        "Not saved: pick choice is not valid for a note."
-                    }
-                    (Via::Speech, _) => "Not saved: speech input cannot confirm a note.",
+                return match why_not(via, choice, digest == shown_sha256) {
+                    None => vec![reply_truncated(&self.store_note(note))],
+                    Some(why) => retracted(ask_id, &format!("Not saved{why}")),
                 };
-                return vec![Output::Retract { ask_id }, reply_truncated(reply)];
+            }
+            Some(OpenAsk::CloseLoop {
+                close,
+                shown_sha256,
+            }) => {
+                return match why_not(via, choice, digest == shown_sha256) {
+                    None => vec![reply_truncated(&self.close_loop(&close))],
+                    Some(why) => retracted(ask_id, &format!("Not changed{why}")),
+                };
+            }
+            Some(OpenAsk::Forget {
+                id,
+                revision,
+                pending,
+            }) => {
+                // The gate has the last word on who approved what, so it does not ask here.
+                return match choice {
+                    Choice::Approve => match self.forget(id, revision, pending, via, &digest) {
+                        Ok(msg) => vec![reply_truncated(&msg)],
+                        Err(why) => retracted(ask_id, &format!("Nothing was deleted: {why}")),
+                    },
+                    Choice::Decline => retracted(ask_id, "Nothing was deleted."),
+                    Choice::Pick(_) => retracted(
+                        ask_id,
+                        "Nothing was deleted: pick choice is not valid here.",
+                    ),
+                };
             }
             None => return vec![reply_truncated("No pending confirmation with that ask_id.")],
         };
@@ -1655,6 +1987,24 @@ impl<T: X0xTransport> Session<T> {
     }
 }
 
+/// Why the answer to a confirmation that is not final does not approve it, to follow "Not
+/// saved". `None` if it does.
+fn why_not(via: Via, choice: Choice, as_shown: bool) -> Option<&'static str> {
+    match (via, choice) {
+        (Via::Typed, Choice::Approve) if as_shown => None,
+        (Via::Typed, Choice::Approve) => {
+            Some(": that approves something other than what was shown.")
+        }
+        (Via::Typed, Choice::Decline) => Some("."),
+        (Via::Typed, Choice::Pick(_)) => Some(": pick choice is not valid here."),
+        (Via::Speech, _) => Some(": speech input cannot confirm this."),
+    }
+}
+
+fn retracted(ask_id: AskId, reply: &str) -> Vec<Output> {
+    vec![Output::Retract { ask_id }, reply_truncated(reply)]
+}
+
 /// Add `new` to `known`, oldest first and without repeats. Like the vault, keeps only the
 /// newest [`MAX_READ_DMS`].
 fn remember_dms(known: &mut Vec<[u8; 32]>, new: &[[u8; 32]]) {
@@ -1825,9 +2175,37 @@ fn notes_compartment() -> Result<Compartment, MembraneError> {
     Compartment::parse(NOTES_COMPARTMENT)
 }
 
-fn open_loops_in(vault: &Vault) -> Result<Vec<Record>, String> {
-    let compartment = notes_compartment().map_err(|e| escaped(&e))?;
-    vault.list_open_loops(&compartment).map_err(|e| escaped(&e))
+/// The open loops, and the ids of those that are secrets.
+fn open_loops_in(vault: &Vault) -> Result<(Vec<Record>, Vec<RecordId>), String> {
+    let notes = notes_compartment().map_err(|e| escaped(&e))?;
+    let loops = vault.list_open_loops(&notes).map_err(|e| escaped(&e))?;
+    let secret = vault
+        .list_secret_open_loops(&notes)
+        .map_err(|e| escaped(&e))?;
+    Ok((loops, secret))
+}
+
+/// What a confirmation shows of a stored record: its id, when it was saved, and its text,
+/// unless that is a secret or looks like one.
+fn describe(record: &Record) -> String {
+    let saved = utc_minute(record.created_ms)
+        .map(|when| format!(", saved {when}"))
+        .unwrap_or_default();
+    let text = match &record.text {
+        _ if record.label.tier == DataTier::T0Secret => SECRET_TEXT.to_owned(),
+        LoadedText::Stored(text) if should_block_remote_egress(text.as_str()) => {
+            SECRET_TEXT.to_owned()
+        }
+        LoadedText::Untrusted(text) if text.scan().should_block_remote_egress() => {
+            SECRET_TEXT.to_owned()
+        }
+        LoadedText::Stored(text) => preview(text.as_str(), false),
+        // A character takes up to 4 bytes.
+        LoadedText::Untrusted(text) => {
+            format!("[untrusted] {}", text.redacted_preview(PREVIEW_BYTES / 4))
+        }
+    };
+    format!("[{}{saved}] {text}", record.id)
 }
 
 /// Arguments of `command` if `line` invokes it, trimmed and possibly empty.
@@ -1848,9 +2226,14 @@ fn retract(ask_id: &str) -> Option<Output> {
         .map(|ask_id| Output::Retract { ask_id })
 }
 
-/// True if `ask_id` is that of a note, see [`Session::set_confirm_notes`].
+/// True if `ask_id` is about saving a note or an open loop, see [`Session::set_confirm_notes`].
 pub fn is_note_ask(ask_id: &AskId) -> bool {
     ask_id.as_str().starts_with(NOTE_ASK_PREFIX)
+}
+
+/// True if `ask_id` is about closing an open loop, see [`Session::set_confirm_notes`].
+pub fn is_close_ask(ask_id: &AskId) -> bool {
+    ask_id.as_str().starts_with(CLOSE_ASK_PREFIX)
 }
 
 /// What to show the owner of `text` when asking about it: escaped, and with its length if not
@@ -2121,6 +2504,8 @@ mod tests {
             "{status}"
         );
         assert!(status.contains("peers=1 send_ready_peers=1"), "{status}");
+        let agent_id = format!(" agent_id={} ", "11".repeat(32));
+        assert!(status.contains(&agent_id), "{status}");
 
         assert_eq!(reply_text(&say(&mut session, "/inbox")), "Inbox is empty.");
         let peer_hex = AgentId::from_bytes([0x21; 32]).to_hex();
@@ -2340,7 +2725,8 @@ mod tests {
         let (mut session, _, vault) = asking_session(&dir);
         let outs = say(&mut session, "/remember");
         assert!(reply_text(&outs).starts_with("Usage: "), "{outs:?}");
-        let denied = session.remember(
+        let denied = session.save(
+            NoteKind::Note,
             Origin::Peer(EVE),
             Taint::Clean,
             false,
@@ -2363,6 +2749,263 @@ mod tests {
         assert!(out.contains("Remembered (id "), "{out}");
         assert!(!out.contains("Save this note?"), "{out}");
         assert_eq!(saved(&vault), 1);
+    }
+
+    /// Store `text` in the notes as something other than what a command would, and return its id.
+    fn insert(vault: &Vault, kind: RecordKind, tier: DataTier, text: NewText) -> RecordId {
+        let id = RecordId::random().expect("id");
+        let compartment = notes_compartment().expect("valid");
+        vault
+            .insert_record(NewRecord {
+                id,
+                kind,
+                label: Label { tier, compartment },
+                text,
+                now_ms: 1_798_207_380_000,
+            })
+            .expect("insert");
+        id
+    }
+
+    fn owner(text: &str) -> NewText {
+        let cap = OwnerInputCap::from_local_stdin(&std::io::stdin().lock());
+        NewText::Owner(cap.admit(text.to_owned()))
+    }
+
+    const OPEN: RecordKind = RecordKind::OpenLoop(LoopStatus::Open);
+
+    fn decide(session: &mut Session<MockTransport>, ask: (AskId, String, Sha256Hex)) -> String {
+        let (ask_id, _, shown_sha256) = ask;
+        reply_text(&session.handle_input(Input::Decide {
+            ask_id,
+            via: Via::Typed,
+            choice: Choice::Approve,
+            shown_sha256,
+        }))
+    }
+
+    #[test]
+    fn deleting_always_asks_and_takes_a_typed_approval_of_what_was_shown() {
+        let dir = TempDir::new("forget");
+        let (mut session, audit, vault) = asking_session(&dir);
+        session.set_confirm_notes(false);
+        let text = owner("tea");
+        let id = insert(&vault, RecordKind::Memory, DataTier::T2Private, text);
+        let other = fae_io_v1::shown_sha256("Delete this note for good? something else");
+        for (via, choice, digest, reply) in [
+            (Via::Typed, Choice::Decline, None, "Nothing was deleted."),
+            (
+                Via::Typed,
+                Choice::Approve,
+                Some(other),
+                "Nothing was deleted: shown_sha256 does not match",
+            ),
+            (
+                Via::Typed,
+                Choice::Pick(1),
+                None,
+                "Nothing was deleted: pick",
+            ),
+            (
+                Via::Speech,
+                Choice::Approve,
+                None,
+                "Nothing was deleted: authorization matrix denied",
+            ),
+        ] {
+            let (ask_id, shown, shown_sha256) = asked(&say(&mut session, &format!("/forget {id}")));
+            assert!(!is_note_ask(&ask_id) && !is_close_ask(&ask_id));
+            assert_eq!(
+                shown,
+                format!("Delete this note for good? [{id}, saved 2026-12-25 14:03 UTC] tea")
+            );
+            assert_eq!(shown_sha256, fae_io_v1::shown_sha256(&shown));
+            let outs = session.handle_input(Input::Decide {
+                ask_id: ask_id.clone(),
+                via,
+                choice,
+                shown_sha256: digest.unwrap_or(shown_sha256),
+            });
+            assert_eq!(
+                outs[0],
+                Output::Retract {
+                    ask_id: ask_id.clone()
+                }
+            );
+            assert!(reply_text(&outs).starts_with(reply), "{outs:?}");
+            // One answer is all it takes.
+            let again = decide(&mut session, (ask_id, shown, shown_sha256));
+            assert!(again.starts_with("No pending"), "{again}");
+        }
+
+        // Speech and pastes cannot even ask, and anything else that is said drops the question.
+        let command = format!("/forget {id}");
+        let spoken = session.handle_input(Input::Say {
+            via: Via::Speech,
+            text: BoundedText::new(&command[..]).expect("fits"),
+        });
+        assert!(reply_text(&spoken).contains("SpeechCannotCommit. Nothing was deleted."));
+        assert_eq!(reply_text(&pasted(&mut session, &command)), PASTED_COMMAND);
+        assert!(session.open_asks.is_empty());
+        let ask = asked(&say(&mut session, &command));
+        let outs = say(&mut session, "/loops");
+        assert!(outs.contains(&Output::Retract {
+            ask_id: ask.0.clone()
+        }));
+        assert!(decide(&mut session, ask).starts_with("No pending"));
+        assert_eq!((saved(&vault), audit.lines().len()), (1, 0));
+
+        let ask = asked(&say(&mut session, &command));
+        assert_eq!(decide(&mut session, ask), format!("Deleted (id {id})."));
+        assert_eq!((saved(&vault), audited(&audit, "\"forget\"")), (0, 2));
+        assert_eq!(
+            reply_text(&say(&mut session, &command)),
+            format!("There is no note or open loop with the id {id}. Nothing was deleted.")
+        );
+    }
+
+    #[test]
+    fn a_record_that_changed_since_it_was_shown_is_neither_deleted_nor_closed() {
+        let dir = TempDir::new("stale");
+        let (mut session, _, vault) = asking_session(&dir);
+        let text = owner("tea");
+        let id = insert(&vault, OPEN, DataTier::T2Private, text);
+        for (revision, (command, reply)) in [
+            ("/forget", "Not deleted: record changed"),
+            ("/done", "Not changed: record changed"),
+            ("/cancel", "Not changed: record changed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ask = asked(&say(&mut session, &format!("{command} {id}")));
+            // Something else rewrites it meanwhile, here with the same text.
+            let text = owner("tea");
+            vault
+                .update_record(&id, revision as u64 + 1, text, 2)
+                .expect("update");
+            let done = decide(&mut session, ask);
+            assert!(done.starts_with(reply), "{done}");
+            let loops = reply_text(&say(&mut session, "/loops"));
+            assert_eq!(loops, format!("[{id}] tea"));
+        }
+    }
+
+    #[test]
+    fn a_confirmation_never_shows_a_secret_but_can_still_delete_it() {
+        let dir = TempDir::new("forget-secret");
+        let (mut session, audit, vault) = asking_session(&dir);
+        let peer = |text: &str| NewText::Untrusted(UntrustedText::from_external(text));
+        let (secret, private) = (DataTier::T0Secret, DataTier::T2Private);
+        let hidden = "my password is hunter2";
+        let records = [
+            (OPEN, secret, owner("a plain looking hunter2"), SECRET_TEXT),
+            // Stored before the scanner could tell.
+            (OPEN, private.clone(), owner(hidden), SECRET_TEXT),
+            (
+                RecordKind::Memory,
+                private.clone(),
+                peer(hidden),
+                SECRET_TEXT,
+            ),
+            (
+                RecordKind::Memory,
+                private,
+                peer("tea\u{1b}[2J \\"),
+                "[untrusted] tea\\u{1b}[2J \\\\",
+            ),
+        ];
+        for (kind, tier, text, expected) in records {
+            let id = insert(&vault, kind, tier, text);
+            let loops = reply_text(&say(&mut session, "/loops"));
+            assert_eq!(loops.contains(&id.to_string()), kind == OPEN, "{loops}");
+            let brief = reply_text(&say(&mut session, "/brief"));
+            assert_eq!(brief.starts_with("Brief:\n- "), kind == OPEN, "{brief}");
+            assert!(!format!("{loops}{brief}").contains("hunter2"));
+            if kind == OPEN {
+                let (_, shown, _) = asked(&say(&mut session, &format!("/done {id}")));
+                assert!(shown.ends_with(expected), "{shown}");
+            }
+            let ask = asked(&say(&mut session, &format!("/forget {id}")));
+            assert!(ask.1.ends_with(&format!(" UTC] {expected}")), "{}", ask.1);
+            assert_eq!(decide(&mut session, ask), format!("Deleted (id {id})."));
+            assert_eq!(vault.get_record(&id), Ok(None));
+        }
+        assert!(!audit.lines().join("\n").contains("hunter2"));
+
+        // A long note is cut, and fits however it is escaped.
+        for text in ["\u{1f600} ", "\u{202e} ", "word "].map(|c| c.repeat(3000)) {
+            for text in [owner(&text), peer(&text)] {
+                let id = insert(&vault, RecordKind::Memory, DataTier::T2Private, text);
+                let (_, shown, _) = asked(&say(&mut session, &format!("/forget {id}")));
+                assert!(shown.len() > 500 && shown.contains("..."), "{shown}");
+            }
+        }
+    }
+
+    /// Fails once it is told to.
+    struct Breakable(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl fae_gate::AuditSink for Breakable {
+        fn append_line(&mut self, _: &[u8]) -> Result<(), GateError> {
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(GateError::AuditIo("disk full".to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nothing_is_deleted_or_closed_if_it_cannot_be_audited_first() {
+        let dir = TempDir::new("no-audit");
+        let (session, _, vault) = asking_session(&dir);
+        let broken = std::sync::Arc::default();
+        let audit = AuditLog::new(Box::new(Breakable(std::sync::Arc::clone(&broken))));
+        let mut session = Session {
+            gate: Gate::open(audit, Box::new(ManualClock::new(1, 0))).expect("gate"),
+            ..session
+        };
+        let text = owner("tea");
+        let id = insert(&vault, OPEN, DataTier::T2Private, text);
+        for command in ["/forget", "/done", "/cancel"] {
+            let ask = asked(&say(&mut session, &format!("{command} {id}")));
+            broken.store(true, std::sync::atomic::Ordering::Relaxed);
+            let reply = decide(&mut session, ask);
+            broken.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(reply.contains("disk full"), "{reply}");
+            assert_eq!(
+                reply.starts_with("Nothing was deleted: "),
+                command == "/forget"
+            );
+            let record = vault.get_record(&id).expect("vault").expect("still there");
+            assert_eq!((record.kind, record.revision), (OPEN, 1));
+        }
+    }
+
+    #[test]
+    fn only_what_belongs_to_the_notes_can_be_deleted() {
+        let dir = TempDir::new("other-compartment");
+        let (mut session, _, vault) = asking_session(&dir);
+        let id = RecordId::random().expect("id");
+        vault
+            .insert_record(NewRecord {
+                id,
+                kind: OPEN,
+                label: Label {
+                    tier: DataTier::T2Private,
+                    compartment: Compartment::parse("dm").expect("valid"),
+                },
+                text: owner("tea"),
+                now_ms: 1,
+            })
+            .expect("insert");
+        for command in ["/forget", "/done", "/cancel"] {
+            let reply = reply_text(&say(&mut session, &format!("{command} {id}")));
+            assert!(
+                reply.starts_with("There is no note or open loop"),
+                "{reply}"
+            );
+        }
     }
 
     fn pasted(session: &mut Session<MockTransport>, text: &str) -> Vec<Output> {
@@ -2429,9 +3072,9 @@ mod tests {
             ("tea: my password\u{1}is hunter2", RecordKind::Memory),
             (
                 "tea: my password\u{1}is hunter2",
-                RecordKind::OpenLoop(fae_vault::LoopStatus::Open),
+                RecordKind::OpenLoop(LoopStatus::Open),
             ),
-            ("buy tea", RecordKind::OpenLoop(fae_vault::LoopStatus::Open)),
+            ("buy tea", RecordKind::OpenLoop(LoopStatus::Open)),
         ] {
             vault
                 .insert_record(NewRecord {
@@ -2450,7 +3093,7 @@ mod tests {
         for (reply, hidden) in [
             (reply_text(&say(&mut session, "/recall tea")), 2),
             (reply_text(&say(&mut session, "/brief")), 1),
-            (session.open_loops(&origin), 1),
+            (reply_text(&session.open_loops(&origin)), 1),
         ] {
             assert!(!reply.contains("hunter2"), "{reply}");
             assert_eq!(reply.matches("(hidden: ").count(), hidden, "{reply}");
@@ -2840,10 +3483,23 @@ mod tests {
     #[test]
     fn new_commands_explain_missing_vault_and_arguments() {
         let (mut session, transport) = new_mock_session();
-        for command in ["/remember x", "/recall x"] {
+        for command in ["/remember x", "/recall x", "/loop x", "/loops"] {
             assert_eq!(reply_text(&say(&mut session, command)), NO_VAULT);
         }
-        for command in ["/remember", "/recall ", "/receipt", "/send", "/send "] {
+        for command in ["/done x", "/cancel x", "/forget x"] {
+            assert!(reply_text(&say(&mut session, command)).starts_with(NO_VAULT));
+        }
+        for command in [
+            "/remember",
+            "/recall ",
+            "/receipt",
+            "/send",
+            "/send ",
+            "/loop",
+            "/done",
+            "/cancel ",
+            "/forget",
+        ] {
             let reply = reply_text(&say(&mut session, command));
             assert!(reply.starts_with("Usage: "), "{command}: {reply}");
         }

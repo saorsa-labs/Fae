@@ -221,7 +221,8 @@ fn open_loops_change_status_and_list_oldest_first() {
     let first = add_loop(DataTier::T2Private, "work", 1);
     let done = add_loop(DataTier::T2Private, "work", 0);
     add_loop(DataTier::T2Private, "home", 0);
-    add_loop(DataTier::T0Secret, "work", 0);
+    let secret = add_loop(DataTier::T0Secret, "work", 0);
+    add_loop(DataTier::T0Secret, "home", 0);
     assert_eq!(
         vault.set_loop_status(&done, 1, LoopStatus::Resolved, 5),
         Ok(2)
@@ -232,11 +233,18 @@ fn open_loops_change_status_and_list_oldest_first() {
         Err(VaultError::NotAnOpenLoop)
     );
     drop(vault);
-    let loops = fx.open().unwrap().list_open_loops(&comp("work")).unwrap();
+    let vault = fx.open().unwrap();
+    let secrets = || vault.list_secret_open_loops(&comp("work")).unwrap();
+    assert_eq!(secrets(), [secret]);
+    let loops = vault.list_open_loops(&comp("work")).unwrap();
     assert_eq!(
         loops.iter().map(|r| r.id).collect::<Vec<_>>(),
         [first, second]
     );
+    vault
+        .set_loop_status(&secret, 1, LoopStatus::Cancelled, 5)
+        .unwrap();
+    assert!(secrets().is_empty());
 }
 
 #[test]
